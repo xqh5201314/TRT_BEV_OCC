@@ -1,7 +1,10 @@
 #include <iostream>
 #include <cstdio>
+#include <cstring>
+#include <algorithm>
 #include <fstream>
 #include <chrono>
+#include <cuda_fp16.h>
 
 #include <thrust/sort.h>
 #include <thrust/functional.h>
@@ -26,7 +29,8 @@ BEVDet::BEVDet(const std::string &config_file, int n_img,
                YAML::Node &config) : 
                cams_intrin(_cams_intrin), 
                cams2ego_rot(_cams2ego_rot), 
-               cams2ego_trans(_cams2ego_trans)
+               cams2ego_trans(_cams2ego_trans),
+               cam_params_host(nullptr)
                {
 
     is_load_input_from_torch = config["is_load_input_from_torch"].as<bool>();
@@ -78,6 +82,15 @@ BEVDet::BEVDet(const std::string &config_file, int n_img,
 
     InitEngine(engine_file); // FIXME
     MallocDeviceMemory();
+
+    img_binding_idx = buffer_map.count("img") ? buffer_map["img"] : buffer_map["images"];
+    preprocess_ptr->type_int = int(trt_engine->getBindingDataType(img_binding_idx));
+    CHECK_CUDA(cudaStreamCreateWithFlags(&infer_stream, cudaStreamNonBlocking));
+    if (pred_occ) {
+        occ_voxel_num = static_cast<size_t>(bev_h) * static_cast<size_t>(bev_w) * 16;
+        CHECK_CUDA(cudaMalloc((void**)&occ_label_u8_dev, occ_voxel_num * sizeof(uint8_t)));
+        CHECK_CUDA(cudaMallocHost((void**)&occ_label_u8_host, occ_voxel_num * sizeof(uint8_t)));
+    }
 
     if(use_adj){
         adj_frame_ptr.reset(new adjFrame(adj_num, 
@@ -572,7 +585,7 @@ void BEVDet::GetAdjBEVFeature(const std::string &curr_scene_token,
         flag = 0;
     }
 
-    // idx越小, adj_bevfeat越新 
+    // idx瓒婂皬, adj_bevfeat瓒婃柊
     for(int i = 0; i < adj_num; i++){
         const void* adj_buffer = adj_frame_ptr->getFrameBuffer(i);
 
@@ -670,36 +683,66 @@ int BEVDet::DoInfer(const camsData& cam_data, std::vector<Box> &out_detections, 
     printf("%d, scenes_token : %s, timestamp : %lld\n", idx + 1, cam_data.param.scene_token.data(), 
                                 cam_data.param.timestamp);
 
-    preprocess_ptr->DoPreprocess(cam_data.imgs_dev);
-
-    // int img_size_num = N_img * input_img_h * input_img_w * 3;
-    // float* img_processed_host_ori_c = new float[img_size_num];
-    // CHECK_CUDA(cudaMemcpy(img_processed_host_ori_c, preprocess_ptr->imgs_dev_processed, img_size_num * sizeof(float), cudaMemcpyDeviceToHost));
-    // SavePtrTxt(debug_file_save_path + "bevdet_img_processed_by_ori_c++.txt", img_processed_host_ori_c, 6 * 3 * 704 * 256);
-
+    auto pre_start = high_resolution_clock::now();
     if (is_load_input_from_torch) {
         int img_size_num = N_img * input_img_h * input_img_w * 3;
         float* img_processed_host = new float[img_size_num];
         ReadPtrTxt(debug_in_from_torch_path+"torch_out_for_c_debug_0/torch_img.txt", img_processed_host, img_size_num);
-        CHECK_CUDA(cudaMemcpy(preprocess_ptr->imgs_dev_processed, img_processed_host,
-                    img_size_num * sizeof(float), cudaMemcpyHostToDevice));
+        if (trt_engine->getBindingDataType(img_binding_idx) == nvinfer1::DataType::kHALF) {
+            std::vector<uint16_t> fp16_buf(img_size_num);
+            for (int i = 0; i < img_size_num; ++i) {
+                __half h = __float2half(img_processed_host[i]);
+                memcpy(&fp16_buf[i], &h, sizeof(uint16_t));
+            }
+            CHECK_CUDA(cudaMemcpyAsync(trt_buffer_dev[img_binding_idx], fp16_buf.data(),
+                                       img_size_num * sizeof(uint16_t), cudaMemcpyHostToDevice, infer_stream));
+            CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+        } else {
+            CHECK_CUDA(cudaMemcpyAsync(trt_buffer_dev[img_binding_idx], img_processed_host,
+                                       img_size_num * sizeof(float), cudaMemcpyHostToDevice, infer_stream));
+            CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+        }
+        delete[] img_processed_host;
+    } else {
+        // Zero-copy GPU preprocess directly into TensorRT input buffer (FP16 or FP32)
+        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream);
     }
-    CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["images"]], preprocess_ptr->imgs_dev_processed, 
-                trt_buffer_sizes[buffer_map["images"]], cudaMemcpyDeviceToDevice));
-
-    // InitCamParams(cam_data.param.cams2ego_rot, 
-    //             cam_data.param.cams2ego_trans, 
-    //             cam_data.param.cams_intrin);
-
     auto start = high_resolution_clock::now();
+
     if (use_adj) {
         GetAdjBEVFeature(cam_data.param.scene_token, 
                         cam_data.param.ego2global_rot, 
                         cam_data.param.ego2global_trans);
     }
 
-    if(!trt_context->executeV2(trt_buffer_dev)){ 
-        printf("BEVDet forward failing!\n");
+    if (pred_occ && !use_adj) {
+        if (!graph_captured) {
+            // Warmup once on stream before graph capture to ensure lazy TRT state is initialized
+            if (!trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr)) {
+                printf("BEVDet forward failing!\n");
+            }
+            pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
+                                       occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
+            CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+
+            CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeGlobal));
+            trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+            pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
+                                       occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
+            CHECK_CUDA(cudaStreamEndCapture(infer_stream, &infer_graph));
+            CHECK_CUDA(cudaGraphInstantiate(&infer_graph_exec, infer_graph, NULL, NULL, 0));
+            graph_captured = true;
+        } else {
+            CHECK_CUDA(cudaGraphLaunch(infer_graph_exec, infer_stream));
+            CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+        }
+    } else {
+        if (!trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr)) {
+            printf("BEVDet forward failing!\n");
+        }
+        CHECK_CUDA(cudaStreamSynchronize(infer_stream));
     }
 
     if (use_adj) {
@@ -714,61 +757,38 @@ int BEVDet::DoInfer(const camsData& cam_data, std::vector<Box> &out_detections, 
         postprocess_ptr->DoPostprocess(post_buffer, out_detections);
     }
     
-    if (is_result_save) {
-        // std::cout << "===============================img===============================" << std::endl;
-        // SavePtrTxt(debug_file_save_path + "bevdet_img.txt", img_cpu, 6 * 3 * 704 * 256);
-
-        // std::cout << "===============================depth===============================" << std::endl;
-        // float* depth_result_gpu = (float*)post_buffer[2];
-        // float* depth_result_cpu = (float*)malloc(N_img * 88 * input_img_h/16 * input_img_w/16 * sizeof(float));
-        // CHECK_CUDA(cudaMemcpy(depth_result_cpu, depth_result_gpu, 
-        //             N_img * 88 * input_img_h/16 * input_img_w/16 * sizeof(float), cudaMemcpyDeviceToHost));
-        // SavePtrTxt(debug_file_save_path + "bevdet_depth.txt", depth_result_cpu, N_img * 88 * input_img_h/16 * input_img_w/16);
-
-        // std::cout << "===============================tran_feat===============================" << std::endl;
-        // float* tran_feat_result_gpu = (float*)post_buffer[1];
-        // float* tran_feat_result_cpu = (float*)malloc(N_img * input_img_h/16 * input_img_w/16 * 64 * sizeof(float));
-        // CHECK_CUDA(cudaMemcpy(tran_feat_result_cpu, tran_feat_result_gpu, 
-        //             N_img * input_img_h/16 * input_img_w/16 * 64 * sizeof(float), cudaMemcpyDeviceToHost));
-        // SavePtrTxt(debug_file_save_path + "bevdet_tran_feat.txt", tran_feat_result_cpu, N_img * input_img_h/16 * input_img_w/16 * 64);
-
-        // std::cout << "===============================occ logit===============================" << std::endl;
-        // float* occ_result_gpu = (float*)post_buffer[0];
-        // float* occ_result_cpu = (float*)malloc(1 * bev_h * bev_w * 16 * 18 * sizeof(float));
-        // CHECK_CUDA(cudaMemcpy(occ_result_cpu, occ_result_gpu, 
-        //             1 * bev_h * bev_w * 16 * 18 * sizeof(float), cudaMemcpyDeviceToHost));
-        // SavePtrTxt(debug_file_save_path + "bevdet_occ_logits_result_cpu.txt", occ_result_cpu, 1 * bev_h * bev_w * 16 * 18);
-
+    if (is_result_save && pred_occ) {
         std::cout << "===============================occ label===============================" << std::endl;
-        int* occ_label_result_gpu = (int*)post_buffer[0];
-        int* occ_label_result_cpu = (int*)malloc(1 * bev_h * bev_w * 16 * sizeof(int));
-        CHECK_CUDA(cudaMemcpy(occ_label_result_cpu, occ_label_result_gpu, 
-                    1 * bev_h * bev_w * 16 * sizeof(int), cudaMemcpyDeviceToHost));
-        SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt", occ_label_result_cpu, 1 * bev_h * bev_w * 16);
-        // 0.99861875
-
+        SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt", occ_label_u8_host, (int)occ_voxel_num);
     }
-
-    CHECK_CUDA(cudaDeviceSynchronize());
 
     auto post_end = high_resolution_clock::now();
 
-    duration<double> infer_t = post_end - start;
+    duration<double> pre_t = start - pre_start;
+    duration<double> infer_t = post_end - pre_start;
     duration<double> engine_t = end - start;
     duration<double> post_t = post_end - end;
 
     cost_time = infer_t.count() * 1000;
+    printf("Preprocess  : %.5lf ms\n", pre_t.count() * 1000);
     printf("TRT-Engine  : %.5lf ms\n", engine_t.count() * 1000);
     printf("Postprocess : %.5lf ms\n", post_t.count() * 1000);
     printf("Inference   : %.5lf ms\n", infer_t.count() * 1000);
-
-    // printf("Detect %ld objects\n", out_detections.size());
 
     return EXIT_SUCCESS;
 }
 
 
 BEVDet::~BEVDet(){
+    for (int s = 0; s < 2; ++s) {
+        if (slot_graph_exec[s]) cudaGraphExecDestroy(slot_graph_exec[s]);
+        if (slot_graph[s]) cudaGraphDestroy(slot_graph[s]);
+    }
+    if (infer_graph_exec) cudaGraphExecDestroy(infer_graph_exec);
+    if (infer_graph) cudaGraphDestroy(infer_graph);
+    if (occ_label_u8_host) CHECK_CUDA(cudaFreeHost(occ_label_u8_host));
+    if (occ_label_u8_dev) CHECK_CUDA(cudaFree(occ_label_u8_dev));
+    if (infer_stream) CHECK_CUDA(cudaStreamDestroy(infer_stream));
 
     for(int i = 0; i < trt_engine->getNbBindings(); i++){
         CHECK_CUDA(cudaFree(trt_buffer_dev[i]));
@@ -780,4 +800,255 @@ BEVDet::~BEVDet(){
 
     trt_context->destroy();
     trt_engine->destroy();
+}
+
+namespace {
+struct DummyProfiler : public nvinfer1::IProfiler {
+    void reportLayerTime(const char*, float) noexcept override {}
+};
+
+struct LayerProfiler : public nvinfer1::IProfiler {
+    struct Entry {
+        float total_ms;
+        int count;
+    };
+    std::map<std::string, Entry> records;
+    std::vector<std::string> order;
+    bool enabled = false;
+
+    void reportLayerTime(const char* layerName, float ms) noexcept override {
+        if (!enabled) return;
+        auto it = records.find(layerName);
+        if (it == records.end()) {
+            order.push_back(layerName);
+            Entry e; e.total_ms = ms; e.count = 1;
+            records[layerName] = e;
+        } else {
+            it->second.total_ms += ms;
+            it->second.count += 1;
+        }
+    }
+};
+} // namespace
+
+void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dump_layers) {
+    cudaEvent_t e0, e1, e2, e3, e4;
+    CHECK_CUDA(cudaEventCreate(&e0));
+    CHECK_CUDA(cudaEventCreate(&e1));
+    CHECK_CUDA(cudaEventCreate(&e2));
+    CHECK_CUDA(cudaEventCreate(&e3));
+    CHECK_CUDA(cudaEventCreate(&e4));
+
+    int img_idx = img_binding_idx;
+    size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
+
+    // 1) Warmup async enqueueV2 path
+    for (int i = 0; i < warmup; ++i) {
+        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_idx], infer_stream);
+        trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+        pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+        CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+    }
+    CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+
+    std::vector<float> t_pre(iters), t_trt(iters), t_pack(iters), t_d2h(iters), t_total(iters);
+    for (int i = 0; i < iters; ++i) {
+        CHECK_CUDA(cudaEventRecord(e0, infer_stream));
+        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_idx], infer_stream);
+        CHECK_CUDA(cudaEventRecord(e1, infer_stream));
+        trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+        CHECK_CUDA(cudaEventRecord(e2, infer_stream));
+        pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+        CHECK_CUDA(cudaEventRecord(e3, infer_stream));
+        CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+        CHECK_CUDA(cudaEventRecord(e4, infer_stream));
+        CHECK_CUDA(cudaEventSynchronize(e4));
+
+        CHECK_CUDA(cudaEventElapsedTime(&t_pre[i], e0, e1));
+        CHECK_CUDA(cudaEventElapsedTime(&t_trt[i], e1, e2));
+        CHECK_CUDA(cudaEventElapsedTime(&t_pack[i], e2, e3));
+        CHECK_CUDA(cudaEventElapsedTime(&t_d2h[i], e3, e4));
+        CHECK_CUDA(cudaEventElapsedTime(&t_total[i], e0, e4));
+    }
+
+    // 2) Capture & benchmark full GPU pipeline as CUDA Graph (Preprocess + TRT + Pack + Pinned D2H)
+    cudaGraph_t full_graph = nullptr;
+    cudaGraphExec_t full_exec = nullptr;
+    CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeGlobal));
+    preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_idx], infer_stream);
+    trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+    pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+    CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+    CHECK_CUDA(cudaStreamEndCapture(infer_stream, &full_graph));
+    CHECK_CUDA(cudaGraphInstantiate(&full_exec, full_graph, NULL, NULL, 0));
+
+    for (int i = 0; i < 10; ++i) {
+        CHECK_CUDA(cudaGraphLaunch(full_exec, infer_stream));
+    }
+    CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+
+    std::vector<float> t_graph(iters);
+    for (int i = 0; i < iters; ++i) {
+        CHECK_CUDA(cudaEventRecord(e0, infer_stream));
+        CHECK_CUDA(cudaGraphLaunch(full_exec, infer_stream));
+        CHECK_CUDA(cudaEventRecord(e4, infer_stream));
+        CHECK_CUDA(cudaEventSynchronize(e4));
+        CHECK_CUDA(cudaEventElapsedTime(&t_graph[i], e0, e4));
+    }
+    CHECK_CUDA(cudaGraphExecDestroy(full_exec));
+    CHECK_CUDA(cudaGraphDestroy(full_graph));
+
+    auto stats = [](std::vector<float> v) {
+        std::sort(v.begin(), v.end());
+        double sum = 0.0;
+        for (float x : v) sum += x;
+        struct S { double mean, minv, p50, p95; };
+        return S{sum / v.size(), v.front(), v[v.size() / 2], v[size_t(v.size() * 0.95)]};
+    };
+
+    auto s_pre = stats(t_pre);
+    auto s_trt = stats(t_trt);
+    auto s_pack = stats(t_pack);
+    auto s_d2h = stats(t_d2h);
+    auto s_tot = stats(t_total);
+    auto s_grp = stats(t_graph);
+
+    printf("\n================ Benchmark (%d warmup, %d iters) ================\n", warmup, iters);
+    printf("[BENCH] Img Binding Type         : %s (%zu bytes)\n",
+           dataTypeToString(trt_engine->getBindingDataType(img_idx)).c_str(), trt_buffer_sizes[img_idx]);
+    printf("[BENCH] Preprocess (zero-copy)   : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_pre.mean, s_pre.minv, s_pre.p50, s_pre.p95);
+    printf("[BENCH] TRT Engine (enqueueV2)   : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_trt.mean, s_trt.minv, s_trt.p50, s_trt.p95);
+    printf("[BENCH] Postprocess Pack (u8)    : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_pack.mean, s_pack.minv, s_pack.p50, s_pack.p95);
+    printf("[BENCH] Postprocess D2H (0.64MB) : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_d2h.mean, s_d2h.minv, s_d2h.p50, s_d2h.p95);
+    printf("[BENCH] GPU Pipeline (enqueueV2) : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f (%.1f FPS)\n",
+           s_tot.mean, s_tot.minv, s_tot.p50, s_tot.p95, 1000.0 / s_tot.mean);
+    printf("[BENCH] GPU Pipeline (CUDA Graph): mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f (%.1f FPS)\n",
+           s_grp.mean, s_grp.minv, s_grp.p50, s_grp.p95, 1000.0 / s_grp.mean);
+
+    // Save result for accuracy verification
+    if (is_result_save && pred_occ) {
+        auto s0 = high_resolution_clock::now();
+        SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt", occ_label_u8_host, (int)occ_voxel_num);
+        auto s1 = high_resolution_clock::now();
+        printf("[BENCH] SavePtrTxt (640k lines)  : %.3f ms\n", duration<double, std::milli>(s1 - s0).count());
+    }
+
+    if (dump_layers) {
+        nvinfer1::IEngineInspector* inspector = trt_engine->createEngineInspector();
+        if (inspector) {
+            inspector->setExecutionContext(trt_context);
+            printf("\n----------- Sample Layer Inspector Info -----------\n");
+            int nb = trt_engine->getNbLayers();
+            for (int l = 0; l < nb; ++l) {
+                const char* info = inspector->getLayerInformation(l, nvinfer1::LayerInformationFormat::kONELINE);
+                std::string s(info ? info : "");
+                if (l < 4 || s.find("bev_pool") != std::string::npos || s.find("Conv_191") != std::string::npos || s.find("Conv_185") != std::string::npos || s.find("MatMul_209") != std::string::npos || s.find("ArgMax") != std::string::npos) {
+                    printf("  L%03d: %s\n", l, s.c_str());
+                }
+            }
+            delete inspector;
+        }
+        LayerProfiler profiler;
+        trt_context->setProfiler(&profiler);
+        profiler.enabled = true;
+        const int prof_iters = 20;
+        for (int i = 0; i < prof_iters; ++i) {
+            trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+        }
+        CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+        profiler.enabled = false;
+        static DummyProfiler dummy;
+        trt_context->setProfiler(&dummy);
+
+        std::vector<std::pair<float, std::string>> sorted_layers;
+        float sum_layers = 0.f;
+        float sum_reformat = 0.f, sum_bevpool = 0.f, sum_conv = 0.f, sum_argmax_head = 0.f, sum_other = 0.f;
+        for (const auto& name : profiler.order) {
+            const auto& e = profiler.records[name];
+            float avg = e.total_ms / e.count;
+            sum_layers += avg;
+            sorted_layers.push_back({avg, name});
+            if (name.find("bev_pool") != std::string::npos || name.find("BEVPool") != std::string::npos) {
+                sum_bevpool += avg;
+            } else if (name.find("Reformatting") != std::string::npos || name.find("reformat") != std::string::npos || name.find("ForeignNode") != std::string::npos) {
+                sum_reformat += avg;
+            } else if (name.find("ArgMax") != std::string::npos || name.find("occ_head") != std::string::npos || name.find("MatMul") != std::string::npos || name.find("Reshape") != std::string::npos) {
+                sum_argmax_head += avg;
+            } else if (name.find("Conv") != std::string::npos || name.find("conv") != std::string::npos || name.find("Cask") != std::string::npos) {
+                sum_conv += avg;
+            } else {
+                sum_other += avg;
+            }
+        }
+        std::sort(sorted_layers.begin(), sorted_layers.end(),
+                  [](const std::pair<float, std::string>& a, const std::pair<float, std::string>& b) {
+                      return a.first > b.first;
+                  });
+
+        printf("\n----------- TRT Layer Profile (avg over %d iters, sum=%.3f ms) -----------\n", prof_iters, sum_layers);
+        printf("  Summary: Conv=%.3f ms (%.1f%%) | BEVPoolV2=%.3f ms (%.1f%%) | Reformat=%.3f ms (%.1f%%) | Head/ArgMax=%.3f ms (%.1f%%) | Other=%.3f ms (%.1f%%)\n",
+               sum_conv, sum_conv / sum_layers * 100.f,
+               sum_bevpool, sum_bevpool / sum_layers * 100.f,
+               sum_reformat, sum_reformat / sum_layers * 100.f,
+               sum_argmax_head, sum_argmax_head / sum_layers * 100.f,
+               sum_other, sum_other / sum_layers * 100.f);
+        printf("  Top 20 Slowest Layers:\n");
+        for (size_t i = 0; i < std::min<size_t>(20, sorted_layers.size()); ++i) {
+            printf("    %2zu. %6.3f ms (%5.1f%%)  %s\n",
+                   i + 1, sorted_layers[i].first, sorted_layers[i].first / sum_layers * 100.f,
+                   sorted_layers[i].second.c_str());
+        }
+        printf("===================================================================\n\n");
+    }
+
+    CHECK_CUDA(cudaEventDestroy(e0));
+    CHECK_CUDA(cudaEventDestroy(e1));
+    CHECK_CUDA(cudaEventDestroy(e2));
+    CHECK_CUDA(cudaEventDestroy(e3));
+    CHECK_CUDA(cudaEventDestroy(e4));
+}
+
+void BEVDet::PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host) {
+    assert(slot == 0 || slot == 1);
+    if (slot_graph_exec[slot]) {
+        CHECK_CUDA(cudaGraphExecDestroy(slot_graph_exec[slot]));
+        slot_graph_exec[slot] = nullptr;
+    }
+    if (slot_graph[slot]) {
+        CHECK_CUDA(cudaGraphDestroy(slot_graph[slot]));
+        slot_graph[slot] = nullptr;
+    }
+
+    size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
+    // Warmup once on stream so TRT lazy initialization finishes prior to graph capture
+    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream);
+    trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+    pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+    CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+    CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+
+    CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeGlobal));
+    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream);
+    trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+    pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+    CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+    CHECK_CUDA(cudaStreamEndCapture(infer_stream, &slot_graph[slot]));
+    CHECK_CUDA(cudaGraphInstantiate(&slot_graph_exec[slot], slot_graph[slot], NULL, NULL, 0));
+    slot_graph_ready[slot] = true;
+}
+
+void BEVDet::LaunchSlotAsync(int slot) {
+    assert((slot == 0 || slot == 1) && slot_graph_ready[slot]);
+    CHECK_CUDA(cudaGraphLaunch(slot_graph_exec[slot], infer_stream));
+}
+
+void BEVDet::SyncInferStream() {
+    CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+}
+
+void BEVDet::SaveOccLabel(const uint8_t* occ_u8_host) {
+    if (is_result_save && pred_occ && occ_u8_host) {
+        SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt",
+                   const_cast<uint8_t*>(occ_u8_host), (int)occ_voxel_num);
+    }
 }

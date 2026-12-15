@@ -9,6 +9,10 @@
 #include <yaml-cpp/yaml.h>
 #include "bevdet.h"
 #include "cpu_jpegdecoder.h"
+#include "pipeline.h"
+#ifdef __HAVE_NVJPEG__
+#include "nvjpegdecoder.h"
+#endif
 
 using std::chrono::duration;
 using std::chrono::high_resolution_clock;
@@ -111,7 +115,54 @@ void TestNuscenes(YAML::Node &config){
     printf("Infer mean cost time : %.5lf ms\n", sum_time / cnt);
 }
 
-void TestSample(YAML::Node &config){
+static void RunPipelineBenchmark(BEVDet &bevdet,
+                                 const std::vector<std::vector<char>> &imgs_data,
+                                 size_t img_N, int img_w, int img_h,
+                                 int num_frames) {
+    auto provider = [&](int) -> const std::vector<std::vector<char>>& {
+        return imgs_data;
+    };
+
+    printf("\n================ Double-Buffer Pipeline Benchmark (%d frames) ================\n", num_frames);
+
+    // 1) CPU JPEG Decode backend (pure CPU decode + async H2D overlapped with GPU TRT)
+    {
+        DoubleBufferPipeline pipe(bevdet, img_N, img_w, img_h, DecodeBackend::CPU);
+        pipe.RunSerial(5, provider); // warmup
+        PipelineStats ser = pipe.RunSerial(num_frames, provider);
+        pipe.RunPipelined(5, provider); // warmup
+        PipelineStats pip = pipe.RunPipelined(num_frames, provider);
+
+        double speedup = ser.avg_frame_ms / pip.avg_frame_ms;
+        double hidden_pct = (ser.avg_frame_ms - pip.avg_frame_ms) / std::min(ser.avg_decode_ms, ser.avg_infer_ms) * 100.0;
+        printf("[PIPE-CPU]    Serial    : %.3f ms/frame (%.2f FPS) [decode=%.3f + gpu=%.3f]\n",
+               ser.avg_frame_ms, ser.fps, ser.avg_decode_ms, ser.avg_infer_ms);
+        printf("[PIPE-CPU]    Pipelined : %.3f ms/frame (%.2f FPS) [speedup=%.2fx, overlap_eff=%.1f%%]\n",
+               pip.avg_frame_ms, pip.fps, speedup, hidden_pct);
+        bevdet.SaveOccLabel(pipe.GetLastOutput());
+    }
+
+#ifdef __HAVE_NVJPEG__
+    // 2) NVJPEG Decode backend (CPU Huffman + GPU IDCT/CSC overlapped with GPU TRT)
+    {
+        DoubleBufferPipeline pipe(bevdet, img_N, img_w, img_h, DecodeBackend::NVJPEG);
+        pipe.RunSerial(5, provider); // warmup
+        PipelineStats ser = pipe.RunSerial(num_frames, provider);
+        pipe.RunPipelined(5, provider); // warmup
+        PipelineStats pip = pipe.RunPipelined(num_frames, provider);
+
+        double speedup = ser.avg_frame_ms / pip.avg_frame_ms;
+        double hidden_pct = (ser.avg_frame_ms - pip.avg_frame_ms) / std::min(ser.avg_decode_ms, ser.avg_infer_ms) * 100.0;
+        printf("[PIPE-NVJPEG] Serial    : %.3f ms/frame (%.2f FPS) [decode=%.3f + gpu=%.3f]\n",
+               ser.avg_frame_ms, ser.fps, ser.avg_decode_ms, ser.avg_infer_ms);
+        printf("[PIPE-NVJPEG] Pipelined : %.3f ms/frame (%.2f FPS) [speedup=%.2fx, overlap_eff=%.1f%%]\n",
+               pip.avg_frame_ms, pip.fps, speedup, hidden_pct);
+    }
+#endif
+    printf("===============================================================================\n\n");
+}
+
+void TestSample(YAML::Node &config, const std::string &mode = "", int pipe_frames = 50){
     size_t img_N = config["N"].as<size_t>();
     int img_w = config["W"].as<int>();
     int img_h = config["H"].as<int>();
@@ -137,9 +188,49 @@ void TestSample(YAML::Node &config){
     std::vector<std::vector<char>> imgs_data;
     read_sample(imgs_file, imgs_data);
 
+    if (mode == "--pipeline") {
+        RunPipelineBenchmark(bevdet, imgs_data, img_N, img_w, img_h, pipe_frames);
+        return;
+    }
+
     uchar* imgs_dev = nullptr;
     CHECK_CUDA(cudaMalloc((void**)&imgs_dev, img_N * 3 * img_w * img_h * sizeof(uchar)));
+    if (mode == "--bench") {
+        // Benchmark CPU JPEG decode
+        decode_cpu(imgs_data, imgs_dev, img_w, img_h); // warmup
+        auto t0 = high_resolution_clock::now();
+        const int dec_iters = 10;
+        for (int i = 0; i < dec_iters; ++i) {
+            decode_cpu(imgs_data, imgs_dev, img_w, img_h);
+        }
+        auto t1 = high_resolution_clock::now();
+        printf("[BENCH] decode_cpu (6x 1600x900)  : %.3f ms (avg over %d)\n",
+               duration<double, std::milli>(t1 - t0).count() / dec_iters, dec_iters);
+#ifdef __HAVE_NVJPEG__
+        nvjpegDecoder nvdec(img_N, DECODE_BGR);
+        nvdec.decode(imgs_data, imgs_dev); // warmup
+        auto t2 = high_resolution_clock::now();
+        for (int i = 0; i < dec_iters; ++i) {
+            nvdec.decode(imgs_data, imgs_dev);
+        }
+        auto t3 = high_resolution_clock::now();
+        printf("[BENCH] nvjpegDecoder (6x 1600x900): %.3f ms (avg over %d)\n",
+               duration<double, std::milli>(t3 - t2).count() / dec_iters, dec_iters);
+#endif
+        decode_cpu(imgs_data, imgs_dev, img_w, img_h);
+        sampleData.imgs_dev = imgs_dev;
+        bevdet.Benchmark(sampleData, 20, 100, true);
+        CHECK_CUDA(cudaFree(imgs_dev));
+        RunPipelineBenchmark(bevdet, imgs_data, img_N, img_w, img_h, pipe_frames);
+        return;
+    }
+
+#ifdef __HAVE_NVJPEG__
+    nvjpegDecoder nvdec(img_N, DECODE_BGR);
+    nvdec.decode(imgs_data, imgs_dev);
+#else
     decode_cpu(imgs_data, imgs_dev, img_w, img_h);
+#endif
     sampleData.imgs_dev = imgs_dev;
 
     std::vector<Box> ego_boxes;
@@ -151,6 +242,7 @@ void TestSample(YAML::Node &config){
                                             sampleData.param.lidar2ego_trans);
     Boxes2Txt(lidar_boxes, output_lidarbox, false);
     ego_boxes.clear();
+    CHECK_CUDA(cudaFree(imgs_dev));
     // bevdet.DoInfer(sampleData, ego_boxes, time); // only for inference time
 }
 
@@ -161,6 +253,8 @@ int main(int argc, char **argv){
         return 0;
     }
     std::string config_file(argv[1]);
+    std::string mode = (argc >= 3) ? std::string(argv[2]) : "";
+    int pipe_frames = (argc >= 4) ? std::atoi(argv[3]) : 50;
     YAML::Node config = YAML::LoadFile(config_file);
     printf("Successful load config : %s!\n", config_file.c_str());
     bool testNuscenes = config["TestNuscenes"].as<bool>();
@@ -168,7 +262,7 @@ int main(int argc, char **argv){
         TestNuscenes(config);
     }
     else{
-        TestSample(config);
+        TestSample(config, mode, pipe_frames);
     }
 
     return 0;

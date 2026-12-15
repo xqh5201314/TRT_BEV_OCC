@@ -30,13 +30,13 @@ elseif(${CMAKE_HOST_SYSTEM_PROCESSOR} STREQUAL "x86_64")
   set(CUDA_INSTALL_TARGET_DIR targets/x86_64-linux)
 endif()
 
-set(CUDA_TOOLKIT_ROOT_DIR /usr/local/cuda)
+set(CUDA_TOOLKIT_ROOT_DIR /usr/local/cuda-11.8)
 set(CUDA_INCLUDE_DIRS ${CUDA_TOOLKIT_ROOT_DIR}/${CUDA_INSTALL_TARGET_DIR}/include)
 
 set(CMAKE_BUILD_TYPE "RELEASE")
 # set(CMAKE_BUILD_TYPE "DEBUG")
 
-set(CMAKE_CXX_FLAGS_RELEASE "-Wno-deprecated-declarations -O2")
+set(CMAKE_CXX_FLAGS_RELEASE "-Wno-deprecated-declarations -O3")
 
 add_compile_options(-W)
 add_compile_options(-std=c++11)
@@ -51,9 +51,9 @@ set(GENCODE ${GENCODE} -gencode arch=compute_${HIGHEST_SM},code=compute_${HIGHES
 set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS}
   -ccbin ${CMAKE_CXX_COMPILER}"
 )
-# set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS} -std=c++11 -O0 -Xcompiler -fPIC -g -w -gencode=arch=compute_86,code=sm_86")
+set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS} -std=c++11 -O3 --use_fast_math -Xptxas -O3 -Xcompiler -fPIC -w -gencode=arch=compute_86,code=sm_86 -gencode=arch=compute_86,code=compute_86")
 # set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS} -std=c++11 -O0 -Xcompiler -fPIC -g -w -gencode=arch=compute_75,code=sm_75")
-set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS} -std=c++11 -O0 -Xcompiler -fPIC -g -w -gencode=arch=compute_70,code=sm_70")
+# set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS} -std=c++11 -O0 -Xcompiler -fPIC -g -w -gencode=arch=compute_70,code=sm_70")
 
 if(${CMAKE_BUILD_TYPE} STREQUAL "DEBUG")
   message("Using Debug Mode")
@@ -64,12 +64,8 @@ if(${CMAKE_HOST_SYSTEM_PROCESSOR} STREQUAL  "aarch64")       # orin
   set(TENSORRT_INCLUDE_DIRS /usr/include/aarch64-linux-gnu/)
   set(TENSORRT_LIBRARY_DIRS /usr/lib/aarch64-linux-gnu/)
 elseif(${CMAKE_HOST_SYSTEM_PROCESSOR} STREQUAL "x86_64")
-  # set(TENSORRT_INCLUDE_DIRS /root/TensorRT-8.5.2.2/include)  # your tensorrt path
-  # set(TENSORRT_LIBRARY_DIRS /root/TensorRT-8.5.2.2/lib)
-  set(TENSORRT_INCLUDE_DIRS /datasets_220/changyong.shu/pkgs/TensorRT-8.5.2.2/include)  # your tensorrt path
-  set(TENSORRT_LIBRARY_DIRS /datasets_220/changyong.shu/pkgs/TensorRT-8.5.2.2/lib)
-  # set(TENSORRT_INCLUDE_DIRS /datasets_220/changyong.shu/pkgs/TensorRT-8.4.0.6/include)  # your tensorrt path
-  # set(TENSORRT_LIBRARY_DIRS /datasets_220/changyong.shu/pkgs/TensorRT-8.4.0.6/lib)
+  set(TENSORRT_INCLUDE_DIRS /home/xqh/share/tensorrt/TensorRT-8.5.1.7/include)  # your tensorrt path
+  set(TENSORRT_LIBRARY_DIRS /home/xqh/share/tensorrt/TensorRT-8.5.1.7/lib)
 endif()
 
 set(CUDA_LIB_DIRS ${CUDA_TOOLKIT_ROOT_DIR}/${CUDA_INSTALL_TARGET_DIR}/lib)
@@ -101,6 +97,7 @@ cuda_add_executable(bevdemo
     src/data.cpp
     src/cpu_jpegdecoder.cpp
     src/nvjpegdecoder.cpp
+    src/pipeline.cpp
 
     src/preprocess_plugin.cpp
     src/preprocess_plugin.cu
@@ -120,6 +117,7 @@ target_link_libraries(bevdemo
     yaml-cpp 
     libnvinfer.so
     libjpeg.so
+    pthread
 )
 
 cuda_add_executable(export 

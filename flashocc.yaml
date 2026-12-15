@@ -1,4 +1,4 @@
-TestNuscenes: true # true or false
+TestNuscenes: false # true or false
 
 ModelConfig: cfgs/flashocc.yaml
 
@@ -29,6 +29,6 @@ dataset_info: data/nuscenes/data_infos
 
 # is_load_input_from_torch: true
 is_load_input_from_torch: false
-is_result_save: false
+is_result_save: true
 debug_in_from_torch_path: debug_file_from_torch/
 debug_file_save_path: c++_output/

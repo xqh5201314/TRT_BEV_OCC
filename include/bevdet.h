@@ -117,6 +117,16 @@ public:
     int DoInfer(const camsData &cam_data,  std::vector<Box> &out_detections, 
                                                             float &cost_time, int idx=-1);
 
+    void Benchmark(const camsData &cam_data, int warmup = 20, int iters = 100, bool dump_layers = true);
+
+    // Double-buffered pipeline support (2 independent CUDA Graphs bound to slot input/output buffers)
+    size_t GetOccVoxelNum() const { return occ_voxel_num; }
+    cudaStream_t GetInferStream() const { return infer_stream; }
+    void PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host);
+    void LaunchSlotAsync(int slot);
+    void SyncInferStream();
+    void SaveOccLabel(const uint8_t* occ_u8_host);
+
     ~BEVDet();
 
 protected:
@@ -244,6 +254,19 @@ private:
     std::unique_ptr<PostprocessGPU> postprocess_ptr;
     // std::unique_ptr<OccPostprocessGPU> occ_postprocess_ptr;
     std::unique_ptr<adjFrame>       adj_frame_ptr;
+
+    cudaStream_t infer_stream = nullptr;
+    int img_binding_idx = 0;
+    size_t occ_voxel_num = 0;
+    uint8_t* occ_label_u8_dev = nullptr;
+    uint8_t* occ_label_u8_host = nullptr;
+    cudaGraph_t infer_graph = nullptr;
+    cudaGraphExec_t infer_graph_exec = nullptr;
+    bool graph_captured = false;
+
+    cudaGraph_t slot_graph[2] = {nullptr, nullptr};
+    cudaGraphExec_t slot_graph_exec[2] = {nullptr, nullptr};
+    bool slot_graph_ready[2] = {false, false};
 
 };
 

@@ -16,7 +16,9 @@
 #include <sys/types.h>
 #include <nvjpeg.h>
 #include <thread>
+#include <memory>
 #include "common.h"
+#include "thread_pool.h"
 
 
 #define DECODE_RGB 3
@@ -93,6 +95,7 @@ private:
 
     share_params share_param;
     std::vector<decode_params_t> params;
+    std::unique_ptr<FixedThreadPool> pool;
 
 };
 

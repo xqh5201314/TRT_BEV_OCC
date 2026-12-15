@@ -49,11 +49,11 @@ int main(int argc, char * argv[]){
         // {1, {3}},
         // {1, {3}},
         // {3, {1, 6, 27}},
-        {1, {356760}},
-        {1, {356760}},
-        {1, {356760}},
-        {1, {13360}},
-        {1, {13360}},
+        {1, {305000}},
+        {1, {305000}},
+        {1, {305000}},
+        {1, {22000}},
+        {1, {22000}},
         // {5, {1, 8, 80, 128, 128}},
         // {3, {1, 8, 6}},
         // {2, {1, 1}}
@@ -102,18 +102,17 @@ int main(int argc, char * argv[]){
     }
     else
     {
-        // ¶¨Òå»ù±¾×é¼ş
+        // å®šä¹‰åŸºæœ¬ç»„ä»¶
         IBuilder *            builder = createInferBuilder(gLogger);
         INetworkDefinition *  network = builder->createNetworkV2(1U << int(NetworkDefinitionCreationFlag::kEXPLICIT_BATCH));
         IBuilderConfig *      config  = builder->createBuilderConfig();
-        config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, 3UL << 32UL);
-        // if (bFP16Mode)
-        // {
-            config->setFlag(BuilderFlag::kFP16);
-            // config->setFlag(BuilderFlag::kINT8);
-        // }
+        config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, 2UL << 30UL);
+        config->setFlag(BuilderFlag::kFP16);
+        config->setFlag(BuilderFlag::kDIRECT_IO);
+        config->setAvgTimingIterations(4);
+        config->setProfilingVerbosity(ProfilingVerbosity::kDETAILED);
 
-        // Í¨¹ıonnx½âÎöÆ÷½âÎöµÄ½á¹û»áÒÔÀàËÆaddConvµÄ·½Ê½Ìî³äµ½networkÖĞ
+        // é€šè¿‡onnxè§£æå™¨è§£æçš„ç»“æœä¼šä»¥ç±»ä¼¼addConvçš„æ–¹å¼å¡«å……åˆ°networkä¸­
         nvonnxparser::IParser *parser = nvonnxparser::createParser(*network, gLogger);
         if (!parser->parseFromFile(onnxFile.c_str(), int(gLogger.reportable_severity)))
         {
@@ -127,9 +126,13 @@ int main(int argc, char * argv[]){
         }
         std::cout << std::string("Succeeded parsing .onnx file!") << std::endl;
 
-        // Èç¹ûÄ£ĞÍÓĞ¶à¸öÊäÈë£¬Ôò±ØĞë¶à¸öprofile
+        // Set image input (binding 0) directly to FP16 so PreprocessGPU writes FP16 directly
+        // and Conv_0 executes in FP16 TensorCore without input Reformat copy.
+        network->getInput(0)->setType(DataType::kHALF);
+
+        // å¦‚æœæ¨¡å‹æœ‰å¤šä¸ªè¾“å…¥ï¼Œåˆ™å¿…é¡»å¤šä¸ªprofile
         IOptimizationProfile *profile = builder->createOptimizationProfile();
-        // ÅäÖÃÊäÈëµÄ×îĞ¡¡¢×îÓÅ¡¢×î´óµÄ·¶Î§
+        // é…ç½®è¾“å…¥çš„æœ€å°ã€æœ€ä¼˜ã€æœ€å¤§çš„èŒƒå›´
         for(size_t i = 0; i < min_shapes.size(); i++){
             ITensor *it = network->getInput(i);
             profile->setDimensions(it->getName(), OptProfileSelector::kMIN, min_shapes[i]);
@@ -138,7 +141,7 @@ int main(int argc, char * argv[]){
         }
         config->addOptimizationProfile(profile);
 
-        // ¸ù¾İÖ¸¶¨ºÃµÄÅäÖÃ¹¹½¨ÒıÇæ£¬µÃµ½ĞòÁĞ»¯Ä£ĞÍengineString
+        // æ ¹æ®æŒ‡å®šå¥½çš„é…ç½®æ„å»ºå¼•æ“ï¼Œå¾—åˆ°åºåˆ—åŒ–æ¨¡å‹engineString
         IHostMemory *engineString = builder->buildSerializedNetwork(*network, *config);
         if (engineString == nullptr || engineString->size() == 0)
         {
@@ -147,7 +150,7 @@ int main(int argc, char * argv[]){
         }
         std::cout << "Succeeded building serialized engine!" << std::endl;
 
-        // ·´ĞòÁĞ»¯ºóµÃµ½engine
+        // ååºåˆ—åŒ–åå¾—åˆ°engine
         IRuntime *runtime {createInferRuntime(gLogger)};
         engine = runtime->deserializeCudaEngine(engineString->data(), engineString->size());
         if (engine == nullptr)
@@ -157,7 +160,7 @@ int main(int argc, char * argv[]){
         }
         std::cout << "Succeeded building engine!" << std::endl;
 
-        // ±£´æengine
+        // ä¿å­˜engine
         std::ofstream engineFile(trtFile, std::ios::binary);
         if (!engineFile)
         {
@@ -172,22 +175,22 @@ int main(int argc, char * argv[]){
         }
         std::cout << "Succeeded saving .plan file!" << std::endl;
     }
-    // Ö´ĞĞÍÆÀí
-    // Êä³ö¿ÉÖ´ĞĞcontext
+    // æ‰§è¡Œæ¨ç†
+    // è¾“å‡ºå¯æ‰§è¡Œcontext
     IExecutionContext *context = engine->createExecutionContext();
 
     for(size_t i = 0; i < min_shapes.size(); i++){
-        context->setBindingDimensions(i, min_shapes[i]);  // ÀûÓÃsetBindingDimensionsÀ´ÉèÖÃÏà¹ØÊäÈë³ß´ç
+        context->setBindingDimensions(i, min_shapes[i]);  // åˆ©ç”¨setBindingDimensionsæ¥è®¾ç½®ç›¸å…³è¾“å…¥å°ºå¯¸
     }
 
     std::cout << std::string("Binding all? ") << std::string(context->allInputDimensionsSpecified() ? "Yes" : "No") << std::endl;
-    int nBinding = engine->getNbBindings();               // »ñÈ¡ÍøÂçÊäÈëÊä³öÊıÁ¿
+    int nBinding = engine->getNbBindings();               // è·å–ç½‘ç»œè¾“å…¥è¾“å‡ºæ•°é‡
     int nInput   = 0;
     for (int i = 0; i < nBinding; ++i)
     {
-        nInput += int(engine->bindingIsInput(i));         // ÀÛ¼ÆÍøÂçÊäÈëÊıÁ¿
+        nInput += int(engine->bindingIsInput(i));         // ç´¯è®¡ç½‘ç»œè¾“å…¥æ•°é‡
     }
-    //int nOutput = nBinding - nInput;                    // ÍøÂçÊä³öÊıÁ¿
+    //int nOutput = nBinding - nInput;                    // ç½‘ç»œè¾“å‡ºæ•°é‡
     for (int i = 0; i < nBinding; ++i)
     {
         std::cout << std::string("Bind[") << i << std::string(i < nInput ? "]:i[" : "]:o[") << (i < nInput ? i : i - nInput) << std::string("]->");
@@ -196,7 +199,7 @@ int main(int argc, char * argv[]){
         std::cout << engine->getBindingName(i) << std::endl;
     }
 
-    // ´òÓ¡ÊäÈëÊä³öµÄ´óĞ¡
+    // æ‰“å°è¾“å…¥è¾“å‡ºçš„å¤§å°
     std::vector<int> vBindingSize(nBinding, 0);
     for (int i = 0; i < nBinding; ++i)
     {
@@ -224,7 +227,7 @@ int main(int argc, char * argv[]){
         CHECK_CUDA(cudaMemcpy(vBufferD[i], vBufferH[i], vBindingSize[i], cudaMemcpyHostToDevice));
     }
 
-    context->executeV2(vBufferD.data()); // Í¬²½£¬Èç¹ûĞèÒªÒì²½Ö´ĞĞ£¬ÇëÓÃcontext->enqueueV2(buffers, stream, nullptr);
+    context->executeV2(vBufferD.data()); // åŒæ­¥ï¼Œå¦‚æœéœ€è¦å¼‚æ­¥æ‰§è¡Œï¼Œè¯·ç”¨context->enqueueV2(buffers, stream, nullptr);
 
     // auto start = high_resolution_clock::now();
     // for(int i = 0; i < 100; i++){
@@ -234,7 +237,7 @@ int main(int argc, char * argv[]){
     // duration<double> t = end - start;
     // printf("infer : %.4lf\n", t.count() * 1000 / 100);
 
-    // ½«Êä³ötensor´Ódevice¿½±´µ½host
+    // å°†è¾“å‡ºtensorä»deviceæ‹·è´åˆ°host
     for (int i = nInput; i < nBinding; ++i)
     {
         CHECK_CUDA(cudaMemcpy(vBufferH[i], vBufferD[i], vBindingSize[i], cudaMemcpyDeviceToHost));

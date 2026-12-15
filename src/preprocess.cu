@@ -1,118 +1,155 @@
 #include "common.h"
 #include "preprocess.h"
-#include <thrust/fill.h>
+#include <cuda_fp16.h>
 #include <fstream>
 
-__global__ void convert_RGBHWC_to_BGRCHW_kernel(uchar *input, uchar *output, 
-                                                            int channels, int height, int width){
-    int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if(index < channels * height * width){
-        int y = index / 3 / width;
-        int x = index / 3 % width;
-        int c = 2 - index % 3;  // RGB to BGR
-
-        output[c * height * width + y * width + x] = input[index];
+__global__ void convert_RGBHWC_to_BGRCHW_kernel(const uchar *__restrict__ input,
+                                                uchar *__restrict__ output,
+                                                int height, int width) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int hw = height * width;
+    if (pix < hw) {
+        int base = pix * 3;
+        uchar r = input[base + 0];
+        uchar g = input[base + 1];
+        uchar b = input[base + 2];
+        output[0 * hw + pix] = b;
+        output[1 * hw + pix] = g;
+        output[2 * hw + pix] = r;
     }
 }
-// RGBHWC to BGRCHW
-void convert_RGBHWC_to_BGRCHW(uchar *input, uchar *output, 
-                                                        int channels, int height, int width){
-    convert_RGBHWC_to_BGRCHW_kernel<<<DIVUP(channels * height * width, NUM_THREADS), NUM_THREADS>>>
-                                                            (input, output, channels, height, width);
+
+void convert_RGBHWC_to_BGRCHW(uchar *input, uchar *output,
+                              int channels, int height, int width,
+                              cudaStream_t stream) {
+    (void)channels;
+    int hw = height * width;
+    convert_RGBHWC_to_BGRCHW_kernel<<<DIVUP(hw, NUM_THREADS), NUM_THREADS, 0, stream>>>(
+        input, output, height, width);
 }
 
-
-
-// kernel for GPU
-template<typename T>
-__global__ void preprocess_kernel(const uint8_t * src_dev, 
-                                T* dst_dev, 
-                                int src_row_step, 
-                                int dst_row_step, 
-                                int src_img_step, 
-                                int dst_img_step,
-                                int src_h, 
-                                int src_w, 
-                                float radio_h, 
-                                float radio_w, 
-                                float offset_h, 
-                                float offset_w, 
-                                const float * mean, 
-                                const float * std,
-                                int dst_h,
-                                int dst_w,
-                                int n){
-
+__global__ void convert_RGBHWC_to_BGRCHW_batch_kernel(const uchar *__restrict__ input,
+                                                      uchar *__restrict__ output,
+                                                      int n_img, int height, int width) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if(idx >= dst_h * dst_w * n) return;
-    
-    // printf("mean[0]: %f \n", mean[0]);
-    // printf("mean[1]: %f \n", mean[1]);
-    // printf("mean[2]: %f \n", mean[2]);
-    // printf("std[0]: %f \n", std[0]);
-    // printf("std[1]: %f \n", std[1]);
-    // printf("std[2]: %f \n", std[2]);
+    int hw = height * width;
+    int total = n_img * hw;
+    if (idx < total) {
+        int k = idx / hw;
+        int pix = idx - k * hw;
+        int src_base = (k * hw + pix) * 3;
+        int dst_img_base = k * 3 * hw;
+        uchar r = input[src_base + 0];
+        uchar g = input[src_base + 1];
+        uchar b = input[src_base + 2];
+        output[dst_img_base + 0 * hw + pix] = b;
+        output[dst_img_base + 1 * hw + pix] = g;
+        output[dst_img_base + 2 * hw + pix] = r;
+    }
+}
 
-    int i = (idx / n) / dst_w;
-    int j = (idx / n) % dst_w;
-    int k = idx % n;
+void convert_RGBHWC_to_BGRCHW_batch(const uchar *input, uchar *output,
+                                    int n_img, int height, int width,
+                                    cudaStream_t stream) {
+    int total = n_img * height * width;
+    convert_RGBHWC_to_BGRCHW_batch_kernel<<<DIVUP(total, NUM_THREADS), NUM_THREADS, 0, stream>>>(
+        input, output, n_img, height, width);
+}
 
-	int pX = (int) roundf((i / radio_h) + offset_h);
-	int pY = (int) roundf((j / radio_w) + offset_w);
- 
-	if (pX < src_h && pX >= 0 && pY < src_w && pY >= 0){
-        int s1 = k * src_img_step + 0 * src_img_step / 3 + pX * src_row_step + pY; // save as 6,3,256,704
-        int s2 = k * src_img_step + 1 * src_img_step / 3 + pX * src_row_step + pY;
-        int s3 = k * src_img_step + 2 * src_img_step / 3 + pX * src_row_step + pY;
+__global__ void pack_int32_to_uint8_vec4_kernel(const int4 *__restrict__ src,
+                                                uchar4 *__restrict__ dst,
+                                                int n4) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n4) {
+        int4 v = src[idx];
+        dst[idx] = make_uchar4(
+            static_cast<uint8_t>(v.x),
+            static_cast<uint8_t>(v.y),
+            static_cast<uint8_t>(v.z),
+            static_cast<uint8_t>(v.w));
+    }
+}
 
-        // printf("mode_1");
-        int d1 = k * dst_img_step + 0 * dst_img_step / 3 + i * dst_row_step + j; // save as 6,3,256,704
-        int d2 = k * dst_img_step + 1 * dst_img_step / 3 + i * dst_row_step + j;
-        int d3 = k * dst_img_step + 2 * dst_img_step / 3 + i * dst_row_step + j;
-        // printf("mode_2");
-        // int d3 = k * dst_img_step + 0 * dst_img_step / 3 + i * dst_row_step + j;
-        // int d2 = k * dst_img_step + 1 * dst_img_step / 3 + i * dst_row_step + j;
-        // int d1 = k * dst_img_step + 2 * dst_img_step / 3 + i * dst_row_step + j;
-        // printf("mode_3");
-        // int d1 = k * dst_img_step + 0 + 3*(i * dst_row_step + j); // save as 6,256,704,3. RGB
-        // int d2 = k * dst_img_step + 1 + 3*(i * dst_row_step + j);
-        // int d3 = k * dst_img_step + 2 + 3*(i * dst_row_step + j);
-        // printf("mode_4");
-        // int d3 = k * dst_img_step + 0 + 3*(i * dst_row_step + j); // save as 6,256,704,3. BGR
-        // int d2 = k * dst_img_step + 1 + 3*(i * dst_row_step + j);
-        // int d1 = k * dst_img_step + 2 + 3*(i * dst_row_step + j);
+__global__ void pack_int32_to_uint8_scalar_kernel(const int *__restrict__ src,
+                                                  uint8_t *__restrict__ dst,
+                                                  int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = static_cast<uint8_t>(src[idx]);
+    }
+}
 
-		dst_dev[d1] = (static_cast<T>(src_dev[s1]) - static_cast<T>(mean[0])) / static_cast<T>(std[0]);
-		dst_dev[d2] = (static_cast<T>(src_dev[s2]) - static_cast<T>(mean[1])) / static_cast<T>(std[1]);
-		dst_dev[d3] = (static_cast<T>(src_dev[s3]) - static_cast<T>(mean[2])) / static_cast<T>(std[2]);
+void pack_int32_to_uint8(const int *src, uint8_t *dst, int n, cudaStream_t stream) {
+    if ((n & 3) == 0 && (reinterpret_cast<uintptr_t>(src) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 3) == 0) {
+        int n4 = n >> 2;
+        pack_int32_to_uint8_vec4_kernel<<<DIVUP(n4, NUM_THREADS), NUM_THREADS, 0, stream>>>(
+            reinterpret_cast<const int4 *>(src), reinterpret_cast<uchar4 *>(dst), n4);
+    } else {
+        pack_int32_to_uint8_scalar_kernel<<<DIVUP(n, NUM_THREADS), NUM_THREADS, 0, stream>>>(
+            src, dst, n);
+    }
+}
 
-        // // printf("idx(%d), n(%d), dst_w(%d), dst_h(%d), \
-        // //        s1(%d) = k(%d)*src_img_step(%d) + 0*src_img_step(%d)/3 + pX(%d)*src_row_step(%d) + pY(%d), \
-        // //        || d1(%d) = k(%d)*dst_img_step(%d) + 0*dst_img_step(%d)/3 + i(%d)*dst_row_step(%d) + j(%d), \
-        // //        || idx:%d, s1:%d,  src_dev[s1]:%f, d1:%d,  dst_dev[d1]:%f \
-        // //        \n", \
-        // //     idx, n, dst_w, dst_h, \
-        // //     s1, k, src_img_step, src_img_step, pX, src_row_step, pY, \
-        // //     d1, k, dst_img_step, dst_img_step, i, dst_row_step, j, \
-        // //     idx, s1, (float)src_dev[s1], d1, (float)dst_dev[d1] \
-        // // );
+template <typename T>
+__device__ __forceinline__ T cast_from_float(float x);
 
-        // printf("\
-        //        || idx:%d, s1:%d,  src_dev[s1]:%f, d1:%d,  dst_dev[d1]:%f \
-        //        \n", \
-        //     idx, s1, (float)src_dev[s1], d1, (float)dst_dev[d1] \
-        // );
-	}
+template <>
+__device__ __forceinline__ float cast_from_float<float>(float x) {
+    return x;
+}
 
+template <>
+__device__ __forceinline__ __half cast_from_float<__half>(float x) {
+    return __float2half_rn(x);
+}
 
+// Coalesced GPU preprocess kernel:
+// Adjacent threads map to adjacent columns j within the same camera k,
+// giving 100% coalesced global writes and strong L1/L2 cache locality on reads.
+template <typename T>
+__global__ void preprocess_kernel_coalesced(const uint8_t *__restrict__ src_dev,
+                                            T *__restrict__ dst_dev,
+                                            int src_h, int src_w,
+                                            int dst_h, int dst_w,
+                                            int n_img,
+                                            float resize_radio,
+                                            float offset_h, float offset_w,
+                                            float inv_std0, float inv_std1, float inv_std2,
+                                            float bias0, float bias1, float bias2) {
+    int dst_hw = dst_h * dst_w;
+    int total = n_img * dst_hw;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int k = idx / dst_hw;
+    int rem = idx - k * dst_hw;
+    int i = rem / dst_w;
+    int j = rem - i * dst_w;
+
+    int pX = static_cast<int>(roundf(static_cast<float>(i) / resize_radio + offset_h));
+    int pY = static_cast<int>(roundf(static_cast<float>(j) / resize_radio + offset_w));
+
+    int dst_base = k * 3 * dst_hw + rem;
+    if (pX >= 0 && pX < src_h && pY >= 0 && pY < src_w) {
+        int src_hw = src_h * src_w;
+        int src_base = k * 3 * src_hw + pX * src_w + pY;
+        float c0 = static_cast<float>(__ldg(src_dev + src_base));
+        float c1 = static_cast<float>(__ldg(src_dev + src_base + src_hw));
+        float c2 = static_cast<float>(__ldg(src_dev + src_base + 2 * src_hw));
+
+        dst_dev[dst_base] = cast_from_float<T>(fmaf(c0, inv_std0, bias0));
+        dst_dev[dst_base + dst_hw] = cast_from_float<T>(fmaf(c1, inv_std1, bias1));
+        dst_dev[dst_base + 2 * dst_hw] = cast_from_float<T>(fmaf(c2, inv_std2, bias2));
+    }
 }
 
 PreprocessGPU::PreprocessGPU(
-    const int n_img, const int src_img_h, const int src_img_w, 
+    const int n_img, const int src_img_h, const int src_img_w,
     const int dst_img_h, const int dst_img_w, const int type_int,
     const float *mean_cpu, const float *std_cpu,
     const float offset_h, const float offset_w, const float resize_radio
-):
+) :
     n_img(n_img),
     src_img_h(src_img_h),
     src_img_w(src_img_w),
@@ -123,81 +160,59 @@ PreprocessGPU::PreprocessGPU(
     offset_w(offset_w),
     resize_radio(resize_radio)
 {
-    cudaMalloc((void**)&mean, 3 * sizeof(float));
-    cudaMemcpy(mean, mean_cpu, 3 * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMalloc((void**)&std, 3 * sizeof(float));
-    cudaMemcpy(std, std_cpu, 3 * sizeof(float), cudaMemcpyHostToDevice);
+    for (int i = 0; i < 3; ++i) {
+        mean_host[i] = mean_cpu[i];
+        std_host[i] = std_cpu[i];
+    }
+    CHECK_CUDA(cudaMalloc((void**)&mean, 3 * sizeof(float)));
+    CHECK_CUDA(cudaMemcpy(mean, mean_cpu, 3 * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMalloc((void**)&std, 3 * sizeof(float)));
+    CHECK_CUDA(cudaMemcpy(std, std_cpu, 3 * sizeof(float), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMalloc((void**)&(imgs_dev_processed), n_img * dst_img_h * dst_img_w * 3 * sizeof(float)));
 }
 
-PreprocessGPU::~PreprocessGPU(){
+PreprocessGPU::~PreprocessGPU() {
+    CHECK_CUDA(cudaFree(mean));
+    CHECK_CUDA(cudaFree(std));
     CHECK_CUDA(cudaFree(imgs_dev_processed));
 }
 
-void PreprocessGPU::DoPreprocess(const uchar *inputs){
+void PreprocessGPU::DoPreprocess(const uchar *inputs) {
+    DoPreprocess(inputs, imgs_dev_processed, 0);
+}
 
-    int src_row_step = src_img_w;
-    int dst_row_step = dst_img_w;
-
-    int src_img_step = src_img_w * src_img_h * 3;
-    int dst_img_step = dst_img_w * dst_img_h * 3;
-
-    dim3 grid(DIVUP(dst_img_h * dst_img_w * n_img,  NUM_THREADS));
+void PreprocessGPU::DoPreprocess(const uchar *inputs, void *outputs, cudaStream_t stream) {
+    int total = dst_img_h * dst_img_w * n_img;
+    dim3 grid(DIVUP(total, NUM_THREADS));
     dim3 block(NUM_THREADS);
+
+    float inv_std0 = 1.0f / std_host[0];
+    float inv_std1 = 1.0f / std_host[1];
+    float inv_std2 = 1.0f / std_host[2];
+    float bias0 = -mean_host[0] * inv_std0;
+    float bias1 = -mean_host[1] * inv_std1;
+    float bias2 = -mean_host[2] * inv_std2;
 
     int DataType_kFLOAT_int = int(nvinfer1::DataType::kFLOAT);  // 0
     int DataType_kHALF_int = int(nvinfer1::DataType::kHALF);    // 1
 
-    float *outputs = imgs_dev_processed;
-
-    if (type_int == DataType_kFLOAT_int)
-    {
-        // preprocess_kernel<<<grid, block, 0, stream>>>(
-        preprocess_kernel<<<grid, block>>>(
-                                                reinterpret_cast<const uint8_t *>(inputs),
-                                                reinterpret_cast<float *>(outputs),
-                                                src_row_step, 
-                                                dst_row_step, 
-                                                src_img_step,
-                                                dst_img_step, 
-                                                src_img_h, 
-                                                src_img_w, 
-                                                resize_radio,
-                                                resize_radio, 
-                                                offset_h, 
-                                                offset_w, 
-                                                reinterpret_cast<const float *>(mean), 
-                                                reinterpret_cast<const float *>(std),
-                                                dst_img_h, 
-                                                dst_img_w,
-                                                n_img);
-    }
-    else if (type_int == DataType_kHALF_int)
-    {
-        // printf("pre : half\n");
-        // preprocess_kernel<<<grid, block, 0, stream>>>(
-        preprocess_kernel<<<grid, block>>>(
-                                                reinterpret_cast<const uint8_t *>(inputs),
-                                                reinterpret_cast<__half *>(outputs),
-                                                src_row_step, 
-                                                dst_row_step, 
-                                                src_img_step,
-                                                dst_img_step, 
-                                                src_img_h, 
-                                                src_img_w, 
-                                                resize_radio,
-                                                resize_radio, 
-                                                offset_h, 
-                                                offset_w, 
-                                                reinterpret_cast<const float *>(mean), 
-                                                reinterpret_cast<const float *>(std),
-                                                dst_img_h, 
-                                                dst_img_w,
-                                                n_img);
-
-    }
-    else
-    {
-        printf("\tUnsupport datatype!\n");
+    if (type_int == DataType_kFLOAT_int) {
+        preprocess_kernel_coalesced<float><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const uint8_t *>(inputs),
+            reinterpret_cast<float *>(outputs),
+            src_img_h, src_img_w, dst_img_h, dst_img_w, n_img,
+            resize_radio, offset_h, offset_w,
+            inv_std0, inv_std1, inv_std2,
+            bias0, bias1, bias2);
+    } else if (type_int == DataType_kHALF_int) {
+        preprocess_kernel_coalesced<__half><<<grid, block, 0, stream>>>(
+            reinterpret_cast<const uint8_t *>(inputs),
+            reinterpret_cast<__half *>(outputs),
+            src_img_h, src_img_w, dst_img_h, dst_img_w, n_img,
+            resize_radio, offset_h, offset_w,
+            inv_std0, inv_std1, inv_std2,
+            bias0, bias1, bias2);
+    } else {
+        printf("Unsupported preprocess output type_int=%d!\n", type_int);
     }
 }

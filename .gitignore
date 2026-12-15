@@ -1,0 +1,15 @@
+# Build artifacts
+build/
+
+# Model weights & TensorRT engines
+*.engine
+*.plan
+*.onnx
+model/
+onnx_for_c_trt/
+
+# Large datasets & runtime outputs
+data/
+c++_output/
+output/
+debug_file_from_torch/

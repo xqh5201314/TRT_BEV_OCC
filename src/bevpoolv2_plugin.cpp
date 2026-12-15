@@ -19,21 +19,24 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 
-// /* customTRTBEVPoolV2的核函数接口部分 */
+// /* customTRTBEVPoolV2鐨勬牳鍑芥暟鎺ュ彛閮ㄥ垎 */
 void bev_pool_v2(int c, int n_intervals, const float* depth, const float* feat,
     const int* ranks_depth, const int* ranks_feat, const int* ranks_bev,
     const int* interval_starts, const int* interval_lengths, float* out, cudaStream_t stream);
-void bev_pool_v2_set_zero(int n_points, float* out);
+void bev_pool_v2_fp16(int c, int n_intervals, const __half* depth, const __half* feat,
+    const int* ranks_depth, const int* ranks_feat, const int* ranks_bev,
+    const int* interval_starts, const int* interval_lengths, __half* out, cudaStream_t stream);
+void bev_pool_v2_set_zero(int n_points, float* out, cudaStream_t stream);
 
 
 namespace nvinfer1
 {
 
-/********************注册PluginCreator*****************************/
+/********************娉ㄥ唽PluginCreator*****************************/
 REGISTER_TENSORRT_PLUGIN(TRTBEVPoolV2Creator);
 
 
-/*********************静态变量的申明*******************************/
+/*********************闈欐�佸彉閲忕殑鐢虫槑*******************************/
 // class TRTBEVPoolV2Creator
 PluginFieldCollection    TRTBEVPoolV2Creator::fc_ {};
 std::vector<PluginField> TRTBEVPoolV2Creator::attr_;
@@ -67,7 +70,9 @@ int32_t TRTBEVPoolV2::getNbOutputs() const noexcept {
  
 DataType TRTBEVPoolV2::getOutputDataType(int32_t index, DataType const *inputTypes, 
                                                                 int32_t nbInputs) const noexcept {
-    return DataType::kFLOAT;
+    (void)index;
+    (void)nbInputs;
+    return inputTypes[0];
 }
 
 DimsExprs TRTBEVPoolV2::getOutputDimensions(int32_t outputIndex, const DimsExprs *inputs, 
@@ -122,8 +127,11 @@ bool TRTBEVPoolV2::supportsFormatCombination(int32_t pos, const PluginTensorDesc
     // input[5] == interval_starts->kINT32
     // input[6] == interval_lengths->kINT32
     // output[0] == bev_feat->kFLOAT
-    if (pos == 0 || pos==1 || pos == 7) {
-        return (inOut[pos].type == DataType::kFLOAT &&
+    if (pos == 0) {
+        return (inOut[pos].type == DataType::kHALF || inOut[pos].type == DataType::kFLOAT) &&
+               inOut[pos].format == TensorFormat::kLINEAR;
+    } else if (pos == 1 || pos == 7) {
+        return (inOut[pos].type == inOut[0].type &&
                 inOut[pos].format == TensorFormat::kLINEAR);
     } else {
         return (inOut[pos].type == DataType::kINT32 &&
@@ -189,9 +197,15 @@ int TRTBEVPoolV2::enqueue(const nvinfer1::PluginTensorDesc *inputDesc,
 
     switch (data_type) {
         case nvinfer1::DataType::kFLOAT:
-            bev_pool_v2_set_zero(num_points, (float *)outputs[0]);
-            bev_pool_v2(feat_dims.d[3], interval_dims.d[0], (float *)inputs[0], (float *)inputs[1],
-            (int *)inputs[2], (int *)inputs[3], (int *)inputs[4], (int *)inputs[5],(int *)inputs[6], (float *)outputs[0],
+            cudaMemsetAsync(outputs[0], 0, static_cast<size_t>(num_points) * sizeof(float), stream);
+            bev_pool_v2(feat_dims.d[3], interval_dims.d[0], (const float *)inputs[0], (const float *)inputs[1],
+            (const int *)inputs[2], (const int *)inputs[3], (const int *)inputs[4], (const int *)inputs[5],(const int *)inputs[6], (float *)outputs[0],
+            stream);
+            break;
+        case nvinfer1::DataType::kHALF:
+            cudaMemsetAsync(outputs[0], 0, static_cast<size_t>(num_points) * sizeof(__half), stream);
+            bev_pool_v2_fp16(feat_dims.d[3], interval_dims.d[0], (const __half *)inputs[0], (const __half *)inputs[1],
+            (const int *)inputs[2], (const int *)inputs[3], (const int *)inputs[4], (const int *)inputs[5],(const int *)inputs[6], (__half *)outputs[0],
             stream);
             break;
         default:
