@@ -15,17 +15,20 @@ DoubleBufferPipeline::DoubleBufferPipeline(BEVDet &bevdet,
       img_n_(img_n),
       img_w_(img_w),
       img_h_(img_h),
+      crop_top_(bevdet.GetSafeCropTop()),
+      roi_h_(img_h - static_cast<size_t>(crop_top_)),
       voxel_num_(bevdet.GetOccVoxelNum()),
       backend_(backend) {
 
-    size_t img_bytes = img_n_ * 3 * img_w_ * img_h_ * sizeof(uchar);
+    size_t img_bytes = img_n_ * 3 * img_w_ * roi_h_ * sizeof(uchar);
     size_t occ_bytes = voxel_num_ * sizeof(uint8_t);
 
     for (int s = 0; s < 2; ++s) {
         CHECK_CUDA(cudaMalloc((void**)&slots_[s].imgs_dev, img_bytes));
         CHECK_CUDA(cudaMemset(slots_[s].imgs_dev, 0, img_bytes));
         CHECK_CUDA(cudaMallocHost((void**)&slots_[s].occ_u8_host, occ_bytes));
-        bevdet_.PrepareSlotGraph(s, slots_[s].imgs_dev, slots_[s].occ_u8_host);
+        CHECK_CUDA(cudaEventCreateWithFlags(&slots_[s].infer_done, cudaEventDisableTiming));
+        bevdet_.PrepareSlotGraph(s, slots_[s].imgs_dev, slots_[s].occ_u8_host, crop_top_);
     }
 
 #ifdef __HAVE_NVJPEG__
@@ -39,6 +42,7 @@ DoubleBufferPipeline::DoubleBufferPipeline(BEVDet &bevdet,
 
 DoubleBufferPipeline::~DoubleBufferPipeline() {
     for (int s = 0; s < 2; ++s) {
+        if (slots_[s].infer_done) CHECK_CUDA(cudaEventDestroy(slots_[s].infer_done));
         if (slots_[s].occ_u8_host) CHECK_CUDA(cudaFreeHost(slots_[s].occ_u8_host));
         if (slots_[s].imgs_dev) CHECK_CUDA(cudaFree(slots_[s].imgs_dev));
     }
@@ -47,11 +51,11 @@ DoubleBufferPipeline::~DoubleBufferPipeline() {
 void DoubleBufferPipeline::DecodeIntoSlot(int slot, const std::vector<std::vector<char>> &imgs_data) {
 #ifdef __HAVE_NVJPEG__
     if (backend_ == DecodeBackend::NVJPEG && nvdec_) {
-        nvdec_->decode(imgs_data, slots_[slot].imgs_dev);
+        nvdec_->decode(imgs_data, slots_[slot].imgs_dev, crop_top_);
         return;
     }
 #endif
-    decode_cpu(imgs_data, slots_[slot].imgs_dev, img_w_, img_h_);
+    decode_cpu(imgs_data, slots_[slot].imgs_dev, img_w_, img_h_, crop_top_);
 }
 
 PipelineStats DoubleBufferPipeline::RunSerial(int num_frames,
@@ -72,8 +76,8 @@ PipelineStats DoubleBufferPipeline::RunSerial(int num_frames,
         DecodeIntoSlot(slot, jpeg_bufs);
         auto d1 = high_resolution_clock::now();
 
-        bevdet_.LaunchSlotAsync(slot);
-        bevdet_.SyncInferStream();
+        bevdet_.LaunchSlotAsync(slot, slots_[slot].infer_done);
+        CHECK_CUDA(cudaEventSynchronize(slots_[slot].infer_done));
         auto d2 = high_resolution_clock::now();
 
         sum_dec += duration<double, std::milli>(d1 - d0).count();
@@ -109,7 +113,7 @@ PipelineStats DoubleBufferPipeline::RunPipelined(int num_frames,
     double sum_inf = 0.0;
     auto t_start = high_resolution_clock::now();
 
-    // Producer thread: decodes frame f into slot (f & 1) as soon as that slot is free
+    // Producer thread: decodes frame f into slot (f & 1) as soon as that slot is released
     std::thread decode_thread([&]() {
         CHECK_CUDA(cudaSetDevice(0));
         for (int f = 0; f < num_frames; ++f) {
@@ -134,7 +138,11 @@ PipelineStats DoubleBufferPipeline::RunPipelined(int num_frames,
         }
     });
 
-    // Consumer (calling thread): launches CUDA Graph on ready slot and releases slot on completion
+    // Consumer (calling thread): 2-deep lookahead CUDA Graph submission!
+    // Enqueues frame f's Graph onto infer_stream immediately (back-to-back with frame f-1 on GPU
+    // with zero inter-frame host round-trip gap), then blocking-waits on frame f-1's completion event.
+    int pending_slot = -1;
+    int pending_frame = -1;
     for (int f = 0; f < num_frames; ++f) {
         int slot = f & 1;
         {
@@ -143,21 +151,45 @@ PipelineStats DoubleBufferPipeline::RunPipelined(int num_frames,
         }
 
         auto i0 = high_resolution_clock::now();
-        bevdet_.LaunchSlotAsync(slot);
-        bevdet_.SyncInferStream();
+        bevdet_.LaunchSlotAsync(slot, slots_[slot].infer_done);
+
+        if (pending_slot != -1) {
+            CHECK_CUDA(cudaEventSynchronize(slots_[pending_slot].infer_done));
+            auto i1 = high_resolution_clock::now();
+            sum_inf += duration<double, std::milli>(i1 - i0).count();
+            last_slot_ = pending_slot;
+
+            if (handler) {
+                handler(pending_frame, slots_[pending_slot].occ_u8_host, voxel_num_);
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(slots_[pending_slot].mtx);
+                slots_[pending_slot].ready = false;
+            }
+            slots_[pending_slot].cv.notify_one();
+        }
+        pending_slot = slot;
+        pending_frame = f;
+    }
+
+    // Drain final in-flight frame
+    if (pending_slot != -1) {
+        auto i0 = high_resolution_clock::now();
+        CHECK_CUDA(cudaEventSynchronize(slots_[pending_slot].infer_done));
         auto i1 = high_resolution_clock::now();
         sum_inf += duration<double, std::milli>(i1 - i0).count();
-        last_slot_ = slot;
+        last_slot_ = pending_slot;
 
         if (handler) {
-            handler(f, slots_[slot].occ_u8_host, voxel_num_);
+            handler(pending_frame, slots_[pending_slot].occ_u8_host, voxel_num_);
         }
 
         {
-            std::lock_guard<std::mutex> lk(slots_[slot].mtx);
-            slots_[slot].ready = false;
+            std::lock_guard<std::mutex> lk(slots_[pending_slot].mtx);
+            slots_[pending_slot].ready = false;
         }
-        slots_[slot].cv.notify_one();
+        slots_[pending_slot].cv.notify_one();
     }
 
     decode_thread.join();

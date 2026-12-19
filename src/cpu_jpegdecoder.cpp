@@ -18,7 +18,7 @@ struct jpeg_error_handler {
     jmp_buf setjmp_buffer;
 };
 
-int decode_jpeg(const std::vector<char>& buffer, uchar* output) {
+int decode_jpeg(const std::vector<char>& buffer, uchar* output, int crop_top = 0) {
     struct jpeg_decompress_struct cinfo;
     struct jpeg_error_handler jerr;
     cinfo.err = jpeg_std_error(&jerr.pub);
@@ -52,12 +52,17 @@ int decode_jpeg(const std::vector<char>& buffer, uchar* output) {
         return EXIT_FAILURE;
     }
 
+    int skipped = 0;
+    if (crop_top > 0 && static_cast<JDIMENSION>(crop_top) < cinfo.output_height) {
+        skipped = static_cast<int>(jpeg_skip_scanlines(&cinfo, static_cast<JDIMENSION>(crop_top)));
+    }
+
     size_t row_stride = (size_t)cinfo.image_width * 3;
     while (cinfo.output_scanline < cinfo.output_height) {
         JSAMPROW rows[8];
         int n_rows = std::min<int>(8, cinfo.output_height - cinfo.output_scanline);
         for (int r = 0; r < n_rows; ++r) {
-            rows[r] = output + (cinfo.output_scanline + r) * row_stride;
+            rows[r] = output + (cinfo.output_scanline - skipped + r) * row_stride;
         }
         jpeg_read_scanlines(&cinfo, rows, n_rows);
     }
@@ -100,9 +105,10 @@ struct CpuDecodeCache {
 };
 } // namespace
 
-int decode_cpu(const std::vector<std::vector<char>> &files_data, uchar* out_imgs, size_t width, size_t height) {
+int decode_cpu(const std::vector<std::vector<char>> &files_data, uchar* out_imgs, size_t width, size_t height, int crop_top) {
     const size_t n = files_data.size();
-    const size_t img_bytes = width * height * 3;
+    const size_t roi_height = (crop_top > 0 && static_cast<size_t>(crop_top) < height) ? (height - static_cast<size_t>(crop_top)) : height;
+    const size_t img_bytes = width * roi_height * 3;
     const size_t total_bytes = n * img_bytes;
 
     static CpuDecodeCache cache;
@@ -110,7 +116,7 @@ int decode_cpu(const std::vector<std::vector<char>> &files_data, uchar* out_imgs
 
     std::atomic<int> failed(0);
     cache.pool->run_parallel(n, [&](size_t i) {
-        if (decode_jpeg(files_data[i], cache.pinned_host + i * img_bytes) != EXIT_SUCCESS) {
+        if (decode_jpeg(files_data[i], cache.pinned_host + i * img_bytes, crop_top) != EXIT_SUCCESS) {
             failed.store(1);
         }
     });
@@ -120,7 +126,7 @@ int decode_cpu(const std::vector<std::vector<char>> &files_data, uchar* out_imgs
 
     CHECK_CUDA(cudaMemcpyAsync(cache.dev_staging, cache.pinned_host, total_bytes,
                                cudaMemcpyHostToDevice, cache.stream));
-    convert_RGBHWC_to_BGRCHW_batch(cache.dev_staging, out_imgs, (int)n, (int)height, (int)width, cache.stream);
+    convert_RGBHWC_to_BGRCHW_batch(cache.dev_staging, out_imgs, (int)n, (int)roi_height, (int)width, cache.stream);
     CHECK_CUDA(cudaStreamSynchronize(cache.stream));
     return EXIT_SUCCESS;
 }

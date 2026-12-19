@@ -82,7 +82,7 @@ public:
     nvjpegDecoder(){}
     nvjpegDecoder(size_t n, size_t _fmt);
 
-    int decode(const std::vector<std::vector<char>> &imgs_data, uchar* out_imgs);
+    int decode(const std::vector<std::vector<char>> &imgs_data, uchar* out_imgs, int crop_top = 0);
     int init();
     ~nvjpegDecoder();
 private:
@@ -96,6 +96,7 @@ private:
     share_params share_param;
     std::vector<decode_params_t> params;
     std::unique_ptr<FixedThreadPool> pool;
+    int last_crop_top = -1;
 
 };
 

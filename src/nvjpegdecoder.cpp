@@ -74,11 +74,13 @@ nvjpegDecoder::nvjpegDecoder(size_t n, size_t _fmt)
     init();
 }
 
-int nvjpegDecoder::decode(const std::vector<std::vector<char>> &files_data, uchar* out_imgs) {
+int nvjpegDecoder::decode(const std::vector<std::vector<char>> &files_data, uchar* out_imgs, int crop_top) {
     const size_t n = files_data.size();
-    // Parse dimensions once (or if changed) and bind zero-copy output planes directly into out_imgs
+    bool roi_changed = (crop_top != last_crop_top);
+    // Parse dimensions once and bind zero-copy ROI output planes directly into out_imgs
     for (size_t i = 0; i < n; i++) {
-        if (widths[i] == 0 || heights[i] == 0) {
+        bool first_init = (widths[i] == 0 || heights[i] == 0);
+        if (first_init) {
             int w[NVJPEG_MAX_COMPONENT];
             int h[NVJPEG_MAX_COMPONENT];
             int channels = 0;
@@ -89,7 +91,16 @@ int nvjpegDecoder::decode(const std::vector<std::vector<char>> &files_data, ucha
             widths[i] = w[0];
             heights[i] = h[0];
         }
-        size_t plane_sz = (size_t)widths[i] * (size_t)heights[i];
+        int effective_crop = (crop_top > 0 && crop_top < heights[i]) ? crop_top : 0;
+        int roi_h = heights[i] - effective_crop;
+        if (first_init || roi_changed) {
+            if (effective_crop > 0) {
+                CHECK_NVJPEG(nvjpegDecodeParamsSetROI(params[i].nvjpeg_decode_params, 0, effective_crop, widths[i], roi_h));
+            } else {
+                CHECK_NVJPEG(nvjpegDecodeParamsSetROI(params[i].nvjpeg_decode_params, 0, 0, -1, -1));
+            }
+        }
+        size_t plane_sz = (size_t)widths[i] * (size_t)roi_h;
         uchar *img_base = out_imgs + i * 3 * plane_sz;
         if (share_param.fmt == NVJPEG_OUTPUT_RGBI || share_param.fmt == NVJPEG_OUTPUT_BGRI) {
             iout[i].channel[0] = img_base;
@@ -109,6 +120,7 @@ int nvjpegDecoder::decode(const std::vector<std::vector<char>> &files_data, ucha
             }
         }
     }
+    last_crop_top = crop_top;
 
     pool->run_parallel(n, [&](size_t i) {
         decode_single_image_fast(files_data[i], iout[i], params[i], share_param);

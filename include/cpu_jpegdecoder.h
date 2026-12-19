@@ -4,6 +4,6 @@
 #include <vector>
 #include "common.h"
 
-int decode_cpu(const std::vector<std::vector<char>> &files_data, uchar* out_imgs, size_t width, size_t height);
+int decode_cpu(const std::vector<std::vector<char>> &files_data, uchar* out_imgs, size_t width, size_t height, int crop_top = 0);
 
 #endif

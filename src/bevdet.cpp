@@ -1008,7 +1008,16 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
     CHECK_CUDA(cudaEventDestroy(e4));
 }
 
-void BEVDet::PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host) {
+int BEVDet::GetSafeCropTop() const {
+    if (!preprocess_ptr || preprocess_ptr->offset_h <= 0.0f) return 0;
+    // Align downward to 16-row JPEG MCU boundary so both libjpeg_skip_scanlines and nvjpeg ROI
+    // stay fast and 100% cover the minimum sampled row roundf(offset_h).
+    int raw_top = static_cast<int>(std::floor(preprocess_ptr->offset_h));
+    int aligned = (raw_top / 16) * 16;
+    return (aligned > 0 && aligned < src_img_h) ? aligned : 0;
+}
+
+void BEVDet::PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host, int src_y_offset) {
     assert(slot == 0 || slot == 1);
     if (slot_graph_exec[slot]) {
         CHECK_CUDA(cudaGraphExecDestroy(slot_graph_exec[slot]));
@@ -1021,14 +1030,14 @@ void BEVDet::PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_h
 
     size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
     // Warmup once on stream so TRT lazy initialization finishes prior to graph capture
-    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream);
+    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream, src_y_offset);
     trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
     pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
     CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
     CHECK_CUDA(cudaStreamSynchronize(infer_stream));
 
     CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeGlobal));
-    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream);
+    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream, src_y_offset);
     trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
     pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
     CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
@@ -1037,9 +1046,18 @@ void BEVDet::PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_h
     slot_graph_ready[slot] = true;
 }
 
-void BEVDet::LaunchSlotAsync(int slot) {
+void BEVDet::LaunchSlotAsync(int slot, cudaEvent_t done_event) {
     assert((slot == 0 || slot == 1) && slot_graph_ready[slot]);
     CHECK_CUDA(cudaGraphLaunch(slot_graph_exec[slot], infer_stream));
+    if (done_event) {
+        CHECK_CUDA(cudaEventRecord(done_event, infer_stream));
+    }
+    // Force WDDM / CUDA driver to flush the command buffer immediately to GPU hardware
+    // so back-to-back lookahead Graph launches execute without waiting for a later sync call.
+    cudaError_t q = cudaStreamQuery(infer_stream);
+    if (q != cudaSuccess && q != cudaErrorNotReady) {
+        CHECK_CUDA(q);
+    }
 }
 
 void BEVDet::SyncInferStream() {

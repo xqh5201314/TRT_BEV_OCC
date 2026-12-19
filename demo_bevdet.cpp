@@ -247,6 +247,9 @@ void TestSample(YAML::Node &config, const std::string &mode = "", int pipe_frame
 }
 
 int main(int argc, char **argv){
+    // Use blocking sync instead of default spin-wait so host threads do not burn 100% CPU
+    // inside cuStreamSynchronize/cudaEventSynchronize while waiting for GPU inference.
+    cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
     Getinfo();
     if(argc < 2){
         printf("Need a configure yaml! Exit!\n");

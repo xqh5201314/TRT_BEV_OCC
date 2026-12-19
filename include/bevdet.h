@@ -122,8 +122,9 @@ public:
     // Double-buffered pipeline support (2 independent CUDA Graphs bound to slot input/output buffers)
     size_t GetOccVoxelNum() const { return occ_voxel_num; }
     cudaStream_t GetInferStream() const { return infer_stream; }
-    void PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host);
-    void LaunchSlotAsync(int slot);
+    int GetSafeCropTop() const;
+    void PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host, int src_y_offset = 0);
+    void LaunchSlotAsync(int slot, cudaEvent_t done_event = nullptr);
     void SyncInferStream();
     void SaveOccLabel(const uint8_t* occ_u8_host);
 

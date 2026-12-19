@@ -110,7 +110,8 @@ __device__ __forceinline__ __half cast_from_float<__half>(float x) {
 template <typename T>
 __global__ void preprocess_kernel_coalesced(const uint8_t *__restrict__ src_dev,
                                             T *__restrict__ dst_dev,
-                                            int src_h, int src_w,
+                                            int src_roi_h, int src_w,
+                                            int src_y_offset,
                                             int dst_h, int dst_w,
                                             int n_img,
                                             float resize_radio,
@@ -127,12 +128,12 @@ __global__ void preprocess_kernel_coalesced(const uint8_t *__restrict__ src_dev,
     int i = rem / dst_w;
     int j = rem - i * dst_w;
 
-    int pX = static_cast<int>(roundf(static_cast<float>(i) / resize_radio + offset_h));
+    int pX = static_cast<int>(roundf(static_cast<float>(i) / resize_radio + offset_h)) - src_y_offset;
     int pY = static_cast<int>(roundf(static_cast<float>(j) / resize_radio + offset_w));
 
     int dst_base = k * 3 * dst_hw + rem;
-    if (pX >= 0 && pX < src_h && pY >= 0 && pY < src_w) {
-        int src_hw = src_h * src_w;
+    if (pX >= 0 && pX < src_roi_h && pY >= 0 && pY < src_w) {
+        int src_hw = src_roi_h * src_w;
         int src_base = k * 3 * src_hw + pX * src_w + pY;
         float c0 = static_cast<float>(__ldg(src_dev + src_base));
         float c1 = static_cast<float>(__ldg(src_dev + src_base + src_hw));
@@ -178,13 +179,16 @@ PreprocessGPU::~PreprocessGPU() {
 }
 
 void PreprocessGPU::DoPreprocess(const uchar *inputs) {
-    DoPreprocess(inputs, imgs_dev_processed, 0);
+    DoPreprocess(inputs, imgs_dev_processed, 0, 0);
 }
 
-void PreprocessGPU::DoPreprocess(const uchar *inputs, void *outputs, cudaStream_t stream) {
+void PreprocessGPU::DoPreprocess(const uchar *inputs, void *outputs, cudaStream_t stream, int src_y_offset) {
     int total = dst_img_h * dst_img_w * n_img;
     dim3 grid(DIVUP(total, NUM_THREADS));
     dim3 block(NUM_THREADS);
+
+    int safe_y_off = (src_y_offset > 0 && src_y_offset < src_img_h) ? src_y_offset : 0;
+    int src_roi_h = src_img_h - safe_y_off;
 
     float inv_std0 = 1.0f / std_host[0];
     float inv_std1 = 1.0f / std_host[1];
@@ -200,7 +204,7 @@ void PreprocessGPU::DoPreprocess(const uchar *inputs, void *outputs, cudaStream_
         preprocess_kernel_coalesced<float><<<grid, block, 0, stream>>>(
             reinterpret_cast<const uint8_t *>(inputs),
             reinterpret_cast<float *>(outputs),
-            src_img_h, src_img_w, dst_img_h, dst_img_w, n_img,
+            src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
             resize_radio, offset_h, offset_w,
             inv_std0, inv_std1, inv_std2,
             bias0, bias1, bias2);
@@ -208,7 +212,7 @@ void PreprocessGPU::DoPreprocess(const uchar *inputs, void *outputs, cudaStream_
         preprocess_kernel_coalesced<__half><<<grid, block, 0, stream>>>(
             reinterpret_cast<const uint8_t *>(inputs),
             reinterpret_cast<__half *>(outputs),
-            src_img_h, src_img_w, dst_img_h, dst_img_w, n_img,
+            src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
             resize_radio, offset_h, offset_w,
             inv_std0, inv_std1, inv_std2,
             bias0, bias1, bias2);

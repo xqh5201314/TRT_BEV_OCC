@@ -23,7 +23,7 @@ public:
     );
 
     void DoPreprocess(const uchar *inputs);
-    void DoPreprocess(const uchar *inputs, void *outputs, cudaStream_t stream = 0);
+    void DoPreprocess(const uchar *inputs, void *outputs, cudaStream_t stream = 0, int src_y_offset = 0);
     ~PreprocessGPU();
 
 public:

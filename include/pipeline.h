@@ -59,6 +59,7 @@ private:
     struct Slot {
         uchar* imgs_dev = nullptr;
         uint8_t* occ_u8_host = nullptr;
+        cudaEvent_t infer_done = nullptr;
         bool ready = false;
         int frame_idx = -1;
         std::mutex mtx;
@@ -69,6 +70,8 @@ private:
     size_t img_n_;
     size_t img_w_;
     size_t img_h_;
+    int crop_top_ = 0;
+    size_t roi_h_ = 0;
     size_t voxel_num_;
     DecodeBackend backend_;
     Slot slots_[2];

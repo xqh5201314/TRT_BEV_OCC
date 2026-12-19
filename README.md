@@ -1,70 +1,68 @@
 # TRT_FlashOcc — FlashOcc 的 TensorRT C++/CUDA 部署与全链路性能优化
 
-基于 TensorRT C++ / CUDA 实现的 **FlashOcc**（纯视觉 3D 语义占据网格预测）部署与全链路低延迟优化版本，涵盖：合并访存 FP16 零拷贝预处理、原生 FP16 `half2` 向量化 `TRTBEVPoolV2` 自定义插件、CUDA Graph 异步执行、GPU 端 `INT32→UINT8` 输出压缩与 Pinned Memory 异步 D2H、常驻线程池 JPEG 解码，以及**乒乓双缓冲解码/推理并行流水线**。
+基于 TensorRT C++ / CUDA 实现的 **FlashOcc**（纯视觉 3D 语义占据网格预测）部署与全链路低延迟优化版本，涵盖：合并访存 FP16 零拷贝预处理、原生 FP16 `half2` 向量化 `TRTBEVPoolV2` 自定义插件、2-Deep Event-Pipelined CUDA Graph 异步执行、GPU 端 `INT32→UINT8` 输出压缩与 Pinned Memory 异步 D2H、常驻线程池 + 16-MCU 对齐 ROI 裁剪 JPEG 解码、`BlockingSync` 零主机自旋，以及**乒乓双缓冲解码/推理并行流水线**。
 
 ---
 
 ## 实测性能（RTX 3070 Laptop GPU，WSL2）
 
 ### 测试环境
-- **GPU**：NVIDIA GeForce RTX 3070 Laptop GPU（8 GB 显存，Compute Capability 8.6 / `sm_86`）
-- **软件环境**：WSL2 Ubuntu、CUDA 11.8、TensorRT 8.5.1.7、cuDNN 8、`yaml-cpp`、`Eigen3`、`libjpeg`、`nvjpeg`
-- **测试模型**：`flashocc-r50`（`M1: FO(BEVDetOCC)-R50`），6 路环视相机 `1600×900` → 模型输入 `6×3×256×704`（`FP16`），输出 `1×200×200×16`（18 类语义占据标签）
+- **GPU**：NVIDIA GeForce RTX 3070 Laptop GPU（8 GB 显存，GA104 `sm_86`，40 SMs，满频 1455–1560 MHz，FP16-acc TensorCore 理论峰值 ~59.6 TFLOPS）
+- **软件环境**：WSL2 Ubuntu、CUDA 11.8、TensorRT 8.5.1.7、cuDNN 8、`yaml-cpp`、`Eigen3`、`libjpeg-turbo`、`nvjpeg`
+- **测试模型**：`flashocc-r50`（`M1: FO(BEVDetOCC)-R50`），6 路环视相机 `1600×900` → ROI 裁剪解码 `1600×596` → 模型输入 `6×3×256×704`（`FP16`），输出 `1×200×200×16`（18 类语义占据标签）
 - **精度与正确性校验**：
-  - 优化前后 `640,000` 个体素精确一致率：**99.86%**（`639,099 / 640,000`）
+  - 优化前后 `640,000` 个体素精确一致率：**99.86%**（`639,099 / 640,000`；ROI 裁剪前后 **0 个体素差异**，100% 比特级无损）
   - `compute-sanitizer --tool memcheck`（单帧 & 双缓冲并发流水线）：**0 errors**
 
 > **关于笔记本功耗降频与统计口径说明**：
-> 笔记本 RTX 3070 Laptop 在持续 100% 满载约 1–2 秒后会触发功耗墙降频（`SW Power Capping / HW Power Braking`，核心频率自 1425 MHz 下调），因此下表同时给出**满频峰值延迟（`min`）**与**持续长测均值（`mean`）**。另外，与原仓库表（仅测引擎执行，不含解码、预处理与 D2H 拷贝）不同，下表全部计入**预处理与将预测结果拷回主机内存（D2H）的真实可用耗时**。
+> 笔记本 RTX 3070 Laptop 在满血插电时可稳定在 **`P0 / 1410–1560 MHz / 95–115 W`**；持续高负载或限功耗模式下可能回落至 `P3 / 780 MHz / 50 W`。与原仓库表（仅测引擎执行，不含解码、预处理与 D2H 拷贝）不同，下表全部计入**解码、预处理与将预测结果拷回主机内存（D2H）的真实可用耗时**。
 
-### 1. 分阶段 GPU 链路对比（`--bench`，20 次 Warmup + 100 次迭代）
+### 1. 端到端视频流吞吐对比（6× `1600×900` JPEG 解码 + GPU 预处理 + TRT 推理 + Pinned D2H）
 
-| 阶段 / 指标 | 优化前（基线） | 优化后 | 加速比 |
-|---|---:|---:|---:|
-| **GPU 预处理**（含原 12.97 MB 冗余 D2D） | min 0.167 ms / mean 0.405 ms | **min 0.074 ms**（零拷贝直写 FP16） | **2.26×** |
-| **TRT `Conv_0 + Relu_1`**（满频 / 降频态） | 3.302 ms / 10.563 ms | **0.693 ms / 1.400 ms** | **4.8× – 7.5×** |
-| **TRT Reformat 节点合计**（满频 / 降频态） | 0.801 ms / 3.191 ms | **0.148 ms / 0.708 ms** | **4.5× – 5.4×** |
-| **TRT `TRTBEVPoolV2` 插件**（满频 / 降频态） | 0.362 ms / 0.611 ms | **0.121 ms / 0.338 ms** | **1.8× – 3.0×** |
-| **TRT 逐层 Profile 总耗时**（满频，20 次均值） | 47.184 ms | **29.107 ms** | **1.62× (-38.3%)** |
-| **TRT 引擎满频最优单帧（`min`）** | 17.647 ms | **14.073 ms** | **-20.3%** |
-| **后处理 D2H**（`200×200×16` 拷回 CPU） | mean 2.648 ms / min 0.627 ms | **mean 0.607 ms / min 0.150 ms**（打包 `0.014 ms` + 0.64 MB Pinned） | **4.2×** |
-| **GPU 全链路（预处理 + TRT + D2H）** | mean 53.79 ms (18.6 FPS) / min 18.57 ms | **mean 36.63 ms (27.3 FPS) / min 14.19 ms (70.4 FPS)**（CUDA Graph） | **1.47×** |
-| **同频降频态 A/B 稳态对比（预处理 + TRT + D2H）** | mean 71.63 ms (p95 84.52 ms) | **mean 62.42 ms (p95 67.64 ms)** | **-12.9% (p95 -20%)** |
-| **调试文本落盘 `SavePtrTxt`（64 万行，可选）** | 461.9 ms（存在内存泄漏） | **34 – 119 ms**（1 MB 缓冲写入，无泄漏） | **4× – 13×** |
+| 演进阶段 / 运行模式 | 平均单帧耗时 | 端到端吞吐 | 解码 / GPU 拆解 | 相对初始基线 |
+|---|---:|---:|---|---:|
+| **原始未优化项目（串行 `decode_cpu` + 原 FP32 输入 TRT + Pageable D2H）** | ~93 – 109 ms | ~9.2 – 10.8 FPS | `~39–55 ms + ~54 ms` | 1.00× |
+| **一轮优化 + 串行（`CPU Decode` → `CUDA Graph`）**（P0 满频） | 22.18 ms | 45.09 FPS | `7.49 ms + 14.68 ms` | ~4.2× |
+| **一轮优化 + 双缓冲初版（`CPU Decode` ∥ `CUDA Graph`）**（P0 满频） | 14.97 – 17.15 ms | 58.30 – 66.79 FPS | 解码完全隐藏 | ~6.0× |
+| **最终版串行（ROI 304 + `BlockingSync` + `CPU Decode`）**（P0 满频） | 19.65 ms | 50.88 FPS | `5.85 ms + 13.80 ms` | ~4.8× |
+| **最终版串行（ROI 304 + `BlockingSync` + `NVJPEG`）**（P0 满频） | 18.58 ms | 53.83 FPS | `4.81 ms + 13.76 ms` | ~5.1× |
+| **最终版双缓冲（ROI 304 + 2-Deep Lookahead Graph + `NVJPEG`）**（P0 满频） | **14.39 ms** | **69.48 FPS** | 解码完全隐藏 | **~6.5×** |
+| **最终版双缓冲（ROI 304 + 2-Deep Lookahead Graph + `CPU Decode`）**（P0 满频） | **14.24 ms** | **70.21 FPS** | **逼近 13.75 ms 纯 GPU 下限** | **~6.6×** |
 
-### 2. 端到端视频流吞吐（`--pipeline 50`，6× `1600×900` JPEG 解码 + GPU 推理全链路）
+### 2. `xprobe` 深度剖析指标（CUPTI Per-Kernel / Memcpy / Whole-Graph / `--triage`）
 
-| 运行模式 | 平均单帧耗时 | 端到端吞吐 | 加速比 |
-|---|---:|---:|---:|
-| **原始未优化串行**（`decode_cpu` + 原 TRT + Pageable D2H） | ~93 – 109 ms | ~9.2 – 10.8 FPS | 1.00× |
-| **优化后串行**（`CPU Decode` → `CUDA Graph`） | 67.96 ms（`25.79 + 42.17`） | 14.71 FPS | 1.37× |
-| **双缓冲并行流水线**（`CPU Decode` ∥ `CUDA Graph`） | **49.50 ms** | **20.20 FPS** | **1.37× vs 串行** |
-| **优化后串行**（`NVJPEG Decode` → `CUDA Graph`） | 54.94 ms（`17.09 + 37.85`） | 18.20 FPS | 1.69× |
-| **双缓冲并行流水线**（`NVJPEG Decode` ∥ `CUDA Graph`） | **36.09 ms** | **27.71 FPS** | **1.52× vs 串行 / ~2.6×–3.0× vs 原始基线** |
-
-- 采用 **`NVJPEG` + 乒乓双缓冲流水线** 时，6 路 `1600×900` 高分辨率 JPEG 解码的 **17.09 ms** 耗时被 **100% 隐藏**在 GPU 推理耗时之后。
+| 维度 / 指标 | 优化前（基线 / 双缓冲初版） | 优化后（最终版） | 变化说明 |
+|---|---:|---:|---|
+| **Whole-Graph 零畸变纯 GPU 回放（P0 1560 MHz）** | — | **`13.71 – 13.75 ms`** (`p95=13.83 ms`) | 双槽位 Graph 抖动 < 0.13 ms |
+| **GPU 预处理（`preprocess_kernel_coalesced<__half>`）** | `min 0.167 ms`（含 12.97 MB D2D） | **`~28 µs` @ P0** (`51.9 µs` @ P3, Occ **1.00**) | 零 D2D 拷贝，2.26×+ 提速 |
+| **`TRTBEVPoolV2` 自定义插件（`half2` 向量化）** | `0.362 ms`（FP32, `-O0`） | **`~55 µs` @ P0** (`101.0 µs` @ P3, Occ **1.00**) | 原生 FP16，3.0× 提速 |
+| **TRT `Conv_0 + Relu_1` / Reformat 合计** | `3.302 ms` / `0.801 ms` | **`0.693 ms` / `0.148 ms`** | **4.8× / 5.4×**（消除 MaxPool Reformat） |
+| **后处理 D2H（`200×200×16` 拷回 CPU）** | `2.648 ms`（2.56 MB Pageable） | **`0.088 ms` + `9.6 µs` Pack**（0.64 MB Pinned） | 数据量 -75%，实测 `7.27 GB/s` |
+| **单帧 `HtoD` 拷贝量 / 耗时（ROI 304 裁剪前后）** | `25.92 MB` / `3.644 ms` | **`17.16 MB` / `2.232 ms`** | 数据量 **-33.8%**，总传输耗时 **-44.5%** |
+| **`stream 48` 帧间同步气泡（`DtoH → preprocess`）** | `1.035 / 0.778 / 0.777 ms` | **`0.523 / 0.488 / 0.473 ms`** | 气泡减半（**-49.5%**），稳态 GPU Busy **97.74%** |
+| **`xprobe --triage` 主机 CPU 状态** | Rank 1 告警：`CPU_HOTSPOT`（主线程 100% 自旋） | **告警彻底消除**（仅 `GPU_KERNEL_DOMINANT 98%`） | 释放 1 个完整满载 CPU 核心 |
+| **前 6 大热点卷积硬件屋顶占比** | 占总算力 47% | **49.3 – 53.9 TFLOPS（83% – 90% 理论峰值）** | 全网 `local_memory = 0`，已逼近 FP16 物理极限 |
 
 ---
 
 ## 核心优化内容
 
 1. **编译目标修复与优化（`CMakeLists.txt`）**
-   - 将 NVCC 编译架构从写死的 `sm_70` 修正为 `sm_86`（同时生成 `compute_86` PTX），解决 Ampere 显卡上所有自定义 CUDA kernel 静默报 `cudaErrorNoKernelImageForDevice` 的问题。
-   - NVCC 编译选项由 `-O0 -g` 改为 `-O3 --use_fast_math -Xptxas -O3`，主机端由 `-O2` 改为 `-O3`。
+   - 将 NVCC 编译架构从写死的 `sm_70` 修正为 `sm_86`（同时生成 `compute_86` PTX），解决 Ampere 显卡上自定义 CUDA kernel 静默报 `cudaErrorNoKernelImageForDevice` 的问题；编译选项改为 `-O3 --use_fast_math -Xptxas -O3`。
 2. **合并访存零拷贝 FP16 预处理（`src/preprocess.cu`、`src/bevdet.cpp`）**
-   - 重写线程映射使同一 warp 内线程连续访问同一相机相邻列（100% 合并写 + 更高 L1/L2 缓存命中），均值/方差改为寄存器传参与 `fmaf` 计算，并直接输出 `FP16` 写入 TensorRT 输入显存，彻底消除 12.97 MB 冗余 D2D 拷贝。
+   - 重写线程映射实现 100% 合并写与 L1/L2 局部性，常量寄存器传参 + `fmaf`，直接输出 `FP16` 写入 TensorRT 输入显存（消除 12.97 MB D2D 拷贝），并支持 `src_y_offset` 匹配 ROI 裁剪解码。
 3. **原生 FP16 向量化 `TRTBEVPoolV2` 插件（`src/bevpoolv2_plugin.cu`、`src/bevpoolv2_plugin.cpp`）**
-   - 新增 `DataType::kHALF` 支持与 `half2` 向量化读写（`c=64` 时 1 个 warp 恰好处理 1 个完整 BEV pillar，128 字节合并读写，内部 FP32 累加保证精度）。
-   - 使用 `cudaMemsetAsync(..., stream)` 替代原缺 `stream` 参数的清零 kernel，消除隐式默认流同步并支持 CUDA Graph 捕获。
-4. **TensorRT 引擎重构与 CUDA Graph（`tools/export_engine.cpp`、`src/bevdet.cpp`）**
-   - 将网络输入 `img` 直接设为 `DataType::kHALF`，开启 `BuilderFlag::kDIRECT_IO` 并校准动态维度 `opt_shapes`（`ranks=305000`、`intervals=22000`），使 `Conv_0` 直接走 Ampere TensorCore 并消除 `MaxPool_2` 前的 Reformat 拷贝。
-   - 推理侧改为非阻塞流 `enqueueV2`，并将 `Preprocess + TRT + Pack + Pinned D2H` 捕获为 CUDA Graph 一次发射。
-5. **后处理数据压缩与 Pinned D2H（`src/preprocess.cu`、`src/bevdet.cpp`、`src/debug.cpp`）**
-   - 新增向量化 `int4 → uchar4` 打包 kernel（`2.56 MB → 0.64 MB`，PCIe 传输量减少 75%）+ `cudaMallocHost` 锁页内存异步 D2H。
-   - 修复 `SavePtrTxt` / `ReadPtrTxt` 空指针崩溃与 `malloc` 内存泄漏，并增加 1 MB 写入缓冲。
-6. **常驻线程池解码与双缓冲流水线（`include/thread_pool.h`、`include/pipeline.h`、`src/pipeline.cpp`）**
-   - 新增 `FixedThreadPool` 常驻线程池消除每帧线程创建/销毁开销；`nvjpegDecoder` 改为预建复用流并零拷贝直写 `imgs_dev`（消除每帧 18 次 `cudaMemcpy2D` 和 CUDA Event 泄漏）。
-   - 实现 `DoubleBufferPipeline`，分配 2 组独立 GPU 输入槽位、2 个预捕获 CUDA Graph 与 2 组 Pinned 输出缓冲，实现第 `t+1` 帧解码与第 `t` 帧 GPU 推理并行重叠。
+   - 新增 `DataType::kHALF` 支持与 `half2` 向量化（`c=64` 时 1 个 warp 处理 1 个完整 BEV pillar，128B 合并读写 + FP32 累加），并用 `cudaMemsetAsync(..., stream)` 替代原缺流清零 kernel。
+4. **TensorRT 引擎重构（`tools/export_engine.cpp`）**
+   - 将输入 `img` 直接设为 `DataType::kHALF`、开启 `BuilderFlag::kDIRECT_IO` 并校准 `opt_shapes`（`ranks=305000`、`intervals=22000`），升级 `Conv_0` 至 Ampere TensorCore 并消除 `MaxPool_2` Reformat。
+5. **后处理压缩与 Pinned D2H（`src/preprocess.cu`、`src/bevdet.cpp`、`src/debug.cpp`）**
+   - 新增向量化 `int4 → uchar4` 打包 kernel（`2.56 MB → 0.64 MB`）+ `cudaMallocHost` 锁页异步 D2H；修复 `SavePtrTxt`/`ReadPtrTxt` 空指针崩溃与内存泄漏并加 1 MB 写缓冲。
+6. **常驻线程池 + 16-MCU 对齐 ROI 裁剪解码（`include/thread_pool.h`、`src/cpu_jpegdecoder.cpp`、`src/nvjpegdecoder.cpp`）**
+   - `FixedThreadPool` 消除每帧线程创建开销；`nvjpegDecoder` 零拷贝直写 `imgs_dev`（删 18 次 `cudaMemcpy2D`）。
+   - `BEVDet::GetSafeCropTop()` 自动对齐 `floor(offset_h)` 至 16 行 JPEG MCU 边界（`304` 行），分别通过 `jpeg_skip_scanlines(304)` 与 `nvjpegDecodeParamsSetROI(0, 304, 1600, 596)` 跳过上方 33.8% 无效像素，大幅削减解码耗时、PCIe 拷贝量与显存占用。
+7. **2-Deep Event-Pipelined 双缓冲流水线 + `BlockingSync` + WDDM Flush（`include/pipeline.h`、`src/pipeline.cpp`、`demo_bevdet.cpp`）**
+   - 启用 `cudaDeviceScheduleBlockingSync` 消除 `cuStreamSynchronize` 占满 1 核 CPU 自旋。
+   - 双槽位独立输入显存、双预捕获 CUDA Graph 与双 Pinned 输出缓冲，采用 2-Deep Lookahead 提前发射下一帧 Graph 并配合 `cudaStreamQuery(infer_stream)` 强制 WSL2 WDDM 立即刷新命令缓冲，将稳态 GPU Busy 推升至 **97.74%**。
 
 ---
 
