@@ -109,6 +109,8 @@ cuda_add_executable(bevdemo
     src/alignbev_plugin.cu
     src/gatherbev_plugin.cpp
     src/gatherbev_plugin.cu
+    src/occhead_plugin.cpp
+    src/occhead_plugin.cu
 
     src/debug.cpp
 )
@@ -132,12 +134,15 @@ cuda_add_executable(export
   src/alignbev_plugin.cu
   src/gatherbev_plugin.cpp
   src/gatherbev_plugin.cu
+  src/occhead_plugin.cpp
+  src/occhead_plugin.cu
 )
 
 target_link_libraries(export 
   libnvinfer.so
   libnvonnxparser.so
   libz.so
+  pthread
 )
 
 # cuda_add_library(preprocess_plugin SHARED src/preprocess_plugin.cu)

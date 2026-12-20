@@ -1,0 +1,474 @@
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <mutex>
+
+namespace {
+
+// ============================================================================
+// Ampere sm_86 PTX primitives: cp.async, ldmatrix, mma.m16n8k16.f16
+// ============================================================================
+
+__device__ __forceinline__ unsigned smem_u32addr(const void *smem_ptr) {
+    return static_cast<unsigned>(__cvta_generic_to_shared(smem_ptr));
+}
+
+__device__ __forceinline__ void cp_async_cg_16(void *smem_ptr, const void *gmem_ptr) {
+#if __CUDA_ARCH__ >= 800
+    unsigned addr = smem_u32addr(smem_ptr);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(gmem_ptr));
+#else
+    *reinterpret_cast<uint4 *>(smem_ptr) = *reinterpret_cast<const uint4 *>(gmem_ptr);
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+#endif
+}
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3,
+                                            const void *smem_ptr) {
+    unsigned addr = smem_u32addr(smem_ptr);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x2(uint32_t &r0, uint32_t &r1, const void *smem_ptr) {
+    unsigned addr = smem_u32addr(smem_ptr);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1)
+        : "r"(addr));
+}
+
+__device__ __forceinline__ void mma_m16n8k16_f16(uint32_t &d0, uint32_t &d1,
+                                                 uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                 uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
+        : "+r"(d0), "+r"(d1)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// ============================================================================
+// Bank-conflict-free XOR swizzle helpers (in half units; 0 padding overhead!)
+// ============================================================================
+// Stride = 16 halfs (32B = 8 banks/row, 2 chunks/row)
+__device__ __forceinline__ int swiz_16(int row, int c8) {
+    return (row << 4) + ((c8 ^ ((row >> 2) & 1)) << 3);
+}
+
+// Stride = 32 halfs (64B = 16 banks/row, 4 chunks/row)
+__device__ __forceinline__ int swiz_32(int row, int c8) {
+    return (row << 5) + ((c8 ^ ((row >> 1) & 3)) << 3);
+}
+
+// Stride = 128 halfs (256B = 64 banks/row, 16 chunks/row)
+__device__ __forceinline__ int swiz_128(int row, int c8) {
+    return (row << 7) + ((c8 ^ (row & 7)) << 3);
+}
+
+// Numerically stable, FP16-exact fast Softplus:
+//   softplus(x) = max(x, 0) + log(1 + exp(-|x|))
+// Since -|x| <= 0, exp(-|x|) in [0, 1] never overflows and maps cleanly to SFU MUFU.EX2 + MUFU.LG2.
+__device__ __forceinline__ uint32_t add_bias_softplus_h2(uint32_t acc_h2, __half2 bias_h2) {
+    __half2 a = *reinterpret_cast<const __half2 *>(&acc_h2);
+    float2 fa = __half22float2(a);
+    float2 fb = __half22float2(bias_h2);
+    float x0 = fa.x + fb.x;
+    float x1 = fa.y + fb.y;
+    float y0 = fmaxf(x0, 0.0f) + __logf(1.0f + __expf(-fabsf(x0)));
+    float y1 = fmaxf(x1, 0.0f) + __logf(1.0f + __expf(-fabsf(x1)));
+    __half2 res = __floats2half2_rn(y0, y1);
+    return *reinterpret_cast<uint32_t *>(&res);
+}
+
+constexpr int BM = 64;
+constexpr int THREADS = 256;
+constexpr int S1_A_STAGE  = BM * 32;     // 2,048 halfs (4 KB)
+constexpr int S1_B1_STAGE = 128 * 32;    // 4,096 halfs (8 KB)
+constexpr int S2_B2_STAGE = 288 * 16;    // 4,608 halfs (9 KB)
+
+// ============================================================================
+// Tile loaders
+// ============================================================================
+template <bool IS_NHWC>
+__device__ __forceinline__ void load_s1_tile(int k_idx, int n_base, int row_block, int M, int tid,
+                                             const __half *__restrict__ feat_in,
+                                             const __half *__restrict__ w1_t,
+                                             __half *s_A_buf, __half *s_B1_buf) {
+    const int k_base = k_idx << 5; // * 32
+    // Load A[64, 32]: 256 uint4s (1 per thread)
+    const int a_row = tid >> 2;
+    const int a_c8  = tid & 3;
+    const int g_row = row_block + a_row;
+    __half *a_dst = s_A_buf + swiz_32(a_row, a_c8);
+    if (IS_NHWC) {
+        if (g_row < M) {
+            cp_async_cg_16(a_dst, feat_in + g_row * 256 + k_base + (a_c8 << 3));
+        } else {
+            *reinterpret_cast<uint4 *>(a_dst) = make_uint4(0, 0, 0, 0);
+        }
+    } else {
+        __half tmp[8];
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            tmp[u] = (g_row < M) ? feat_in[(k_base + (a_c8 << 3) + u) * M + g_row] : __float2half(0.0f);
+        }
+        *reinterpret_cast<uint4 *>(a_dst) = *reinterpret_cast<uint4 *>(tmp);
+    }
+
+    // Load B1[128, 32]: 512 uint4s (2 per thread)
+    const int b_c8   = tid & 3;
+    const int b_row0 = tid >> 2;      // 0..63
+    const int b_row1 = b_row0 + 64;   // 64..127
+    cp_async_cg_16(s_B1_buf + swiz_32(b_row0, b_c8),
+                   w1_t + (n_base + b_row0) * 256 + k_base + (b_c8 << 3));
+    cp_async_cg_16(s_B1_buf + swiz_32(b_row1, b_c8),
+                   w1_t + (n_base + b_row1) * 256 + k_base + (b_c8 << 3));
+    cp_async_commit();
+}
+
+__device__ __forceinline__ void load_s2_tile(int k_global, int tid,
+                                             const __half *__restrict__ w2_t,
+                                             __half *s_B2_buf) {
+    // Load unpadded W2_T[288, 16]: 288 * 2 = 576 uint4s
+    #pragma unroll
+    for (int v = tid; v < 576; v += THREADS) {
+        const int r = v >> 1;      // 0..287
+        const int c8 = v & 1;      // 0..1
+        cp_async_cg_16(s_B2_buf + swiz_16(r, c8),
+                       w2_t + r * 512 + k_global + (c8 << 3));
+    }
+    cp_async_commit();
+}
+
+// ============================================================================
+// Fused OccHead v2.1:
+//   - BM=64, 256 threads (8 warps), 44 KB SMEM -> 2 blocks/SM = 16 warps/SM
+//   - Register-accumulated Y[BM, 288] (zero column padding, 36 regs/thread)
+//   - K-chunked H1_p[64, 128] with fused in-register Add_207 + fast Softplus_208
+//   - Native Ampere mma.m16n8k16 + ldmatrix.x4/.x2 + bank-conflict-free XOR swizzle
+//   - 3-stage cp.async pipeline in Stage 2 (2 stages in flight, wait_group<1>)
+//   - Zero local stack spills (direct base+offset SMEM addressing)
+// ============================================================================
+template <bool IS_NHWC>
+__global__ __launch_bounds__(256, 2)
+void fused_occhead_mma_v2_kernel(const __half *__restrict__ feat_in,
+                                 const __half *__restrict__ w1_t,      // [512, 256]
+                                 const __half *__restrict__ b1,        // [512]
+                                 const __half *__restrict__ w2_t,      // [288, 512] (unpadded)
+                                 const __half *__restrict__ b2,        // [288]
+                                 int *__restrict__ occ_out,            // [W, H, 16]
+                                 int H, int W) {
+    extern __shared__ char smem_raw[];
+    // s_H1_p[64, 128] (16,384 B)
+    __half *s_H1_p = reinterpret_cast<__half *>(smem_raw);
+    __half *scratch = s_H1_p + BM * 128;
+    // Stage 1 scratch (24,576 B): s_A[2] (8,192 B) + s_B1[2] (16,384 B)
+    __half *s_A_base  = scratch;
+    __half *s_B1_base = scratch + 2 * S1_A_STAGE;
+    // Stage 2 scratch (27,648 B, aliases Stage 1 scratch): s_B2[3] (3 * 288 * 16 halfs)
+    __half *s_B2_base = scratch;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;      // 0..7
+    const int tid_in_grp = lane & 3;     // 0..3
+
+    // 2 warps in M (32 rows = 2x m16) x 4 warps in N (32 cols in S1, 72 cols in S2)
+    const int warp_m = warp_id >> 2;     // 0..1
+    const int warp_n = warp_id & 3;      // 0..3
+
+    const int M = H * W;
+    const int row_block = blockIdx.x * BM;
+
+    // Precompute ldmatrix lane offsets
+    const int a_ld_row = lane & 15;                       // 0..15
+    const int a_ld_c8  = lane >> 4;                       // 0..1
+    const int b_ld_n   = ((lane >> 4) << 3) | (lane & 7); // 0..15
+    const int b_ld_k8  = (lane >> 3) & 1;                 // 0..1
+    const int b2_ld_n  = lane & 7;                        // 0..7
+
+    // Stage 2 persistent accumulators Y_acc[2][9][2] = 36 regs
+    uint32_t Y_acc[2][9][2];
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        #pragma unroll
+        for (int n = 0; n < 9; ++n) {
+            Y_acc[m][n][0] = 0u;
+            Y_acc[m][n][1] = 0u;
+        }
+    }
+
+    // Stream 4 hidden chunks of 128 channels each (total H = 512)
+    #pragma unroll 1
+    for (int p = 0; p < 4; ++p) {
+        const int h_base = p << 7; // p * 128
+
+        // ---------------------------------------------------------------------
+        // Sub-stage 1p: H1_p[64, 128] = Softplus(X[64, 256] @ W1_p[256, 128] + b1_p)
+        // ---------------------------------------------------------------------
+        uint32_t H1_acc[2][4][2];
+        #pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                H1_acc[m][n][0] = 0u;
+                H1_acc[m][n][1] = 0u;
+            }
+        }
+
+        load_s1_tile<IS_NHWC>(0, h_base, row_block, M, tid, feat_in, w1_t, s_A_base, s_B1_base);
+        cp_async_wait<0>();
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int k_idx = 0; k_idx < 8; ++k_idx) {
+            const int cur = k_idx & 1;
+            const int nxt = cur ^ 1;
+            if (k_idx + 1 < 8) {
+                load_s1_tile<IS_NHWC>(k_idx + 1, h_base, row_block, M, tid, feat_in, w1_t,
+                                      s_A_base + nxt * S1_A_STAGE, s_B1_base + nxt * S1_B1_STAGE);
+            }
+
+            const __half *s_A_cur  = s_A_base  + cur * S1_A_STAGE;
+            const __half *s_B1_cur = s_B1_base + cur * S1_B1_STAGE;
+
+            #pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const int k_c8 = kk << 1;
+                uint32_t fa[2][4];
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    const int r = warp_m * 32 + m * 16 + a_ld_row;
+                    ldmatrix_x4(fa[m][0], fa[m][1], fa[m][2], fa[m][3],
+                                s_A_cur + swiz_32(r, k_c8 + a_ld_c8));
+                }
+
+                uint32_t fb0[4], fb1[4];
+                const int bn0 = warp_n * 32 + b_ld_n;
+                ldmatrix_x4(fb0[0], fb0[1], fb0[2], fb0[3],
+                            s_B1_cur + swiz_32(bn0, k_c8 + b_ld_k8));
+                ldmatrix_x4(fb1[0], fb1[1], fb1[2], fb1[3],
+                            s_B1_cur + swiz_32(bn0 + 16, k_c8 + b_ld_k8));
+
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    mma_m16n8k16_f16(H1_acc[m][0][0], H1_acc[m][0][1],
+                                     fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb0[0], fb0[1]);
+                    mma_m16n8k16_f16(H1_acc[m][1][0], H1_acc[m][1][1],
+                                     fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb0[2], fb0[3]);
+                    mma_m16n8k16_f16(H1_acc[m][2][0], H1_acc[m][2][1],
+                                     fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb1[0], fb1[1]);
+                    mma_m16n8k16_f16(H1_acc[m][3][0], H1_acc[m][3][1],
+                                     fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb1[2], fb1[3]);
+                }
+            }
+
+            if (k_idx + 1 < 8) {
+                cp_async_wait<0>();
+                __syncthreads();
+            }
+        }
+
+        // Fused in-register Add_207 + fast Softplus_208 -> swizzled s_H1_p[64, 128]
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int local_col = warp_n * 32 + n * 8 + (tid_in_grp << 1);
+            const __half2 bias2 = *reinterpret_cast<const __half2 *>(b1 + h_base + local_col);
+            const int c8 = local_col >> 3;
+            const int in_c = local_col & 7;
+            #pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const int r0 = warp_m * 32 + m * 16 + group_id;
+                const int r1 = r0 + 8;
+                uint32_t v0 = add_bias_softplus_h2(H1_acc[m][n][0], bias2);
+                uint32_t v1 = add_bias_softplus_h2(H1_acc[m][n][1], bias2);
+                *reinterpret_cast<uint32_t *>(s_H1_p + swiz_128(r0, c8) + in_c) = v0;
+                *reinterpret_cast<uint32_t *>(s_H1_p + swiz_128(r1, c8) + in_c) = v1;
+            }
+        }
+        __syncthreads();
+
+        // ---------------------------------------------------------------------
+        // Sub-stage 2p: Y_acc[64, 288] += s_H1_p[64, 128] @ W2_p[128, 288]
+        // 3-stage cp.async pipeline (BK2 = 16, 8 steps, 2 stages in flight!)
+        // ---------------------------------------------------------------------
+        load_s2_tile(h_base,      tid, w2_t, s_B2_base);
+        load_s2_tile(h_base + 16, tid, w2_t, s_B2_base + S2_B2_STAGE);
+        cp_async_wait<1>();
+        __syncthreads();
+
+        int cur = 0;
+        int nxt_load = 2;
+        const int n_warp_base = warp_n * 72;
+
+        #pragma unroll 1
+        for (int k_idx = 0; k_idx < 8; ++k_idx) {
+            if (k_idx + 2 < 8) {
+                load_s2_tile(h_base + ((k_idx + 2) << 4), tid, w2_t,
+                             s_B2_base + nxt_load * S2_B2_STAGE);
+            }
+
+            const __half *s_B2_cur = s_B2_base + cur * S2_B2_STAGE;
+            const int k_local_c8 = k_idx << 1;
+
+            // Load A[32, 16] from s_H1_p
+            uint32_t fa[2][4];
+            #pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                const int r = warp_m * 32 + m * 16 + a_ld_row;
+                ldmatrix_x4(fa[m][0], fa[m][1], fa[m][2], fa[m][3],
+                            s_H1_p + swiz_128(r, k_local_c8 + a_ld_c8));
+            }
+
+            // Software-pipelined B loads over 9 n8-tiles (4 pairs + 1 odd)
+            uint32_t fb_cur[4], fb_nxt[4];
+            ldmatrix_x4(fb_cur[0], fb_cur[1], fb_cur[2], fb_cur[3],
+                        s_B2_cur + swiz_16(n_warp_base + b_ld_n, b_ld_k8));
+
+            #pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                if (pair < 3) {
+                    ldmatrix_x4(fb_nxt[0], fb_nxt[1], fb_nxt[2], fb_nxt[3],
+                                s_B2_cur + swiz_16(n_warp_base + (pair + 1) * 16 + b_ld_n, b_ld_k8));
+                } else {
+                    ldmatrix_x2(fb_nxt[0], fb_nxt[1],
+                                s_B2_cur + swiz_16(n_warp_base + 64 + b2_ld_n, b_ld_k8));
+                }
+
+                const int n0 = pair * 2;
+                const int n1 = n0 + 1;
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    mma_m16n8k16_f16(Y_acc[m][n0][0], Y_acc[m][n0][1],
+                                     fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb_cur[0], fb_cur[1]);
+                    mma_m16n8k16_f16(Y_acc[m][n1][0], Y_acc[m][n1][1],
+                                     fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb_cur[2], fb_cur[3]);
+                }
+                fb_cur[0] = fb_nxt[0];
+                fb_cur[1] = fb_nxt[1];
+                fb_cur[2] = fb_nxt[2];
+                fb_cur[3] = fb_nxt[3];
+            }
+
+            #pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                mma_m16n8k16_f16(Y_acc[m][8][0], Y_acc[m][8][1],
+                                 fa[m][0], fa[m][1], fa[m][2], fa[m][3], fb_cur[0], fb_cur[1]);
+            }
+
+            if (k_idx + 2 < 8) {
+                cp_async_wait<1>();
+                __syncthreads();
+            } else if (k_idx + 1 < 8) {
+                cp_async_wait<0>();
+                __syncthreads();
+            }
+            cur = (cur == 2) ? 0 : (cur + 1);
+            nxt_load = (nxt_load == 2) ? 0 : (nxt_load + 1);
+        }
+        __syncthreads();
+    }
+
+    // =========================================================================
+    // Epilogue: Store Y_acc[64, 288] -> s_logits -> Add_210 + ArgMax_216 + Transpose scatter
+    // =========================================================================
+    constexpr int LD_LOG = 296; // 288 + 8 half padding
+    __half *s_logits = reinterpret_cast<__half *>(smem_raw);
+
+    #pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        const int r0 = warp_m * 32 + m * 16 + group_id;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int n = 0; n < 9; ++n) {
+            const int c = warp_n * 72 + n * 8 + (tid_in_grp << 1);
+            *reinterpret_cast<uint32_t *>(s_logits + r0 * LD_LOG + c) = Y_acc[m][n][0];
+            *reinterpret_cast<uint32_t *>(s_logits + r1 * LD_LOG + c) = Y_acc[m][n][1];
+        }
+    }
+    __syncthreads();
+
+    // 64 rows x 16 Z-slices = 1024 argmax tasks -> 256 threads x 4 tasks
+    #pragma unroll
+    for (int task = tid; task < BM * 16; task += THREADS) {
+        const int r = task >> 4;    // 0..63
+        const int zg = task & 15;   // 0..15
+        const int g_row = row_block + r;
+        if (g_row < M) {
+            const int col_base = zg * 18;
+            const __half *row_ptr = s_logits + r * LD_LOG + col_base;
+            float best_val = __half2float(row_ptr[0]) + __half2float(__ldg(b2 + col_base));
+            int best_cls = 0;
+            #pragma unroll
+            for (int c = 1; c < 18; ++c) {
+                float val = __half2float(row_ptr[c]) + __half2float(__ldg(b2 + col_base + c));
+                if (val > best_val) {
+                    best_val = val;
+                    best_cls = c;
+                }
+            }
+            // Fast path for FlashOcc BEV W=200 avoids runtime integer division call
+            int h, w;
+            if (W == 200) {
+                h = g_row / 200;
+                w = g_row - h * 200;
+            } else {
+                h = g_row / W;
+                w = g_row - h * W;
+            }
+            occ_out[(w * H + h) * 16 + zg] = best_cls;
+        }
+    }
+}
+
+} // namespace
+
+void launch_fused_occhead_fp16(const __half *feat_in,
+                               const __half *w1_t,
+                               const __half *b1,
+                               const __half *w2_t,
+                               const __half *b2,
+                               int *occ_out,
+                               int H, int W,
+                               bool is_nhwc,
+                               cudaStream_t stream) {
+    // Stage 1: 16,384 + 24,576 = 40,960 B
+    // Stage 2: 16,384 + 3 * 288 * 16 * 2 = 44,032 B (<= 49.5 KB -> 2 blocks/SM = 16 warps/SM!)
+    // Epilogue: 64 * 296 * 2 = 37,888 B
+    constexpr size_t smem_bytes = (BM * 128 + 3 * S2_B2_STAGE) * sizeof(__half); // 44,032 B
+
+    static std::once_flag init_flag;
+    std::call_once(init_flag, []() {
+        cudaFuncSetAttribute(fused_occhead_mma_v2_kernel<true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+        cudaFuncSetAttribute(fused_occhead_mma_v2_kernel<false>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+    });
+
+    const int M = H * W;
+    const int grid = (M + BM - 1) / BM;
+    if (is_nhwc) {
+        fused_occhead_mma_v2_kernel<true><<<grid, THREADS, smem_bytes, stream>>>(
+            feat_in, w1_t, b1, w2_t, b2, occ_out, H, W);
+    } else {
+        fused_occhead_mma_v2_kernel<false><<<grid, THREADS, smem_bytes, stream>>>(
+            feat_in, w1_t, b1, w2_t, b2, occ_out, H, W);
+    }
+}

@@ -1,6 +1,6 @@
 # TRT_FlashOcc — FlashOcc 的 TensorRT C++/CUDA 部署与全链路性能优化
 
-基于 TensorRT C++ / CUDA 实现的 **FlashOcc**（纯视觉 3D 语义占据网格预测）部署与全链路低延迟优化版本，涵盖：合并访存 FP16 零拷贝预处理、原生 FP16 `half2` 向量化 `TRTBEVPoolV2` 自定义插件、2-Deep Event-Pipelined CUDA Graph 异步执行、GPU 端 `INT32→UINT8` 输出压缩与 Pinned Memory 异步 D2H、常驻线程池 + 16-MCU 对齐 ROI 裁剪 JPEG 解码、`BlockingSync` 零主机自旋，以及**乒乓双缓冲解码/推理并行流水线**。
+基于 TensorRT C++ / CUDA 实现的 **FlashOcc**（纯视觉 3D 语义占据网格预测）部署与全链路低延迟优化版本，涵盖：合并访存 FP16 零拷贝预处理、原生 FP16 `half2` 向量化 `TRTBEVPoolV2` 自定义插件、**手写 Ampere PTX `m16n8k16` 全融合尾部 `TRT_FusedOccHead` 插件**、2-Deep Event-Pipelined CUDA Graph 异步执行、GPU 端 `INT32→UINT8` 输出压缩与 Pinned Memory 异步 D2H、常驻线程池 + 16-MCU 对齐 ROI 裁剪 JPEG 解码、`BlockingSync` 零主机自旋，以及**乒乓双缓冲解码/推理并行流水线**。
 
 ---
 
@@ -11,8 +11,9 @@
 - **软件环境**：WSL2 Ubuntu、CUDA 11.8、TensorRT 8.5.1.7、cuDNN 8、`yaml-cpp`、`Eigen3`、`libjpeg-turbo`、`nvjpeg`
 - **测试模型**：`flashocc-r50`（`M1: FO(BEVDetOCC)-R50`），6 路环视相机 `1600×900` → ROI 裁剪解码 `1600×596` → 模型输入 `6×3×256×704`（`FP16`），输出 `1×200×200×16`（18 类语义占据标签）
 - **精度与正确性校验**：
-  - 优化前后 `640,000` 个体素精确一致率：**99.86%**（`639,099 / 640,000`；ROI 裁剪前后 **0 个体素差异**，100% 比特级无损）
-  - `compute-sanitizer --tool memcheck`（单帧 & 双缓冲并发流水线）：**0 errors**
+  - 优化前后 `640,000` 个体素精确一致率：**99.8637%**（`639,128 / 640,000`，非空体素一致率 **99.7767%**；ROI 裁剪前后 **0 个体素差异**，100% 比特级无损）
+  - `compute-sanitizer --tool memcheck`（全链路并发流水线）：**0 errors**
+  - `compute-sanitizer --tool racecheck`（`fused_occhead_mma_v2_kernel` 共享内存竞态检查）：**0 hazards（0 errors, 0 warnings）**
 
 > **关于笔记本功耗降频与统计口径说明**：
 > 笔记本 RTX 3070 Laptop 在满血插电时可稳定在 **`P0 / 1410–1560 MHz / 95–115 W`**；持续高负载或限功耗模式下可能回落至 `P3 / 780 MHz / 50 W`。与原仓库表（仅测引擎执行，不含解码、预处理与 D2H 拷贝）不同，下表全部计入**解码、预处理与将预测结果拷回主机内存（D2H）的真实可用耗时**。
@@ -26,17 +27,22 @@
 | **一轮优化 + 双缓冲初版（`CPU Decode` ∥ `CUDA Graph`）**（P0 满频） | 14.97 – 17.15 ms | 58.30 – 66.79 FPS | 解码完全隐藏 | ~6.0× |
 | **最终版串行（ROI 304 + `BlockingSync` + `CPU Decode`）**（P0 满频） | 19.65 ms | 50.88 FPS | `5.85 ms + 13.80 ms` | ~4.8× |
 | **最终版串行（ROI 304 + `BlockingSync` + `NVJPEG`）**（P0 满频） | 18.58 ms | 53.83 FPS | `4.81 ms + 13.76 ms` | ~5.1× |
-| **最终版双缓冲（ROI 304 + 2-Deep Lookahead Graph + `NVJPEG`）**（P0 满频） | **14.39 ms** | **69.48 FPS** | 解码完全隐藏 | **~6.5×** |
-| **最终版双缓冲（ROI 304 + 2-Deep Lookahead Graph + `CPU Decode`）**（P0 满频） | **14.24 ms** | **70.21 FPS** | **逼近 13.75 ms 纯 GPU 下限** | **~6.6×** |
+| **二轮优化双缓冲（ROI 304 + 2-Deep Lookahead Graph + `NVJPEG`）**（P0 满频） | 14.39 ms | 69.48 FPS | 解码完全隐藏 | ~6.5× |
+| **二轮优化双缓冲（ROI 304 + 2-Deep Lookahead Graph + `CPU Decode`）**（P0 满频） | 14.24 ms | 70.21 FPS | 逼近 13.75 ms 纯 GPU 下限 | ~6.6× |
+| **最终版串行（+ `TRT_FusedOccHead` + `CPU Decode`）**（P0 满频） | 17.75 ms | 56.34 FPS | `5.74 ms + 12.01 ms` | ~5.3× |
+| **最终版串行（+ `TRT_FusedOccHead` + `NVJPEG`）**（P0 满频） | 17.21 ms | 58.11 FPS | `5.18 ms + 12.03 ms` | ~5.4× |
+| **最终版双缓冲（+ `TRT_FusedOccHead` + `NVJPEG`）**（P0 满频） | **12.47 ms** | **80.17 FPS** | 解码完全隐藏 | **~7.5×** |
+| **最终版双缓冲（+ `TRT_FusedOccHead` + `CPU Decode`）**（P0 满频） | **12.40 ms** | **80.64 FPS** | **逼近 12.12 ms（82.5 FPS）纯 GPU Graph 下限** | **~7.5×** |
 
 ### 2. `xprobe` 深度剖析指标（CUPTI Per-Kernel / Memcpy / Whole-Graph / `--triage`）
 
 | 维度 / 指标 | 优化前（基线 / 双缓冲初版） | 优化后（最终版） | 变化说明 |
 |---|---:|---:|---|
-| **Whole-Graph 零畸变纯 GPU 回放（P0 1560 MHz）** | — | **`13.71 – 13.75 ms`** (`p95=13.83 ms`) | 双槽位 Graph 抖动 < 0.13 ms |
+| **纯 GPU CUDA Graph 回放（`--bench`, P0 满频）** | `13.71 – 13.75 ms`（融合前） | **`12.119 ms`**（`min 11.958 ms` / **82.5 FPS**） | 融合 OccHead 再降 ~1.6 – 1.9 ms |
+| **OccHead 尾部 21 节点（`Transpose→MLP1→Softplus→MLP2→ArgMax`）** | `3,693.8 µs` @ P3 / `~1.95 ms` @ P0（6 算子, 14.7%） | **`1,129.5 µs` @ P3 / `0.572 ms` @ P0**（单插件, **4.7%**） | **3.27× 提速（-69.4%）**，~38.95 TFLOPS，2 blk/SM，`STACK=0` |
 | **GPU 预处理（`preprocess_kernel_coalesced<__half>`）** | `min 0.167 ms`（含 12.97 MB D2D） | **`~28 µs` @ P0** (`51.9 µs` @ P3, Occ **1.00**) | 零 D2D 拷贝，2.26×+ 提速 |
 | **`TRTBEVPoolV2` 自定义插件（`half2` 向量化）** | `0.362 ms`（FP32, `-O0`） | **`~55 µs` @ P0** (`101.0 µs` @ P3, Occ **1.00**) | 原生 FP16，3.0× 提速 |
-| **TRT `Conv_0 + Relu_1` / Reformat 合计** | `3.302 ms` / `0.801 ms` | **`0.693 ms` / `0.148 ms`** | **4.8× / 5.4×**（消除 MaxPool Reformat） |
+| **TRT `Conv_0 + Relu_1` / 全网 Reformat 合计** | `3.302 ms` / `0.801 ms` | **`0.324 ms` / `0.086 ms`**（占全网 0.7%） | 零 Reformat 直连 `TRT_FusedOccHead`（`kHWC8`） |
 | **后处理 D2H（`200×200×16` 拷回 CPU）** | `2.648 ms`（2.56 MB Pageable） | **`0.088 ms` + `9.6 µs` Pack**（0.64 MB Pinned） | 数据量 -75%，实测 `7.27 GB/s` |
 | **单帧 `HtoD` 拷贝量 / 耗时（ROI 304 裁剪前后）** | `25.92 MB` / `3.644 ms` | **`17.16 MB` / `2.232 ms`** | 数据量 **-33.8%**，总传输耗时 **-44.5%** |
 | **`stream 48` 帧间同步气泡（`DtoH → preprocess`）** | `1.035 / 0.778 / 0.777 ms` | **`0.523 / 0.488 / 0.473 ms`** | 气泡减半（**-49.5%**），稳态 GPU Busy **97.74%** |
@@ -63,6 +69,9 @@
 7. **2-Deep Event-Pipelined 双缓冲流水线 + `BlockingSync` + WDDM Flush（`include/pipeline.h`、`src/pipeline.cpp`、`demo_bevdet.cpp`）**
    - 启用 `cudaDeviceScheduleBlockingSync` 消除 `cuStreamSynchronize` 占满 1 核 CPU 自旋。
    - 双槽位独立输入显存、双预捕获 CUDA Graph 与双 Pinned 输出缓冲，采用 2-Deep Lookahead 提前发射下一帧 Graph 并配合 `cudaStreamQuery(infer_stream)` 强制 WSL2 WDDM 立即刷新命令缓冲，将稳态 GPU Busy 推升至 **97.74%**。
+8. **Ampere PTX `m16n8k16` 全融合尾部插件 `TRT_FusedOccHead`（`tools/fuse_occhead_onnx.py`、`include/occhead_plugin.h`、`src/occhead_plugin.cpp`、`src/occhead_plugin.cu`）**
+   - 通过 ONNX 图手术将尾部 `Transpose_196 → MatMul_206 → Add_207 → Softplus_208 → MatMul_209 → Add_210 → Reshape_215 → ArgMax_216` 共 21 个节点合并为单个插件节点，消除 ~276 MB/帧中间 HBM 读写；输入直连 `Conv_194` 的 `kHWC8` 格式（零 Reformat），输出端按 `[0,3,2,1]` 坐标散写直接吸收 `Transpose_196`。
+   - 内核采用 `BM=64`（256 线程）、寄存器持久化累加 `Y_acc[2][9]`（36 寄存器/线程，精确切分 288 列零填充）+ K 分块流式 `H1_p[64,128]`、原生 `mma.sync.aligned.m16n8k16.f16` + `ldmatrix.x4/.x2` + 无 bank conflict 的 XOR Swizzle、寄存器内融合稳定 Softplus（`max(x,0)+__logf(1+__expf(-|x|))`）及 Stage 2 三级 `cp.async.cg` 流水线，仅占 **44 KB SMEM（2 blocks/SM = 16 warps/SM）**、`REG=126 / STACK=0 / LOCAL=0`，同频提速 **3.27×**（P0 单层 **0.572 ms**，全网卷积占比升至 **90.2%**）。
 
 ---
 
@@ -102,11 +111,14 @@ cmake .. && make -j1
 cd ..
 ```
 
-### 3. 导出 TensorRT FP16 引擎
-使用与 `cfgs/flashocc.yaml`（88 层深度）匹配的已训练 `flashocc-r50` ONNX 导出引擎：
+### 3. ONNX 尾部融合与导出 TensorRT FP16 引擎
+使用与 `cfgs/flashocc.yaml`（88 层深度）匹配的已训练 `flashocc-r50` ONNX，先执行 OccHead 融合再导出引擎：
 ```bash
 mkdir -p model
-./build/export ./onnx_for_c_trt/flashocc-r50/bevdet_fp16_fuse_for_c_and_trt.onnx ./model/bevdet_fp16.engine
+# 将 Transpose_196 .. ArgMax_216 共 21 个节点融合为 TRT_FusedOccHead_196
+python3 tools/fuse_occhead_onnx.py
+# 导出融合版 TensorRT FP16 引擎
+./build/export ./onnx_for_c_trt/flashocc-r50/bevdet_fp16_fused_occhead.onnx ./model/bevdet_fp16.engine
 ```
 
 ### 4. 推理、性能测试与可视化
