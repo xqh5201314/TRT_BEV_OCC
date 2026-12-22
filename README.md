@@ -1,6 +1,8 @@
-# TRT_FlashOcc — FlashOcc 的 TensorRT C++/CUDA 部署与全链路性能优化
+# TRT_BEV_OCC — BEVDet & FlashOCC 统一 TensorRT C++/CUDA 高性能推理框架
 
-基于 TensorRT C++ / CUDA 实现的 **FlashOcc**（纯视觉 3D 语义占据网格预测）部署与全链路低延迟优化版本，涵盖：合并访存 FP16 零拷贝预处理、原生 FP16 `half2` 向量化 `TRTBEVPoolV2` 自定义插件、**手写 Ampere PTX `m16n8k16` 全融合尾部 `TRT_FusedOccHead` 插件**、2-Deep Event-Pipelined CUDA Graph 异步执行、GPU 端 `INT32→UINT8` 输出压缩与 Pinned Memory 异步 D2H、常驻线程池 + 16-MCU 对齐 ROI 裁剪 JPEG 解码、`BlockingSync` 零主机自旋，以及**乒乓双缓冲解码/推理并行流水线**。
+> 由 `TRT_FlashOcc` 演进重构而成的统一 BEV 3D 检测 + 3D 语义/全景占据 TensorRT C++/CUDA 推理引擎（单套代码与插件同时支持 BEVDet / BEVDet4D / FlashOCC / BEVDetOCC / Panoptic-FlashOCC / Joint Det3D+OCC）。
+
+基于 TensorRT C++ / CUDA 构建的 **BEVDet（3D 目标检测）+ FlashOCC（3D 语义 / 全景占据网格）+ Joint Det3D+OCC（单引擎多任务）** 统一低延迟推理框架，涵盖：合并访存 FP16 零拷贝预处理、原生 FP16 `half2` 向量化 `TRTBEVPoolV2`（同时支持 2D BEV 4D 输出与 3D Voxel 5D 输出）、原生 FP16 任意帧数 `AlignBEV` / `GatherBEV` 时序对齐插件、**手写 Ampere PTX `m16n8k16` 全融合尾部 `TRT_FusedOccHead` 插件**、原生 FP16/FP32 3D 检测头解码 + 旋转 3D IoU NMS（支持单/多 Task 与动态检测头分辨率）、GPU 全景实例聚类 `PanopticPostprocessGPU`、2-Deep Event-Pipelined CUDA Graph 异步执行、GPU 端 `INT32→UINT8` 输出压缩与 Pinned Memory 异步 D2H、常驻线程池 + 16-MCU 对齐 ROI 裁剪 JPEG 解码、`BlockingSync` 零主机自旋，以及**乒乓双缓冲解码/推理并行流水线**。
 
 ---
 
@@ -31,8 +33,9 @@
 | **二轮优化双缓冲（ROI 304 + 2-Deep Lookahead Graph + `CPU Decode`）**（P0 满频） | 14.24 ms | 70.21 FPS | 逼近 13.75 ms 纯 GPU 下限 | ~6.6× |
 | **最终版串行（+ `TRT_FusedOccHead` + `CPU Decode`）**（P0 满频） | 17.75 ms | 56.34 FPS | `5.74 ms + 12.01 ms` | ~5.3× |
 | **最终版串行（+ `TRT_FusedOccHead` + `NVJPEG`）**（P0 满频） | 17.21 ms | 58.11 FPS | `5.18 ms + 12.03 ms` | ~5.4× |
-| **最终版双缓冲（+ `TRT_FusedOccHead` + `NVJPEG`）**（P0 满频） | **12.47 ms** | **80.17 FPS** | 解码完全隐藏 | **~7.5×** |
-| **最终版双缓冲（+ `TRT_FusedOccHead` + `CPU Decode`）**（P0 满频） | **12.40 ms** | **80.64 FPS** | **逼近 12.12 ms（82.5 FPS）纯 GPU Graph 下限** | **~7.5×** |
+| **最终版双缓冲（M1 + `TRT_FusedOccHead` + `NVJPEG`）**（P0 满频） | 12.47 ms | 80.17 FPS | 解码完全隐藏 | ~7.5× |
+| **最终版双缓冲（M1 + `TRT_FusedOccHead` + `CPU Decode`）**（P0 满频） | **12.40 ms** | **80.64 FPS** | **逼近 12.12 ms（82.5 FPS）纯 GPU Graph 下限** | **~7.5×** |
+| **M0 双缓冲（`flashocc-r50-M0`, 44 深度层 + `TRT_FusedOccHead` + `CPU Decode`）**（P0 满频） | **9.86 ms** | **101.46 FPS** | **纯 GPU Graph 9.54 ms（104.9 FPS），`OccHead` 仅 0.237 ms** | **~9.5×** |
 
 ### 2. `xprobe` 深度剖析指标（CUPTI Per-Kernel / Memcpy / Whole-Graph / `--triage`）
 
@@ -72,6 +75,67 @@
 8. **Ampere PTX `m16n8k16` 全融合尾部插件 `TRT_FusedOccHead`（`tools/fuse_occhead_onnx.py`、`include/occhead_plugin.h`、`src/occhead_plugin.cpp`、`src/occhead_plugin.cu`）**
    - 通过 ONNX 图手术将尾部 `Transpose_196 → MatMul_206 → Add_207 → Softplus_208 → MatMul_209 → Add_210 → Reshape_215 → ArgMax_216` 共 21 个节点合并为单个插件节点，消除 ~276 MB/帧中间 HBM 读写；输入直连 `Conv_194` 的 `kHWC8` 格式（零 Reformat），输出端按 `[0,3,2,1]` 坐标散写直接吸收 `Transpose_196`。
    - 内核采用 `BM=64`（256 线程）、寄存器持久化累加 `Y_acc[2][9]`（36 寄存器/线程，精确切分 288 列零填充）+ K 分块流式 `H1_p[64,128]`、原生 `mma.sync.aligned.m16n8k16.f16` + `ldmatrix.x4/.x2` + 无 bank conflict 的 XOR Swizzle、寄存器内融合稳定 Softplus（`max(x,0)+__logf(1+__expf(-|x|))`）及 Stage 2 三级 `cp.async.cg` 流水线，仅占 **44 KB SMEM（2 blocks/SM = 16 warps/SM）**、`REG=126 / STACK=0 / LOCAL=0`，同频提速 **3.27×**（P0 单层 **0.572 ms**，全网卷积占比升至 **90.2%**）。
+
+---
+
+## 统一多任务与多模型家族支持（BEVDet + FlashOCC 全系列）
+
+本仓库通过统一的 **YAML 配置驱动架构**、**PyTorch→ONNX 统一导出器**、**配置驱动 TRT 引擎构建器** 与 **C++/CUDA 运行时**，同时支持纯视觉 3D 目标检测（BEVDet 系列）、3D 语义/全景占据（Yzichen/FlashOCC 全系列）以及单引擎 Joint Det3D+OCC 多任务推理：
+
+### 1. 3D 目标检测（BEVDet 系列）与多任务联合（Det3D + OCC）
+
+| 模型家族 | 对应配置模板 | 关键特性与已打通能力 | 验证状态 |
+|---|---|---|---|
+| **BEVDet (1f, 6-task)** | [cfgs/bevdet.yaml](cfgs/bevdet.yaml) / [bevdet.yaml](bevdet.yaml) | 36 路检测头（`reg_0..heatmap_5`）、混合标量/列表 `nms_rescale_factor`、每 task 独立 `nms_thr`、旋转 3D IoU NMS、CUDA Graph + 双缓冲流水线 | 端到端导出/解码/NMS 去重/`--bench`/`--pipeline`/`memcheck 0 errors` |
+| **BEVDet-OH (1f, 1-task)** | [cfgs/bevdet-oh.yaml](cfgs/bevdet-oh.yaml) | 原生 **FP16/FP32** 检测头自动适配、兼容 `reg..heatmap` 与 `reg_0..heatmap_0` 命名、动态检测头步长/分辨率（如 stride-2 `64×64`）自动推导 | FP16 + stride-2 `64×64` 精确解码 + `memcheck 0 errors` |
+| **BEVDet4D (2f)** | [cfgs/bevdet_4d.yaml](cfgs/bevdet_4d.yaml) | `adj_num=1` 原生 FP16 `AlignBEV` + `GatherBEV` + `adjFrame` 历史帧 BEV 对齐融合 | 3 帧时序推理 + `memcheck 0 errors` |
+| **BEVDet4D-Longterm (9f + BEVDepth)** | [cfgs/bevdet_lt_depth.yaml](cfgs/bevdet_lt_depth.yaml) | `adj_num=8` 长期多帧 BEV 融合 + 相机内外参 `cam_params` 深度估计注入 | 3 帧时序推理 + `memcheck 0 errors` |
+| **Joint BEVDet + FlashOCC (单引擎多任务)** | [cfgs/bevdet_occ_joint.yaml](cfgs/bevdet_occ_joint.yaml) | 共享骨干/BEV 编码器，单引擎同时输出 `reg_0..heatmap_0`（3D 框）+ 融合 `TRT_FusedOccHead`（`cls_occ_label` 640k 体素） | 3D 框 + 640k 体素双输出验证 + `--bench`/`--pipeline`/`memcheck 0` + 叠加可视化 |
+
+### 2. 3D 语义 / 全景占据网格（Yzichen/FlashOCC 全系列）
+
+| 模型家族 | 对应配置模板 | 关键特性与已打通插件 | 验证状态 |
+|---|---|---|---|
+| **M0: FlashOCC-R50-M0** (1f) | [cfgs/flashocc_m0.yaml](cfgs/flashocc_m0.yaml) / [flashocc_m0.yaml](flashocc_m0.yaml) | 44 深度层，`TRT_FusedOccHead` `<128,256>` PTX 快速路径（**0.237 ms**） | 真实 ONNX 实测 **101.46 FPS**（Graph **104.9 FPS**），`memcheck 0 errors` |
+| **M1: FlashOCC-R50** (1f) | [cfgs/flashocc.yaml](cfgs/flashocc.yaml) / [flashocc.yaml](flashocc.yaml) | 88 深度层，`TRT_FusedOccHead` `<256,512>` PTX 快速路径（**0.572 ms**） | 真实 ONNX 实测 **80.64 FPS**（匹配率 **99.8637%**），`memcheck/racecheck 0` |
+| **FlashOCC-R50-4D** (2f) | [cfgs/flashocc_4d.yaml](cfgs/flashocc_4d.yaml) | `adj_num=1` 原生 FP16 `AlignBEV` + `GatherBEV` + `adjFrame` 时序缓存 | 3 帧多架构端到端导出/推理 + `memcheck 0 errors` |
+| **FlashOCC-4D-Longterm** (9f) | [cfgs/flashocc_4d_longterm.yaml](cfgs/flashocc_4d_longterm.yaml) | `adj_num=8` 长期多帧 BEV 对齐融合（支持任意 `adj_num`） | 3 帧多架构端到端导出/推理通过 |
+| **M2: FlashOCC-R50-4D-Stereo** (2f) | [cfgs/flashocc_4d_stereo.yaml](cfgs/flashocc_4d_stereo.yaml) | 4D BEV + `stereo_frame_ptr` 双目特征缓存 + `curr2adjsensor` + `cam_params` | 3 帧多架构端到端导出/推理 + `memcheck 0 errors` |
+| **M3: FlashOCC-SwinB-4D-Stereo** | [cfgs/flashocc_stbase_4d_stereo_512x1408.yaml](cfgs/flashocc_stbase_4d_stereo_512x1408.yaml) | 高分 `512×1408`（`crop=280`、`1.48M` 视锥点）、`bev_c=80` | 端到端导出与双缓冲流水线通过 |
+| **BEVDetOCC (1f)** (R50, `256×704`, mIoU 31.60) | [cfgs/bevdet_occ_3d.yaml](cfgs/bevdet_occ_3d.yaml) | `TRTBEVPoolV2` 5D 输出 `[1, Z, H, W, C]`（`output_z=16`）+ 3D 卷积头 | 端到端导出/推理 + `memcheck 0 errors` |
+| **BEVDetOCC-4D-Stereo (2f)** (R50, `256×704`, mIoU 36.1) | [cfgs/bevdet_occ_r50_4d_stereo.yaml](cfgs/bevdet_occ_r50_4d_stereo.yaml) | 5D `TRTBEVPoolV2` (`output_z=16`) + `C*Z` 展平 `AlignBEV/GatherBEV` + Stereo | 3 帧端到端导出/推理 + `memcheck 0 errors` |
+| **BEVDetOCC-4D-Stereo (2f)** (Swin-B, `512×1408`, mIoU 42.0) | [cfgs/bevdet_occ_stbase_4d_stereo_512x1408.yaml](cfgs/bevdet_occ_stbase_4d_stereo_512x1408.yaml) | 高分 `512×1408` + 5D 3D 体素 + 4D 时序 + Stereo | 配置驱动导出与运行链路打通 |
+| **Panoptic-FlashOCC** | [cfgs/panoptic_flashocc.yaml](cfgs/panoptic_flashocc.yaml) | 语义占据 + `PanopticPostprocessGPU`（中心 NMS + 体素实例聚类） | 端到端导出/推理/实例聚类 + `memcheck 0 errors` |
+| **任意自定义 OccHead 维度** | 任意 YAML | `TRT_FusedOccHead` 通用 FP16 Fallback（任意 `in_dim / hidden_dim / Dz / C / ReLU / SiLU / GELU`） | `96→192→8×17 ReLU` 对比未融合 TRT 匹配率 **99.9991%** |
+
+### 统一模型导出、构建与可视化流程
+```bash
+# 1) 从 BEVDet / FlashOCC 仓库统一导出 ONNX（--task 支持 auto / det / occ / det+occ，--arch 自动识别 1f/3d/4d/stereo/panoptic）
+python3 tools/export_flashocc_onnx.py \
+    --repo /path/to/BEVDet_or_FlashOCC \
+    --config /path/to/config.py \
+    --checkpoint /path/to/ckpt.pth \
+    --task auto --arch auto \
+    --out-onnx onnx_for_c_trt/custom/model.onnx \
+    --out-cfg cfgs/custom.yaml \
+    --fuse-occhead
+
+# 2) （或对已有 OCC ONNX）拓扑自动识别并融合 OccHead 尾部
+python3 tools/fuse_occhead_onnx.py --input model.onnx --output model_fused.onnx
+
+# 3) 配置驱动导出 TensorRT FP16 引擎（自动推导分辨率/深度/3D/4D/Stereo Profile）
+./build/export model_fused.onnx model/custom_fp16.engine cfgs/custom.yaml
+
+# 4) 统一推理（支持 BEVDet / FlashOCC / Joint，支持 --frames N / --pipeline N / --bench）
+./build/bevdemo ./bevdet.yaml                        # BEVDet 3D 检测（输出 lidarbox + egobox）
+./build/bevdemo ./flashocc_m0.yaml --pipeline 50     # FlashOCC-M0 双缓冲流水线（101.46 FPS）
+./build/bevdemo ./your_4d_config.yaml --frames 5     # BEVDet4D / FlashOCC-4D 连续帧时序推理
+
+# 5) 统一可视化（纯 BEVDet 3D 框 / 纯 OCC / Panoptic 实例 / Joint OCC+Det3D 叠加）
+python3 tools/vis_occ.py --det-only --boxes c++_output/bevdet_egobox.txt --out c++_output/bevdet_vis.png
+python3 tools/vis_occ.py --input c++_output/bevdet_occ_label_result_cpu.txt --boxes c++_output/bevdet_egobox.txt --out c++_output/joint_vis.png
+python3 tools/vis_occ.py --shape 200 200 16 --inst-input c++_output/bevdet_occ_inst_result_cpu.txt
+```
 
 ---
 
@@ -117,8 +181,14 @@ cd ..
 mkdir -p model
 # 将 Transpose_196 .. ArgMax_216 共 21 个节点融合为 TRT_FusedOccHead_196
 python3 tools/fuse_occhead_onnx.py
-# 导出融合版 TensorRT FP16 引擎
-./build/export ./onnx_for_c_trt/flashocc-r50/bevdet_fp16_fused_occhead.onnx ./model/bevdet_fp16.engine
+# 导出融合版 TensorRT FP16 引擎（传入对应 YAML 自动推导全部输入 Profile）
+./build/export ./onnx_for_c_trt/flashocc-r50/bevdet_fp16_fused_occhead.onnx ./model/bevdet_fp16.engine ./cfgs/flashocc.yaml
+
+# 或导出 M0 引擎（101.46 FPS 端到端）
+python3 tools/fuse_occhead_onnx.py \
+    --input onnx_for_c_trt/flashocc-r50-M0/bevdet_fp16_fuse_for_c_and_trt.onnx \
+    --output onnx_for_c_trt/flashocc-r50-M0/bevdet_fp16_fused_occhead.onnx
+./build/export ./onnx_for_c_trt/flashocc-r50-M0/bevdet_fp16_fused_occhead.onnx ./model/flashocc_m0_fp16.engine ./cfgs/flashocc_m0.yaml
 ```
 
 ### 4. 推理、性能测试与可视化

@@ -139,7 +139,9 @@ static void RunPipelineBenchmark(BEVDet &bevdet,
                ser.avg_frame_ms, ser.fps, ser.avg_decode_ms, ser.avg_infer_ms);
         printf("[PIPE-CPU]    Pipelined : %.3f ms/frame (%.2f FPS) [speedup=%.2fx, overlap_eff=%.1f%%]\n",
                pip.avg_frame_ms, pip.fps, speedup, hidden_pct);
-        bevdet.SaveOccLabel(pipe.GetLastOutput());
+        if (bevdet.GetOccVoxelNum() > 0) {
+            bevdet.SaveOccLabel(pipe.GetLastOutput());
+        }
     }
 
 #ifdef __HAVE_NVJPEG__
@@ -169,7 +171,9 @@ void TestSample(YAML::Node &config, const std::string &mode = "", int pipe_frame
     std::string model_config = config["ModelConfig"].as<std::string>();
     std::string engine_file = config["EngineFile"].as<std::string>();
     YAML::Node camconfig = YAML::LoadFile(config["CamConfig"].as<std::string>()); 
-    std::string output_lidarbox = config["OutputLidarBox"].as<std::string>();
+    std::string output_lidarbox = config["OutputLidarBox"]
+                                      ? config["OutputLidarBox"].as<std::string>()
+                                      : "c++_output/bevdet_lidarbox.txt";
     YAML::Node sample = config["sample"];
 
     std::vector<std::string> imgs_file;
@@ -233,14 +237,24 @@ void TestSample(YAML::Node &config, const std::string &mode = "", int pipe_frame
 #endif
     sampleData.imgs_dev = imgs_dev;
 
+    int num_runs = (mode == "--frames" && pipe_frames > 0) ? pipe_frames : 1;
     std::vector<Box> ego_boxes;
-    ego_boxes.clear();
-    float time = 0.f;
-    bevdet.DoInfer(sampleData, ego_boxes, time);
-    std::vector<Box> lidar_boxes;
-    Egobox2Lidarbox(ego_boxes, lidar_boxes, sampleData.param.lidar2ego_rot, 
-                                            sampleData.param.lidar2ego_trans);
-    Boxes2Txt(lidar_boxes, output_lidarbox, false);
+    for (int f = 0; f < num_runs; ++f) {
+        ego_boxes.clear();
+        float time = 0.f;
+        bevdet.DoInfer(sampleData, ego_boxes, time, f);
+    }
+    if (bevdet.IsPredDet3D()) {
+        std::vector<Box> lidar_boxes;
+        Egobox2Lidarbox(ego_boxes, lidar_boxes, sampleData.param.lidar2ego_rot,
+                        sampleData.param.lidar2ego_trans);
+        Boxes2Txt(lidar_boxes, output_lidarbox, true);
+        if (config["is_result_save"] && config["is_result_save"].as<bool>() && config["debug_file_save_path"]) {
+            std::string ego_box_path = config["debug_file_save_path"].as<std::string>() + "bevdet_egobox.txt";
+            Boxes2Txt(ego_boxes, ego_box_path, true);
+        }
+        printf("Det3D detected boxes: %zu (saved to %s)\n", lidar_boxes.size(), output_lidarbox.c_str());
+    }
     ego_boxes.clear();
     CHECK_CUDA(cudaFree(imgs_dev));
     // bevdet.DoInfer(sampleData, ego_boxes, time); // only for inference time

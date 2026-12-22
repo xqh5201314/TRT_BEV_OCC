@@ -23,9 +23,10 @@ public:
                     const float _x_start, 
                     const float _y_start,
                     const std::vector<int>& _class_num_pre_task,
-                    const std::vector<float>& _nms_rescale_factor);
+                    const std::vector<float>& _nms_rescale_factor,
+                    const std::vector<float>& _nms_thr_per_task = {});
 
-    void DoPostprocess(void ** const bev_buffer, std::vector<Box>& out_detections);
+    void DoPostprocess(void ** const bev_buffer, std::vector<Box>& out_detections, bool is_fp16 = false);
     ~PostprocessGPU();
 
 
@@ -47,6 +48,7 @@ private:
 
     std::vector<int> class_num_pre_task;
     std::vector<float> nms_rescale_factor;
+    std::vector<float> nms_thr_per_task;
 
     std::unique_ptr<Iou3dNmsCuda> iou3d_nms;
 

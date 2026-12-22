@@ -10,9 +10,23 @@ namespace nvinfer1 {
 static const char *TRTFusedOccHead_PLUGIN_VERSION{"1"};
 static const char *TRTFusedOccHead_PLUGIN_NAME{"TRT_FusedOccHead"};
 
+// Activation codes supported by TRTFusedOccHead
+enum OccHeadActivation : int {
+    OCC_ACT_SOFTPLUS = 0,
+    OCC_ACT_RELU     = 1,
+    OCC_ACT_SILU     = 2,
+    OCC_ACT_GELU     = 3
+};
+
 class TRTFusedOccHead : public IPluginV2DynamicExt {
 public:
-    TRTFusedOccHead(const std::string &name, int hidden_dim, int num_z, int num_classes);
+    TRTFusedOccHead(const std::string &name,
+                    int hidden_dim,
+                    int num_z,
+                    int num_classes,
+                    int in_dim = 256,
+                    int activation = OCC_ACT_SOFTPLUS,
+                    int swap_hw = 1);
     TRTFusedOccHead(const std::string &name, const void *buffer, size_t length);
     TRTFusedOccHead() = delete;
     ~TRTFusedOccHead() override;
@@ -47,6 +61,9 @@ private:
         int hidden_dim;
         int num_z;
         int num_classes;
+        int in_dim;
+        int activation;
+        int swap_hw;
     } m_;
 };
 

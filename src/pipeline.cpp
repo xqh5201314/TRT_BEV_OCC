@@ -26,7 +26,9 @@ DoubleBufferPipeline::DoubleBufferPipeline(BEVDet &bevdet,
     for (int s = 0; s < 2; ++s) {
         CHECK_CUDA(cudaMalloc((void**)&slots_[s].imgs_dev, img_bytes));
         CHECK_CUDA(cudaMemset(slots_[s].imgs_dev, 0, img_bytes));
-        CHECK_CUDA(cudaMallocHost((void**)&slots_[s].occ_u8_host, occ_bytes));
+        if (occ_bytes > 0) {
+            CHECK_CUDA(cudaMallocHost((void**)&slots_[s].occ_u8_host, occ_bytes));
+        }
         CHECK_CUDA(cudaEventCreateWithFlags(&slots_[s].infer_done, cudaEventDisableTiming));
         bevdet_.PrepareSlotGraph(s, slots_[s].imgs_dev, slots_[s].occ_u8_host, crop_top_);
     }

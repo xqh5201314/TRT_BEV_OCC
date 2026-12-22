@@ -45,7 +45,7 @@ __global__ void copy_feat_kernel(int nthreads, // b * (adj_num + 1) * map_size
                 out_feats[i] = curr_feat[b * channel * map_size + c * map_size + m];
             }
             else{
-                out_feats[i] = adj_feats[i - channel * map_size];
+                out_feats[i] = adj_feats[(b * adj_num + (n - 1)) * channel * map_size + c * map_size + m];
             }
         }
     }

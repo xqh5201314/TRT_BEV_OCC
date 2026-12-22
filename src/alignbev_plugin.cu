@@ -25,22 +25,31 @@ static inline __device__ bool within_bounds_2d(int h, int w, int H, int W){
     return h >= 0 && h < H && w >= 0 && w < W;
 }
 
+static inline __device__ float to_float_val(float x) { return x; }
+static inline __device__ float to_float_val(__half x) { return __half2float(x); }
+template <typename T>
+static inline __device__ T from_float_val(float x);
+template <>
+inline __device__ float from_float_val<float>(float x) { return x; }
+template <>
+inline __device__ __half from_float_val<__half>(float x) { return __float2half_rn(x); }
+
 template <typename T1, typename T2>
 __global__ void align_bev_kernel(const int nthreads, const T1 *input,
                                        const float *trans, T2 *output,
                                        TensorDesc output_desc){
-    int C = output_desc.shape[1];         // 80
-    int out_H = output_desc.shape[2];     // 128
-    int out_W = output_desc.shape[3];     // 128
-    int out_sN = output_desc.stride[0];   // 80 * 128 * 128
-    int out_sC = output_desc.stride[1];   // 128 * 128
-    int out_sH = output_desc.stride[2];   // 128
-    int out_sW = output_desc.stride[3];   // 1
+    int C = output_desc.shape[1];
+    int out_H = output_desc.shape[2];
+    int out_W = output_desc.shape[3];
+    int out_sN = output_desc.stride[0];
+    int out_sC = output_desc.stride[1];
+    int out_sH = output_desc.stride[2];
+    int out_sW = output_desc.stride[3];
 
     CUDA_1D_KERNEL_LOOP(index, nthreads){
-        const int w = index % out_W;               //  j
-        const int h = (index / out_W) % out_H;     //  i
-        const int n = index / (out_H * out_W);     // batch
+        const int w = index % out_W;
+        const int h = (index / out_W) % out_H;
+        const int n = index / (out_H * out_W);
 
         float ix = trans[n * 6 + 0 * 3 + 0] * w + 
                    trans[n * 6 + 0 * 3 + 1] * h + 
@@ -49,9 +58,8 @@ __global__ void align_bev_kernel(const int nthreads, const T1 *input,
                    trans[n * 6 + 1 * 3 + 1] * h + 
                    trans[n * 6 + 1 * 3 + 2];
 
-        // NE, NW, SE, SW point
-        int ix_nw = static_cast<int>(::floor(ix));
-        int iy_nw = static_cast<int>(::floor(iy));
+        int ix_nw = static_cast<int>(::floorf(ix));
+        int iy_nw = static_cast<int>(::floorf(iy));
         int ix_ne = ix_nw + 1;
         int iy_ne = iy_nw;
         int ix_sw = ix_nw;
@@ -59,28 +67,25 @@ __global__ void align_bev_kernel(const int nthreads, const T1 *input,
         int ix_se = ix_nw + 1;
         int iy_se = iy_nw + 1;
 
-        T2 nw = (ix_se - ix) * (iy_se - iy);
-        T2 ne = (ix - ix_sw) * (iy_sw - iy);
-        T2 sw = (ix_ne - ix) * (iy - iy_ne);
-        T2 se = (ix - ix_nw) * (iy - iy_nw);
+        float nw = (ix_se - ix) * (iy_se - iy);
+        float ne = (ix - ix_sw) * (iy_sw - iy);
+        float sw = (ix_ne - ix) * (iy - iy_ne);
+        float se = (ix - ix_nw) * (iy - iy_nw);
 
-        // bilinear
+        const bool in_nw = within_bounds_2d(iy_nw, ix_nw, out_H, out_W);
+        const bool in_ne = within_bounds_2d(iy_ne, ix_ne, out_H, out_W);
+        const bool in_sw = within_bounds_2d(iy_sw, ix_sw, out_H, out_W);
+        const bool in_se = within_bounds_2d(iy_se, ix_se, out_H, out_W);
+
         auto inp_ptr_NC = input + n * out_sN;
         auto out_ptr_NCHW = output + n * out_sN + h * out_sH + w * out_sW;
         for (int c = 0; c < C; ++c, inp_ptr_NC += out_sC, out_ptr_NCHW += out_sC){
-            *out_ptr_NCHW = static_cast<T2>(0);
-            if (within_bounds_2d(iy_nw, ix_nw, out_H, out_W)){
-                *out_ptr_NCHW += static_cast<T2>(inp_ptr_NC[iy_nw * out_sH + ix_nw * out_sW]) * nw;
-            }
-            if (within_bounds_2d(iy_ne, ix_ne, out_H, out_W)){
-                *out_ptr_NCHW += static_cast<T2>(inp_ptr_NC[iy_ne * out_sH + ix_ne * out_sW]) * ne;
-            }
-            if (within_bounds_2d(iy_sw, ix_sw, out_H, out_W)){
-                *out_ptr_NCHW += static_cast<T2>(inp_ptr_NC[iy_sw * out_sH + ix_sw * out_sW]) * sw;
-            }
-            if (within_bounds_2d(iy_se, ix_se, out_H, out_W)){
-                *out_ptr_NCHW += static_cast<T2>(inp_ptr_NC[iy_se * out_sH + ix_se * out_sW]) * se;
-            }
+            float acc = 0.0f;
+            if (in_nw) acc += to_float_val(inp_ptr_NC[iy_nw * out_sH + ix_nw * out_sW]) * nw;
+            if (in_ne) acc += to_float_val(inp_ptr_NC[iy_ne * out_sH + ix_ne * out_sW]) * ne;
+            if (in_sw) acc += to_float_val(inp_ptr_NC[iy_sw * out_sH + ix_sw * out_sW]) * sw;
+            if (in_se) acc += to_float_val(inp_ptr_NC[iy_se * out_sH + ix_se * out_sW]) * se;
+            *out_ptr_NCHW = from_float_val<T2>(acc);
         }
     }
 }
@@ -96,16 +101,15 @@ void create_desc(const int *dims, int nb_dims, TensorDesc &desc){
 void customAlignBEVPlugin(const PluginTensorDesc *inputDesc, const PluginTensorDesc *outputDesc,
     const void *const *inputs, void *const *outputs, void *workspace, cudaStream_t stream){
 
-    // TODO
-    // inputs[0] == adj_feat  b x 8 x 80 x 128 x 128
-    // inputs[1] == transform b x 8 x 6
-
+    // inputs[0] == adj_feat  [b, adj_num, C, bev_h, bev_w]
+    // inputs[1] == transform [b, adj_num, 6]
+    int b = inputDesc[0].dims.d[0];
+    int adj_num = inputDesc[0].dims.d[1];
     int bev_channel = inputDesc[0].dims.d[2];
     int bev_h = inputDesc[0].dims.d[3];
     int bev_w = inputDesc[0].dims.d[4];
-    int adj_num = inputDesc[0].dims.d[1];
 
-    int output_dim[4] = {8, bev_channel, bev_h, bev_w};
+    int output_dim[4] = {b * adj_num, bev_channel, bev_h, bev_w};
 
     TensorDesc output_desc;
     create_desc(output_dim, 4, output_desc);

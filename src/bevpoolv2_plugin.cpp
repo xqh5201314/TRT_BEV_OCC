@@ -77,26 +77,29 @@ DataType TRTBEVPoolV2::getOutputDataType(int32_t index, DataType const *inputTyp
 
 DimsExprs TRTBEVPoolV2::getOutputDimensions(int32_t outputIndex, const DimsExprs *inputs, 
                                         int32_t nbInputs, IExprBuilder &exprBuilder) noexcept {
+    (void)outputIndex;
+    (void)nbInputs;
     // input[0] == depth
-    // input[1] == feat
-    // input[2] == ranks_depth
-    // input[3] == ranks_feat
-    // input[4] == ranks_bev
+    // input[1] == feat ([N, H, W, C] or [B, N, H, W, C])
     DimsExprs ret;
-    // for slattened 2D bev feat
-    ret.nbDims = 4;
-    ret.d[0] = exprBuilder.constant(1); //Todo support batch>1
-    ret.d[1] = exprBuilder.constant(m_.output_height);
-    ret.d[2] = exprBuilder.constant(m_.output_width);
-    ret.d[3] = inputs[1].d[3];
-    // for 3D bev feat
-    // ret.nbDims = 5;
-    // ret.d[0] = exprBuilder.constant(1); //Todo support batch>1
-    // ret.d[1] = inputs[1].d[3]; // exprBuilder.constant(32);
-    // ret.d[2] = exprBuilder.constant(16);
-    // ret.d[3] = exprBuilder.constant(mOutHeight);
-    // ret.d[4] = exprBuilder.constant(mOutWidth);
-    
+    const IDimensionExpr *c_dim = inputs[1].d[inputs[1].nbDims - 1];
+    if (m_.output_z > 1) {
+        // 3D voxel feature for BEVDetOCC-3D: [1, output_z, output_height, output_width, C]
+        // Matches ranks_bev = z * (H * W) + y * W + x
+        ret.nbDims = 5;
+        ret.d[0] = exprBuilder.constant(1);
+        ret.d[1] = exprBuilder.constant(m_.output_z);
+        ret.d[2] = exprBuilder.constant(m_.output_height);
+        ret.d[3] = exprBuilder.constant(m_.output_width);
+        ret.d[4] = c_dim;
+    } else {
+        // Flattened 2D BEV feature for FlashOCC: [1, output_height, output_width, C]
+        ret.nbDims = 4;
+        ret.d[0] = exprBuilder.constant(1);
+        ret.d[1] = exprBuilder.constant(m_.output_height);
+        ret.d[2] = exprBuilder.constant(m_.output_width);
+        ret.d[3] = c_dim;
+    }
     return ret; 
 }
 
@@ -156,55 +159,27 @@ int TRTBEVPoolV2::enqueue(const nvinfer1::PluginTensorDesc *inputDesc,
                             const nvinfer1::PluginTensorDesc *outputDesc, const void *const *inputs,
                             void *const *outputs, void *workSpace,
                             cudaStream_t stream) noexcept {
-    nvinfer1::Dims feat_dims = inputDesc[1].dims; // bnhwc
-    nvinfer1::Dims interval_dims = inputDesc[5].dims; // n
-    nvinfer1::Dims out_dims = outputDesc[0].dims; //bhwc
+    (void)workSpace;
+    nvinfer1::Dims feat_dims = inputDesc[1].dims; // [N, H, W, C] or [B, N, H, W, C]
+    nvinfer1::Dims interval_dims = inputDesc[5].dims; // [n_intervals]
+    nvinfer1::Dims out_dims = outputDesc[0].dims; // [1, H, W, C] or [1, Z, H, W, C]
     auto data_type = inputDesc[0].type;
-    int num_points = out_dims.d[0]*out_dims.d[1]*out_dims.d[2]*out_dims.d[3];
-
-    // int valid_feat_num = 302255;
-    // int* ranks_depth_host = new int[valid_feat_num];
-    // CHECK_CUDA(cudaMemcpy(ranks_depth_host, inputs[2], valid_feat_num * sizeof(int), cudaMemcpyDeviceToHost));
-    // int* ranks_feat_host = new int[valid_feat_num];
-    // int* ranks_bev_host = new int[valid_feat_num];
-    // int unique_bev_num = 22092;
-    // int* interval_starts_host_ptr = new int[unique_bev_num];
-    // int* interval_lengths_host_ptr = new int[unique_bev_num];
-    // int depth_feat_size = 6 * 88 * 16 * 44;
-    // float* depth_feat_host_ptr = new float[depth_feat_size];
-    // CHECK_CUDA(cudaMemcpy(depth_feat_host_ptr, inputs[0], depth_feat_size * sizeof(float), cudaMemcpyDeviceToHost));
-    // int tran_feat_size = 6 * 16 * 44 * 64;
-    // float* tran_feat_host_ptr = new float[tran_feat_size];
-    // CHECK_CUDA(cudaMemcpy(tran_feat_host_ptr, inputs[1], tran_feat_size * sizeof(float), cudaMemcpyDeviceToHost));
-    // for (int ind = 0; ind < 100; ind++) {
-    //     std::cout << "ranks_depth_host[" << ind << "]:" << (int)ranks_depth_host[ind] << std::endl;
-    // }
-    // for (int ind = valid_feat_num-1-100; ind < valid_feat_num-1; ind++) {
-    //     std::cout << "ranks_depth_host[" << ind << "]:" << (int)ranks_depth_host[ind] << std::endl;
-    // }
-    // for (int ind = 0; ind < 100; ind++) {
-    //     std::cout << "depth_feat_host_ptr[" << ind << "]:" << (float)depth_feat_host_ptr[ind] << std::endl;
-    // }
-    // for (int ind = depth_feat_size-1-100; ind < depth_feat_size-1; ind++) {
-    //     std::cout << "depth_feat_host_ptr[" << ind << "]:" << (float)depth_feat_host_ptr[ind] << std::endl;
-    // }
-    // for (int ind = 0; ind < 100; ind++) {
-    //     std::cout << "tran_feat_host_ptr[" << ind << "]:" << (float)tran_feat_host_ptr[ind] << std::endl;
-    // }
-    // for (int ind = tran_feat_size-1-100; ind < tran_feat_size-1; ind++) {
-    //     std::cout << "tran_feat_host_ptr[" << ind << "]:" << (float)tran_feat_host_ptr[ind] << std::endl;
-    // }
+    size_t num_points = 1;
+    for (int d = 0; d < out_dims.nbDims; ++d) {
+        num_points *= static_cast<size_t>(out_dims.d[d]);
+    }
+    int c = feat_dims.d[feat_dims.nbDims - 1];
 
     switch (data_type) {
         case nvinfer1::DataType::kFLOAT:
-            cudaMemsetAsync(outputs[0], 0, static_cast<size_t>(num_points) * sizeof(float), stream);
-            bev_pool_v2(feat_dims.d[3], interval_dims.d[0], (const float *)inputs[0], (const float *)inputs[1],
+            cudaMemsetAsync(outputs[0], 0, num_points * sizeof(float), stream);
+            bev_pool_v2(c, interval_dims.d[0], (const float *)inputs[0], (const float *)inputs[1],
             (const int *)inputs[2], (const int *)inputs[3], (const int *)inputs[4], (const int *)inputs[5],(const int *)inputs[6], (float *)outputs[0],
             stream);
             break;
         case nvinfer1::DataType::kHALF:
-            cudaMemsetAsync(outputs[0], 0, static_cast<size_t>(num_points) * sizeof(__half), stream);
-            bev_pool_v2_fp16(feat_dims.d[3], interval_dims.d[0], (const __half *)inputs[0], (const __half *)inputs[1],
+            cudaMemsetAsync(outputs[0], 0, num_points * sizeof(__half), stream);
+            bev_pool_v2_fp16(c, interval_dims.d[0], (const __half *)inputs[0], (const __half *)inputs[1],
             (const int *)inputs[2], (const int *)inputs[3], (const int *)inputs[4], (const int *)inputs[5],(const int *)inputs[6], (__half *)outputs[0],
             stream);
             break;

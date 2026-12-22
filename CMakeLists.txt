@@ -14,7 +14,7 @@
 # limitations under the License.
 
 cmake_minimum_required(VERSION 3.1.0)
-project(demo LANGUAGES CXX CUDA)
+project(TRT_BEV_OCC LANGUAGES CXX CUDA)
 
 find_package(CUDA REQUIRED)
 find_package(yaml-cpp REQUIRED)
@@ -94,6 +94,7 @@ cuda_add_executable(bevdemo
     src/preprocess.cu 
     src/iou3d_nms.cu
     src/postprocess.cu
+    src/panoptic_postprocess.cu
     src/data.cpp
     src/cpu_jpegdecoder.cpp
     src/nvjpegdecoder.cpp
@@ -139,6 +140,7 @@ cuda_add_executable(export
 )
 
 target_link_libraries(export 
+  yaml-cpp
   libnvinfer.so
   libnvonnxparser.so
   libz.so

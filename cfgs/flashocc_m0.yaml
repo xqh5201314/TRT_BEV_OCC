@@ -1,0 +1,39 @@
+# M0: FlashOCC-R50-M0 (Single-Frame, 256x704, 44 depth bins, OccHead 128->256->288)
+bev_range: [-51.2, -51.2, -5.0, 51.2, 51.2, 3.0]
+mean: [123.675, 116.28, 103.53]
+std: [58.395, 57.12, 57.375]
+use_depth: true
+use_adj: false
+use_stereo: false
+pred_det3d: false
+pred_occ: true
+pred_panoptic: false
+adj_num: 0
+transform_size: 6
+cam_params_size: 27
+sampling: nearest
+data_config:
+    Ncams: 6
+    cams: [CAM_FRONT_LEFT, CAM_FRONT, CAM_FRONT_RIGHT, CAM_BACK_LEFT, CAM_BACK, CAM_BACK_RIGHT]
+    crop: [140, 0]
+    flip: true
+    input_size: [256, 704]
+    resize: [-0.06, 0.11]
+    resize_test: 0.0
+    rot: [-5.4, 5.4]
+    src_size: [900, 1600]
+grid_config:
+    depth: [1.0, 45.0, 1.0]
+    x: [-40, 40, 0.4]
+    y: [-40, 40, 0.4]
+    z: [-1, 5.4, 6.4]
+model:
+    bevpool_channels: 64
+    down_sample: 16
+    occ_task:
+        occ_num_class: 18
+        occ_z: 16
+        occ_class_names: ['others','barrier', 'bicycle', 'bus', 'car', 'construction_vehicle',
+                            'motorcycle', 'pedestrian', 'traffic_cone', 'trailer', 'truck',
+                            'driveable_surface', 'other_flat', 'sidewalk',
+                            'terrain', 'manmade', 'vegetation','free']

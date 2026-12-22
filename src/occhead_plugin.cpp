@@ -11,6 +11,9 @@ void launch_fused_occhead_fp16(const __half *feat_in,
                                const __half *b2,
                                int *occ_out,
                                int H, int W,
+                               int in_dim, int hidden_dim,
+                               int num_z, int num_classes,
+                               int activation, bool swap_hw,
                                bool is_nhwc,
                                cudaStream_t stream);
 
@@ -21,17 +24,36 @@ REGISTER_TENSORRT_PLUGIN(TRTFusedOccHeadCreator);
 PluginFieldCollection TRTFusedOccHeadCreator::fc_{};
 std::vector<PluginField> TRTFusedOccHeadCreator::attr_;
 
-TRTFusedOccHead::TRTFusedOccHead(const std::string &name, int hidden_dim, int num_z, int num_classes)
+TRTFusedOccHead::TRTFusedOccHead(const std::string &name,
+                                 int hidden_dim,
+                                 int num_z,
+                                 int num_classes,
+                                 int in_dim,
+                                 int activation,
+                                 int swap_hw)
     : name_(name) {
     m_.hidden_dim = hidden_dim;
     m_.num_z = num_z;
     m_.num_classes = num_classes;
+    m_.in_dim = in_dim;
+    m_.activation = activation;
+    m_.swap_hw = swap_hw;
 }
 
 TRTFusedOccHead::TRTFusedOccHead(const std::string &name, const void *buffer, size_t length)
     : name_(name) {
-    (void)length;
-    memcpy(&m_, buffer, sizeof(m_));
+    // Backward compatibility with legacy 3-int serialized engines (M1 256->512->288)
+    m_.hidden_dim = 512;
+    m_.num_z = 16;
+    m_.num_classes = 18;
+    m_.in_dim = 256;
+    m_.activation = OCC_ACT_SOFTPLUS;
+    m_.swap_hw = 1;
+    if (length >= sizeof(m_)) {
+        memcpy(&m_, buffer, sizeof(m_));
+    } else if (length >= 3 * sizeof(int)) {
+        memcpy(&m_, buffer, 3 * sizeof(int));
+    }
 }
 
 TRTFusedOccHead::~TRTFusedOccHead() {}
@@ -57,13 +79,19 @@ DimsExprs TRTFusedOccHead::getOutputDimensions(int32_t outputIndex, const DimsEx
                                                int32_t nbInputs, IExprBuilder &exprBuilder) noexcept {
     (void)outputIndex;
     (void)nbInputs;
-    // input[0]: [N, C=256, H=200, W=200]
-    // output[0]: [N, W=200, H=200, num_z=16] (absorbing Transpose_196 perm=[0,3,2,1])
+    // input[0]: [N, C=in_dim, H, W]
+    // swap_hw=1 (perm=[0,3,2,1]): output [N, W, H, num_z]
+    // swap_hw=0 (perm=[0,2,3,1]): output [N, H, W, num_z]
     DimsExprs ret;
     ret.nbDims = 4;
     ret.d[0] = inputs[0].d[0];
-    ret.d[1] = inputs[0].d[3];
-    ret.d[2] = inputs[0].d[2];
+    if (m_.swap_hw) {
+        ret.d[1] = inputs[0].d[3];
+        ret.d[2] = inputs[0].d[2];
+    } else {
+        ret.d[1] = inputs[0].d[2];
+        ret.d[2] = inputs[0].d[3];
+    }
     ret.d[3] = exprBuilder.constant(m_.num_z);
     return ret;
 }
@@ -72,12 +100,17 @@ bool TRTFusedOccHead::supportsFormatCombination(int32_t pos, const PluginTensorD
                                                 int32_t nbInputs, int32_t nbOutputs) noexcept {
     (void)nbInputs;
     (void)nbOutputs;
-    // input[0]: feat [1, 256, 200, 200] -> FP16 kHWC8 (zero-reformat from Conv_194) or kLINEAR
+    // input[0]: feat [1, C, H, W] -> FP16 kHWC8 (when C % 8 == 0, zero-reformat) or kLINEAR
     // input[1..4]: packed FP16 weight/bias constants -> FP16 kLINEAR
-    // output[0]: cls_occ_label [1, 200, 200, 16] -> INT32 kLINEAR
+    // output[0]: cls_occ_label [1, W/H, H/W, num_z] -> INT32 kLINEAR
     if (pos == 0) {
-        return inOut[0].type == DataType::kHALF &&
-               (inOut[0].format == TensorFormat::kHWC8 || inOut[0].format == TensorFormat::kLINEAR);
+        if (inOut[0].type != DataType::kHALF) return false;
+        if (inOut[0].format == TensorFormat::kLINEAR) return true;
+        if (inOut[0].format == TensorFormat::kHWC8) {
+            int c = (inOut[0].dims.nbDims >= 2 && inOut[0].dims.d[1] > 0) ? inOut[0].dims.d[1] : m_.in_dim;
+            return (c % 8) == 0;
+        }
+        return false;
     } else if (pos >= 1 && pos <= 4) {
         return inOut[pos].type == DataType::kHALF && inOut[pos].format == TensorFormat::kLINEAR;
     } else if (pos == 5) {
@@ -88,10 +121,12 @@ bool TRTFusedOccHead::supportsFormatCombination(int32_t pos, const PluginTensorD
 
 void TRTFusedOccHead::configurePlugin(const DynamicPluginTensorDesc *in, int32_t nbInputs,
                                       const DynamicPluginTensorDesc *out, int32_t nbOutputs) noexcept {
-    (void)in;
     (void)nbInputs;
     (void)out;
     (void)nbOutputs;
+    if (in[0].desc.dims.nbDims >= 2 && in[0].desc.dims.d[1] > 0) {
+        m_.in_dim = in[0].desc.dims.d[1];
+    }
 }
 
 size_t TRTFusedOccHead::getWorkspaceSize(const PluginTensorDesc *inputs, int32_t nbInputs,
@@ -108,6 +143,7 @@ int32_t TRTFusedOccHead::enqueue(const PluginTensorDesc *inputDesc, const Plugin
                                  void *workspace, cudaStream_t stream) noexcept {
     (void)outputDesc;
     (void)workspace;
+    const int in_dim = inputDesc[0].dims.d[1];
     const int H = inputDesc[0].dims.d[2];
     const int W = inputDesc[0].dims.d[3];
     const bool is_nhwc = (inputDesc[0].format == TensorFormat::kHWC8);
@@ -119,7 +155,11 @@ int32_t TRTFusedOccHead::enqueue(const PluginTensorDesc *inputDesc, const Plugin
         reinterpret_cast<const __half *>(inputs[3]),
         reinterpret_cast<const __half *>(inputs[4]),
         reinterpret_cast<int *>(outputs[0]),
-        H, W, is_nhwc, stream);
+        H, W,
+        in_dim, m_.hidden_dim,
+        m_.num_z, m_.num_classes,
+        m_.activation, (m_.swap_hw != 0),
+        is_nhwc, stream);
     return 0;
 }
 
@@ -140,6 +180,9 @@ TRTFusedOccHeadCreator::TRTFusedOccHeadCreator() {
     attr_.emplace_back(PluginField("hidden_dim", nullptr, PluginFieldType::kINT32, 1));
     attr_.emplace_back(PluginField("num_z", nullptr, PluginFieldType::kINT32, 1));
     attr_.emplace_back(PluginField("num_classes", nullptr, PluginFieldType::kINT32, 1));
+    attr_.emplace_back(PluginField("in_dim", nullptr, PluginFieldType::kINT32, 1));
+    attr_.emplace_back(PluginField("activation", nullptr, PluginFieldType::kINT32, 1));
+    attr_.emplace_back(PluginField("swap_hw", nullptr, PluginFieldType::kINT32, 1));
     fc_.nbFields = static_cast<int32_t>(attr_.size());
     fc_.fields = attr_.data();
 }
@@ -150,6 +193,9 @@ IPluginV2DynamicExt *TRTFusedOccHeadCreator::createPlugin(const char *name, cons
     int hidden_dim = 512;
     int num_z = 16;
     int num_classes = 18;
+    int in_dim = 256;
+    int activation = OCC_ACT_SOFTPLUS;
+    int swap_hw = 1;
     for (int i = 0; i < fc->nbFields; ++i) {
         std::string fname(fc->fields[i].name);
         if (fname == "hidden_dim") {
@@ -158,9 +204,15 @@ IPluginV2DynamicExt *TRTFusedOccHeadCreator::createPlugin(const char *name, cons
             num_z = *reinterpret_cast<const int *>(fc->fields[i].data);
         } else if (fname == "num_classes") {
             num_classes = *reinterpret_cast<const int *>(fc->fields[i].data);
+        } else if (fname == "in_dim") {
+            in_dim = *reinterpret_cast<const int *>(fc->fields[i].data);
+        } else if (fname == "activation") {
+            activation = *reinterpret_cast<const int *>(fc->fields[i].data);
+        } else if (fname == "swap_hw") {
+            swap_hw = *reinterpret_cast<const int *>(fc->fields[i].data);
         }
     }
-    auto *p = new TRTFusedOccHead(name, hidden_dim, num_z, num_classes);
+    auto *p = new TRTFusedOccHead(name, hidden_dim, num_z, num_classes, in_dim, activation, swap_hw);
     p->setPluginNamespace(namespace_.c_str());
     return p;
 }

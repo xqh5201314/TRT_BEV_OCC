@@ -13,8 +13,10 @@
 
 #include "alignbev_plugin.h"
 #include "bevpool_plugin.h"
+#include "bevpoolv2_plugin.h"
 #include "preprocess_plugin.h"
 #include "gatherbev_plugin.h"
+#include "occhead_plugin.h"
 #include "debug.h"
 
 using std::chrono::duration;
@@ -83,32 +85,103 @@ BEVDet::BEVDet(const std::string &config_file, int n_img,
     InitEngine(engine_file); // FIXME
     MallocDeviceMemory();
 
+    if (pred_det3d) {
+        int det_h = bev_h;
+        int det_w = bev_w;
+        int reg_idx = buffer_map.count("reg_0") ? buffer_map["reg_0"]
+                    : (buffer_map.count("reg") ? buffer_map["reg"] : -1);
+        if (reg_idx >= 0) {
+            nvinfer1::Dims rdim = trt_context->getBindingDimensions(reg_idx);
+            if (rdim.nbDims >= 4 && rdim.d[2] > 0 && rdim.d[3] > 0) {
+                det_h = rdim.d[2];
+                det_w = rdim.d[3];
+            }
+        }
+        float det_x_step = (x_end - x_start) / static_cast<float>(det_w);
+        float det_y_step = (y_end - y_start) / static_cast<float>(det_h);
+        printf("[BEVDet] Det3D Head: %zu tasks, %d classes, grid=%dx%d (step=%.3f,%.3f), dtype=%s\n",
+               class_num_pre_task.size(), class_num, det_h, det_w, det_x_step, det_y_step,
+               det3d_output_fp16 ? "FP16" : "FP32");
+        postprocess_ptr.reset(new PostprocessGPU(class_num, score_thresh, nms_overlap_thresh,
+                                                 nms_pre_maxnum, nms_post_maxnum, down_sample,
+                                                 det_h, det_w, det_x_step, det_y_step, x_start,
+                                                 y_start, class_num_pre_task, nms_rescale_factor,
+                                                 nms_thr_per_task));
+    }
+
     img_binding_idx = buffer_map.count("img") ? buffer_map["img"] : buffer_map["images"];
     preprocess_ptr->type_int = int(trt_engine->getBindingDataType(img_binding_idx));
     CHECK_CUDA(cudaStreamCreateWithFlags(&infer_stream, cudaStreamNonBlocking));
     if (pred_occ) {
-        occ_voxel_num = static_cast<size_t>(bev_h) * static_cast<size_t>(bev_w) * 16;
+        // Dynamically infer Dz & total voxel count from actual cls_occ_label binding
+        if (buffer_map.count("cls_occ_label")) {
+            nvinfer1::Dims occ_dim = trt_context->getBindingDimensions(buffer_map["cls_occ_label"]);
+            size_t total_vox = 1;
+            for (int d = 0; d < occ_dim.nbDims; ++d) {
+                total_vox *= static_cast<size_t>(std::max(1, occ_dim.d[d]));
+            }
+            if (occ_dim.nbDims >= 4 && occ_dim.d[3] > 0) {
+                occ_z = occ_dim.d[3];
+            }
+            occ_voxel_num = total_vox;
+        } else {
+            occ_voxel_num = static_cast<size_t>(bev_h) * static_cast<size_t>(bev_w) * static_cast<size_t>(occ_z);
+        }
         CHECK_CUDA(cudaMalloc((void**)&occ_label_u8_dev, occ_voxel_num * sizeof(uint8_t)));
         CHECK_CUDA(cudaMallocHost((void**)&occ_label_u8_host, occ_voxel_num * sizeof(uint8_t)));
     }
 
-    if(use_adj){
-        adj_frame_ptr.reset(new adjFrame(adj_num, 
-                                        trt_buffer_sizes[buffer_map["curr_bevfeat"]]));
+    if (pred_panoptic && pred_occ && buffer_map.count("inst_center") && buffer_map.count("inst_offset")) {
+        panoptic_post_ptr.reset(new PanopticPostprocessGPU(
+            bev_h, bev_w, occ_z,
+            panoptic_thing_classes,
+            panoptic_center_thresh,
+            panoptic_max_instances,
+            panoptic_max_assign_dist));
+        CHECK_CUDA(cudaMalloc((void**)&occ_inst_id_dev, occ_voxel_num * sizeof(int32_t)));
+        CHECK_CUDA(cudaMallocHost((void**)&occ_inst_id_host, occ_voxel_num * sizeof(int32_t)));
     }
 
-    // cam_params_host = new float[N_img * cam_params_size];
-    
-    CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["ranks_bev"]], ranks_bev_ptr.get(), 
-                                        valid_feat_num * sizeof(int), cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["ranks_depth"]], ranks_depth_ptr.get(), 
-                                        valid_feat_num * sizeof(int), cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["ranks_feat"]], ranks_feat_ptr.get(), 
-                                        valid_feat_num * sizeof(int), cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["interval_starts"]], interval_starts_ptr.get(), 
-                                        unique_bev_num * sizeof(int), cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["interval_lengths"]], interval_lengths_ptr.get(), 
-                                        unique_bev_num * sizeof(int), cudaMemcpyHostToDevice));
+    if (use_adj && buffer_map.count("curr_bevfeat")) {
+        adj_frame_ptr.reset(new adjFrame(adj_num,
+                                         trt_buffer_sizes[buffer_map["curr_bevfeat"]]));
+    }
+    if (use_stereo && buffer_map.count("curr_stereo_feat")) {
+        stereo_frame_ptr.reset(new adjFrame(1,
+                                            trt_buffer_sizes[buffer_map["curr_stereo_feat"]]));
+    }
+
+    // Upload camera intrinsics/extrinsics if the engine takes cam_params / mlp_input (BEVDepth / Stereo4D)
+    if (buffer_map.count("cam_params") || buffer_map.count("mlp_input")) {
+        int cp_idx = buffer_map.count("cam_params") ? buffer_map["cam_params"] : buffer_map["mlp_input"];
+        cam_params_host = new float[N_img * cam_params_size];
+        InitCamParams(cams2ego_rot, cams2ego_trans, cams_intrin);
+        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[cp_idx], cam_params_host,
+                              std::min(trt_buffer_sizes[cp_idx],
+                                       static_cast<size_t>(N_img * cam_params_size) * sizeof(float)),
+                              cudaMemcpyHostToDevice));
+    }
+
+    if (buffer_map.count("ranks_bev")) {
+        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["ranks_bev"]], ranks_bev_ptr.get(),
+                              valid_feat_num * sizeof(int), cudaMemcpyHostToDevice));
+    }
+    if (buffer_map.count("ranks_depth")) {
+        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["ranks_depth"]], ranks_depth_ptr.get(),
+                              valid_feat_num * sizeof(int), cudaMemcpyHostToDevice));
+    }
+    if (buffer_map.count("ranks_feat")) {
+        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["ranks_feat"]], ranks_feat_ptr.get(),
+                              valid_feat_num * sizeof(int), cudaMemcpyHostToDevice));
+    }
+    if (buffer_map.count("interval_starts")) {
+        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["interval_starts"]], interval_starts_ptr.get(),
+                              unique_bev_num * sizeof(int), cudaMemcpyHostToDevice));
+    }
+    if (buffer_map.count("interval_lengths")) {
+        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["interval_lengths"]], interval_lengths_ptr.get(),
+                              unique_bev_num * sizeof(int), cudaMemcpyHostToDevice));
+    }
 
 }
 
@@ -182,27 +255,54 @@ void BEVDet::InitParams(const std::string &config_file){
     z_start = model_config["grid_config"]["z"][0].as<float>();
     z_end = model_config["grid_config"]["z"][1].as<float>();
     z_step = model_config["grid_config"]["z"][2].as<float>();
-    use_adj = model_config["use_adj"].as<bool>();
-    pred_det3d = model_config["pred_det3d"].as<bool>();
-    pred_occ = model_config["pred_occ"].as<bool>();
-    use_depth = model_config["use_depth"].as<bool>();
-    if (use_adj){
-        bevpool_channel = model_config["model"]["bevpool_channels"].as<int>();
+    use_adj = model_config["use_adj"] ? model_config["use_adj"].as<bool>() : false;
+    use_stereo = model_config["use_stereo"] ? model_config["use_stereo"].as<bool>() : false;
+    if (model_config["pred_det3d"] || model_config["pred_occ"]) {
+        pred_det3d = model_config["pred_det3d"] ? model_config["pred_det3d"].as<bool>() : false;
+        pred_occ   = model_config["pred_occ"]   ? model_config["pred_occ"].as<bool>()   : false;
+    } else {
+        // Auto-infer task for legacy YAMLs without explicit pred_det3d / pred_occ flags
+        pred_occ   = (model_config["model"] && model_config["model"]["occ_task"]) ? true : false;
+        pred_det3d = (model_config["model"] && model_config["model"]["tasks"]) ? !pred_occ : false;
     }
+    pred_panoptic = model_config["pred_panoptic"] ? model_config["pred_panoptic"].as<bool>() : false;
+    use_depth = model_config["use_depth"] ? model_config["use_depth"].as<bool>() : true;
+    transform_size = model_config["transform_size"] ? model_config["transform_size"].as<int>() : 6;
+    cam_params_size = model_config["cam_params_size"] ? model_config["cam_params_size"].as<int>() : 27;
+    bevpool_channel = (model_config["model"] && model_config["model"]["bevpool_channels"])
+                          ? model_config["model"]["bevpool_channels"].as<int>()
+                          : 64;
     if (pred_det3d){
-        nms_pre_maxnum = model_config["test_cfg"]["max_per_img"].as<int>();
+        nms_pre_maxnum = model_config["test_cfg"]["pre_max_size"]
+                             ? model_config["test_cfg"]["pre_max_size"].as<int>()
+                             : model_config["test_cfg"]["max_per_img"].as<int>();
         nms_post_maxnum = model_config["test_cfg"]["post_max_size"].as<int>();
         score_thresh = model_config["test_cfg"]["score_threshold"].as<float>();
-        nms_overlap_thresh = model_config["test_cfg"]["nms_thr"][0].as<float>();
-        transform_size = model_config["transform_size"].as<int>();
-        cam_params_size = model_config["cam_params_size"].as<int>();
+        YAML::Node nms_thr_node = model_config["test_cfg"]["nms_thr"];
+        nms_thr_per_task.clear();
+        if (nms_thr_node && nms_thr_node.IsSequence()) {
+            for (size_t idx = 0; idx < nms_thr_node.size(); ++idx) {
+                nms_thr_per_task.push_back(nms_thr_node[idx].as<float>());
+            }
+            nms_overlap_thresh = nms_thr_per_task.empty() ? 0.2f : nms_thr_per_task[0];
+        } else if (nms_thr_node) {
+            nms_overlap_thresh = nms_thr_node.as<float>();
+            nms_thr_per_task.push_back(nms_overlap_thresh);
+        } else {
+            nms_overlap_thresh = 0.2f;
+        }
 
-        std::vector<std::vector<float>> nms_factor_temp = model_config["test_cfg"]
-                                ["nms_rescale_factor"].as<std::vector<std::vector<float>>>();
+        // Handle both scalar items (e.g. 1.0 in bevdet.yaml) and nested lists (e.g. [0.7, 0.7])
+        YAML::Node nms_factor_node = model_config["test_cfg"]["nms_rescale_factor"];
         nms_rescale_factor.clear();
-        for(auto task_factors : nms_factor_temp){
-            for(float factor : task_factors){
-                nms_rescale_factor.push_back(factor);
+        for (size_t idx = 0; idx < nms_factor_node.size(); ++idx) {
+            YAML::Node item = nms_factor_node[idx];
+            if (item.IsSequence()) {
+                for (size_t j = 0; j < item.size(); ++j) {
+                    nms_rescale_factor.push_back(item[j].as<float>());
+                }
+            } else {
+                nms_rescale_factor.push_back(item.as<float>());
             }
         }
         
@@ -229,19 +329,38 @@ void BEVDet::InitParams(const std::string &config_file){
         std::vector<std::vector<std::string>> occ_class_name_pre_task;
         YAML::Node occ_task = model_config["model"]["occ_task"];
         occ_class_num_pre_task = std::vector<int>();
-        int num = model_config["model"]["occ_task"]["occ_num_class"].as<int>();
+        int num = occ_task["occ_num_class"] ? occ_task["occ_num_class"].as<int>() : 18;
         occ_class_num_pre_task.push_back(num);
         occ_class_num = num;
-        occ_class_name_pre_task.push_back(model_config["model"]["occ_task"]["occ_class_names"].as<std::vector<std::string>>());
+        occ_z = occ_task["occ_z"] ? occ_task["occ_z"].as<int>() : 16;
+        if (occ_task["occ_class_names"]) {
+            occ_class_name_pre_task.push_back(occ_task["occ_class_names"].as<std::vector<std::string>>());
+        }
     }
 
-    resize_radio = (float)input_img_w / src_img_w;
+    // Default Occ3D-nuScenes thing classes (1..10: barrier..truck)
+    panoptic_thing_classes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    if (model_config["panoptic"]) {
+        auto pn = model_config["panoptic"];
+        if (pn["thing_classes"]) panoptic_thing_classes = pn["thing_classes"].as<std::vector<int>>();
+        if (pn["center_thresh"]) panoptic_center_thresh = pn["center_thresh"].as<float>();
+        if (pn["max_instances"]) panoptic_max_instances = pn["max_instances"].as<int>();
+        if (pn["max_assign_dist"]) panoptic_max_assign_dist = pn["max_assign_dist"].as<float>();
+    }
+
+    float resize_test = model_config["data_config"]["resize_test"]
+                            ? model_config["data_config"]["resize_test"].as<float>()
+                            : 0.0f;
+    resize_radio = std::max((float)input_img_h / src_img_h, (float)input_img_w / src_img_w) + resize_test;
     feat_h = input_img_h / down_sample;
     feat_w = input_img_w / down_sample;
-    depth_num = (depth_end - depth_start) / depth_step;
-    xgrid_num = (x_end - x_start) / x_step;
-    ygrid_num = (y_end - y_start) / y_step;
-    zgrid_num = (z_end - z_start) / z_step;
+    depth_num = static_cast<int>(std::round((depth_end - depth_start) / depth_step));
+    xgrid_num = static_cast<int>(std::round((x_end - x_start) / x_step));
+    ygrid_num = static_cast<int>(std::round((y_end - y_start) / y_step));
+    zgrid_num = std::max(1, static_cast<int>(std::round((z_end - z_start) / z_step)));
+    if (zgrid_num > 1 && !(model_config["model"]["occ_task"] && model_config["model"]["occ_task"]["occ_z"])) {
+        occ_z = zgrid_num;
+    }
     bev_h = ygrid_num;
     bev_w = xgrid_num;
 
@@ -273,19 +392,9 @@ void BEVDet::InitParams(const std::string &config_file){
         mean_cpu, std_cpu, \
         offset_h, offset_w, resize_radio \
     ));
-    
-    if (pred_det3d){
-        postprocess_ptr.reset(new PostprocessGPU(class_num, score_thresh, nms_overlap_thresh,
-                                            nms_pre_maxnum, nms_post_maxnum, down_sample,
-                                            bev_h, bev_w, x_step, y_step, x_start,
-                                            y_start, class_num_pre_task, nms_rescale_factor));
-    }
 
-    // if (pred_occ){
-    //     occ_postprocess_ptr.reset(new OccPostprocessGPU(occ_class_num, score_thresh, 
-    //                                                     occ_class_num_pre_task));
-    // }
-
+    // PostprocessGPU is constructed after InitEngine()/MallocDeviceMemory() so it can
+    // inspect the actual Det3D head spatial dimensions (det_h, det_w) directly from the engine.
 }
 
 void BEVDet::MallocDeviceMemory(){
@@ -301,6 +410,7 @@ void BEVDet::MallocDeviceMemory(){
         size *= dataTypeToSize(trt_engine->getBindingDataType(i));
         trt_buffer_sizes[i] = size;
         CHECK_CUDA(cudaMalloc(&trt_buffer_dev[i], size));
+        CHECK_CUDA(cudaMemset(trt_buffer_dev[i], 0, size));
         std::cout << i << ", " << size << " : " << std::endl;
         std::cout << "       "  << trt_engine->getBindingName(i) << std::endl;
         std::cout << "       "  << buffer_map[trt_engine->getBindingName(i)] << std::endl;
@@ -308,31 +418,41 @@ void BEVDet::MallocDeviceMemory(){
 
     std::cout << "img num binding : " << trt_engine->getNbBindings() << std::endl;
 
-    int head_num = 0;
+    size_t det_heads = pred_det3d ? (class_num_pre_task.size() * 6) : 0;
+    size_t occ_heads = (pred_occ && buffer_map.count("cls_occ_label")) ? 1 : 0;
+    size_t head_num = det_heads + occ_heads;
+    post_buffer = (head_num > 0) ? (void**)new void*[head_num] : nullptr;
+    size_t start_ind = 0;
+    det3d_output_fp16 = false;
     if (pred_det3d){
-        head_num += 6; 
-    }
-    if (pred_occ){
-        head_num += 1; 
-    }
-    post_buffer = (void**)new void*[head_num];
-    // post_buffer = (void**)new void*[head_num+8];  //warning: head_num+6 should be same with the last raw in the cpp 
-    int start_ind = 0;
-    if (pred_det3d){
-        for(size_t i = 0; i < class_num_pre_task.size(); i++){
-            post_buffer[i * 6 + 0] = trt_buffer_dev[buffer_map["reg_" + std::to_string(i)]];
-            post_buffer[i * 6 + 1] = trt_buffer_dev[buffer_map["height_" + std::to_string(i)]];
-            post_buffer[i * 6 + 2] = trt_buffer_dev[buffer_map["dim_" + std::to_string(i)]];
-            post_buffer[i * 6 + 3] = trt_buffer_dev[buffer_map["rot_" + std::to_string(i)]];
-            post_buffer[i * 6 + 4] = trt_buffer_dev[buffer_map["vel_" + std::to_string(i)]];
-            post_buffer[i * 6 + 5] = trt_buffer_dev[buffer_map["heatmap_" + std::to_string(i)]];
+        for (size_t i = 0; i < class_num_pre_task.size(); i++) {
+            std::string suf = "_" + std::to_string(i);
+            auto resolve_head = [&](const std::string &base) -> int {
+                if (buffer_map.count(base + suf)) return buffer_map[base + suf];
+                if (i == 0 && buffer_map.count(base)) return buffer_map[base];
+                fprintf(stderr, "[BEVDet] Missing expected Det3D output binding: %s%s\n", base.c_str(), suf.c_str());
+                return -1;
+            };
+            int r_idx = resolve_head("reg");
+            int h_idx = resolve_head("height");
+            int d_idx = resolve_head("dim");
+            int rot_idx = resolve_head("rot");
+            int v_idx = resolve_head("vel");
+            int hm_idx = resolve_head("heatmap");
+            if (i == 0 && r_idx >= 0) {
+                det3d_output_fp16 = (trt_engine->getBindingDataType(r_idx) == nvinfer1::DataType::kHALF);
+            }
+            post_buffer[i * 6 + 0] = (r_idx >= 0) ? trt_buffer_dev[r_idx] : nullptr;
+            post_buffer[i * 6 + 1] = (h_idx >= 0) ? trt_buffer_dev[h_idx] : nullptr;
+            post_buffer[i * 6 + 2] = (d_idx >= 0) ? trt_buffer_dev[d_idx] : nullptr;
+            post_buffer[i * 6 + 3] = (rot_idx >= 0) ? trt_buffer_dev[rot_idx] : nullptr;
+            post_buffer[i * 6 + 4] = (v_idx >= 0) ? trt_buffer_dev[v_idx] : nullptr;
+            post_buffer[i * 6 + 5] = (hm_idx >= 0) ? trt_buffer_dev[hm_idx] : nullptr;
         }
-        start_ind += 6;
+        start_ind += det_heads;
     }
-    if (pred_occ){
-        for(size_t i = start_ind; i < head_num; i++){
-            post_buffer[i] = trt_buffer_dev[buffer_map["cls_occ_label"]];
-        }
+    if (occ_heads > 0) {
+        post_buffer[start_ind] = trt_buffer_dev[buffer_map["cls_occ_label"]];
     }
 
     // post_buffer[head_num] = trt_buffer_dev[buffer_map["tran_feat"]];
@@ -497,18 +617,52 @@ int BEVDet::InitEngine(const std::string &engine_file){
         return EXIT_FAILURE;
     }
 
-    // set bindings
-    std::vector<nvinfer1::Dims32> shapes{
-        {4, {N_img, 3, input_img_h, input_img_w}},
-        {1, {valid_feat_num}},
-        {1, {valid_feat_num}},
-        {1, {valid_feat_num}},
-        {1, {unique_bev_num}},
-        {1, {unique_bev_num}}
-    };
-
-    for(size_t i = 0; i < shapes.size(); i++){
-         trt_context->setBindingDimensions(i, shapes[i]);
+    // Dynamically set input dimensions by binding name (supports 1f, 3D, 4D, 4D-Stereo, Panoptic)
+    for (int i = 0; i < trt_engine->getNbBindings(); ++i) {
+        if (!trt_engine->bindingIsInput(i)) continue;
+        std::string bname(trt_engine->getBindingName(i));
+        nvinfer1::Dims dim = trt_engine->getBindingDimensions(i);
+        if (bname == "img" || bname == "images") {
+            trt_context->setBindingDimensions(i, nvinfer1::Dims4{N_img, 3, input_img_h, input_img_w});
+        } else if (bname == "ranks_depth" || bname == "ranks_feat" || bname == "ranks_bev") {
+            trt_context->setBindingDimensions(i, nvinfer1::Dims{1, {valid_feat_num}});
+        } else if (bname == "interval_starts" || bname == "interval_lengths") {
+            trt_context->setBindingDimensions(i, nvinfer1::Dims{1, {unique_bev_num}});
+        } else if (bname == "adj_feats") {
+            nvinfer1::Dims d;
+            d.nbDims = 5;
+            int temporal_c = bevpool_channel * std::max(1, zgrid_num);
+            d.d[0] = (dim.d[0] > 0) ? dim.d[0] : 1;
+            d.d[1] = (dim.d[1] > 0) ? dim.d[1] : std::max(1, adj_num);
+            d.d[2] = (dim.d[2] > 0) ? dim.d[2] : temporal_c;
+            d.d[3] = (dim.d[3] > 0) ? dim.d[3] : bev_h;
+            d.d[4] = (dim.d[4] > 0) ? dim.d[4] : bev_w;
+            trt_context->setBindingDimensions(i, d);
+        } else if (bname == "transforms") {
+            nvinfer1::Dims d = dim;
+            if (d.nbDims == 3) {
+                if (d.d[0] < 0) d.d[0] = 1;
+                if (d.d[1] < 0) d.d[1] = std::max(1, adj_num);
+                if (d.d[2] < 0) d.d[2] = transform_size;
+            } else if (d.nbDims == 2) {
+                if (d.d[0] < 0) d.d[0] = std::max(1, adj_num);
+                if (d.d[1] < 0) d.d[1] = transform_size;
+            }
+            trt_context->setBindingDimensions(i, d);
+        } else if (bname == "flag") {
+            nvinfer1::Dims d = dim;
+            for (int k = 0; k < d.nbDims; ++k) if (d.d[k] < 0) d.d[k] = 1;
+            trt_context->setBindingDimensions(i, d);
+        } else {
+            bool has_dyn = false;
+            for (int k = 0; k < dim.nbDims; ++k) if (dim.d[k] < 0) has_dyn = true;
+            if (has_dyn) {
+                nvinfer1::Dims opt = trt_engine->getProfileDimensions(i, 0, nvinfer1::OptProfileSelector::kOPT);
+                if (opt.nbDims > 0) trt_context->setBindingDimensions(i, opt);
+            } else {
+                trt_context->setBindingDimensions(i, dim);
+            }
+        }
     }
 
     buffer_map.clear();
@@ -578,35 +732,95 @@ int BEVDet::DeserializeTRTEngine(const std::string &engine_file,
 void BEVDet::GetAdjBEVFeature(const std::string &curr_scene_token, 
                          const Eigen::Quaternion<float> &ego2global_rot,
                          const Eigen::Translation3f &ego2global_trans) {
+    if (!adj_frame_ptr || !buffer_map.count("adj_feats") || !buffer_map.count("transforms") || !buffer_map.count("flag")) {
+        return;
+    }
 
     int flag = 1;
-    if(adj_frame_ptr->lastScenesToken() != curr_scene_token){
+    if (!adj_frame_ptr->isInit() || adj_frame_ptr->lastScenesToken() != curr_scene_token) {
         adj_frame_ptr->reset();
         flag = 0;
     }
 
-    // idx越小, adj_bevfeat越新
-    for(int i = 0; i < adj_num; i++){
+    static const float ident_affine[6] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+    size_t buf_size = trt_buffer_sizes[buffer_map["adj_feats"]] / adj_num;
+    for (int i = 0; i < adj_num; i++) {
         const void* adj_buffer = adj_frame_ptr->getFrameBuffer(i);
-
-        size_t buf_size = trt_buffer_sizes[buffer_map["adj_feats"]] / adj_num;
-
-        CHECK_CUDA(cudaMemcpy((char*)trt_buffer_dev[buffer_map["adj_feats"]] + i * buf_size,
-                                adj_buffer, buf_size, cudaMemcpyDeviceToDevice));
-
-        Eigen::Quaternion<float> adj_ego2global_rot;
-        Eigen::Translation3f adj_ego2global_trans;
-        adj_frame_ptr->getEgo2Global(i, adj_ego2global_rot, adj_ego2global_trans);
-        
-        GetCurr2AdjTransform(ego2global_rot, 
-                            adj_ego2global_rot, 
-                            ego2global_trans,
-                            adj_ego2global_trans, 
-                            (float *)trt_buffer_dev[buffer_map["transforms"]] + i * transform_size);
+        CHECK_CUDA(cudaMemcpyAsync((char*)trt_buffer_dev[buffer_map["adj_feats"]] + i * buf_size,
+                                   adj_buffer, buf_size, cudaMemcpyDeviceToDevice, infer_stream));
+        if (flag == 0) {
+            CHECK_CUDA(cudaMemcpyAsync((float *)trt_buffer_dev[buffer_map["transforms"]] + i * transform_size,
+                                       ident_affine, transform_size * sizeof(float),
+                                       cudaMemcpyHostToDevice, infer_stream));
+        } else {
+            Eigen::Quaternion<float> adj_ego2global_rot;
+            Eigen::Translation3f adj_ego2global_trans;
+            adj_frame_ptr->getEgo2Global(i, adj_ego2global_rot, adj_ego2global_trans);
+            GetCurr2AdjTransform(ego2global_rot,
+                                 adj_ego2global_rot,
+                                 ego2global_trans,
+                                 adj_ego2global_trans,
+                                 (float *)trt_buffer_dev[buffer_map["transforms"]] + i * transform_size);
+        }
     }
-    CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["flag"]], &flag, 
-                        trt_buffer_sizes[buffer_map["flag"]], cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["flag"]], &flag,
+                          trt_buffer_sizes[buffer_map["flag"]], cudaMemcpyHostToDevice));
+}
 
+void BEVDet::GetStereoInputs(const std::string &curr_scene_token,
+                             const Eigen::Quaternion<float> &ego2global_rot,
+                             const Eigen::Translation3f &ego2global_trans) {
+    if (!stereo_frame_ptr) return;
+    int prev_idx = buffer_map.count("prev_stereo_feat") ? buffer_map["prev_stereo_feat"]
+                   : (buffer_map.count("adj_stereo_feat") ? buffer_map["adj_stereo_feat"] : -1);
+    int trans_idx = buffer_map.count("curr2adjsensor") ? buffer_map["curr2adjsensor"]
+                    : (buffer_map.count("stereo_trans") ? buffer_map["stereo_trans"] : -1);
+
+    bool valid_prev = stereo_frame_ptr->isInit() && (stereo_frame_ptr->lastScenesToken() == curr_scene_token);
+    if (!valid_prev) {
+        stereo_frame_ptr->reset();
+    }
+
+    if (prev_idx >= 0) {
+        if (valid_prev) {
+            CHECK_CUDA(cudaMemcpyAsync(trt_buffer_dev[prev_idx], stereo_frame_ptr->getFrameBuffer(0),
+                                       trt_buffer_sizes[prev_idx], cudaMemcpyDeviceToDevice, infer_stream));
+        } else {
+            CHECK_CUDA(cudaMemsetAsync(trt_buffer_dev[prev_idx], 0, trt_buffer_sizes[prev_idx], infer_stream));
+        }
+    }
+
+    if (trans_idx >= 0) {
+        std::vector<float> mats(static_cast<size_t>(N_img) * 16, 0.f);
+        Eigen::Matrix4f currEgo2adjEgo = Eigen::Matrix4f::Identity();
+        if (valid_prev) {
+            Eigen::Quaternion<float> adj_rot;
+            Eigen::Translation3f adj_trans;
+            stereo_frame_ptr->getEgo2Global(0, adj_rot, adj_trans);
+            Eigen::Matrix4f curr_e2g = Eigen::Matrix4f::Identity();
+            Eigen::Matrix4f adj_e2g  = Eigen::Matrix4f::Identity();
+            curr_e2g.block<3, 3>(0, 0) = ego2global_rot.matrix();
+            curr_e2g.block<3, 1>(0, 3) = ego2global_trans.vector();
+            adj_e2g.block<3, 3>(0, 0)  = adj_rot.matrix();
+            adj_e2g.block<3, 1>(0, 3)  = adj_trans.vector();
+            currEgo2adjEgo = adj_e2g.inverse() * curr_e2g;
+        }
+        for (int c = 0; c < N_img; ++c) {
+            Eigen::Matrix4f cam2ego = Eigen::Matrix4f::Identity();
+            cam2ego.block<3, 3>(0, 0) = cams2ego_rot[c].matrix();
+            cam2ego.block<3, 1>(0, 3) = cams2ego_trans[c].vector();
+            Eigen::Matrix4f c2a = cam2ego.inverse() * currEgo2adjEgo * cam2ego;
+            // Store row-major 4x4
+            for (int r = 0; r < 4; ++r) {
+                for (int k = 0; k < 4; ++k) {
+                    mats[c * 16 + r * 4 + k] = c2a(r, k);
+                }
+            }
+        }
+        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[trans_idx], mats.data(),
+                              std::min(trt_buffer_sizes[trans_idx], mats.size() * sizeof(float)),
+                              cudaMemcpyHostToDevice));
+    }
 }
 
 
@@ -710,27 +924,38 @@ int BEVDet::DoInfer(const camsData& cam_data, std::vector<Box> &out_detections, 
     auto start = high_resolution_clock::now();
 
     if (use_adj) {
-        GetAdjBEVFeature(cam_data.param.scene_token, 
-                        cam_data.param.ego2global_rot, 
+        GetAdjBEVFeature(cam_data.param.scene_token,
+                         cam_data.param.ego2global_rot,
+                         cam_data.param.ego2global_trans);
+    }
+    if (use_stereo) {
+        GetStereoInputs(cam_data.param.scene_token,
+                        cam_data.param.ego2global_rot,
                         cam_data.param.ego2global_trans);
     }
 
-    if (pred_occ && !use_adj) {
+    const bool has_occ = pred_occ && occ_label_u8_dev && buffer_map.count("cls_occ_label");
+    const int* occ_dev_ptr = has_occ ? reinterpret_cast<const int*>(trt_buffer_dev[buffer_map["cls_occ_label"]]) : nullptr;
+
+    if (!use_adj && !use_stereo && !pred_panoptic) {
         if (!graph_captured) {
-            // Warmup once on stream before graph capture to ensure lazy TRT state is initialized
             if (!trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr)) {
                 printf("BEVDet forward failing!\n");
             }
-            pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
-            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
-                                       occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
+            if (has_occ) {
+                pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+                CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
+                                           occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
+            }
             CHECK_CUDA(cudaStreamSynchronize(infer_stream));
 
             CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeGlobal));
             trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
-            pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
-            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
-                                       occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
+            if (has_occ) {
+                pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+                CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
+                                           occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
+            }
             CHECK_CUDA(cudaStreamEndCapture(infer_stream, &infer_graph));
             CHECK_CUDA(cudaGraphInstantiate(&infer_graph_exec, infer_graph, NULL, NULL, 0));
             graph_captured = true;
@@ -742,24 +967,53 @@ int BEVDet::DoInfer(const camsData& cam_data, std::vector<Box> &out_detections, 
         if (!trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr)) {
             printf("BEVDet forward failing!\n");
         }
+        if (has_occ) {
+            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
+                                       occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
+        }
+        if (panoptic_post_ptr) {
+            int ctr_idx = buffer_map["inst_center"];
+            int off_idx = buffer_map["inst_offset"];
+            nvinfer1::Dims ctr_dim = trt_context->getBindingDimensions(ctr_idx);
+            int ctr_c = (ctr_dim.nbDims >= 2 && ctr_dim.d[1] > 0) ? ctr_dim.d[1] : 1;
+            panoptic_post_ptr->Run(
+                occ_label_u8_dev,
+                trt_buffer_dev[ctr_idx], trt_engine->getBindingDataType(ctr_idx) == nvinfer1::DataType::kHALF, ctr_c,
+                trt_buffer_dev[off_idx], trt_engine->getBindingDataType(off_idx) == nvinfer1::DataType::kHALF,
+                occ_inst_id_dev, infer_stream);
+            CHECK_CUDA(cudaMemcpyAsync(occ_inst_id_host, occ_inst_id_dev,
+                                       occ_voxel_num * sizeof(int32_t), cudaMemcpyDeviceToHost, infer_stream));
+        }
+        if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
+            adj_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_bevfeat"]],
+                                           cam_data.param.scene_token,
+                                           cam_data.param.ego2global_rot,
+                                           cam_data.param.ego2global_trans,
+                                           infer_stream);
+        }
+        if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
+            stereo_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_stereo_feat"]],
+                                              cam_data.param.scene_token,
+                                              cam_data.param.ego2global_rot,
+                                              cam_data.param.ego2global_trans,
+                                              infer_stream);
+        }
         CHECK_CUDA(cudaStreamSynchronize(infer_stream));
-    }
-
-    if (use_adj) {
-        adj_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_bevfeat"]],
-                                        cam_data.param.scene_token, 
-                                        cam_data.param.ego2global_rot, 
-                                        cam_data.param.ego2global_trans);
     }
     auto end = high_resolution_clock::now();
 
-    if (pred_det3d) {
-        postprocess_ptr->DoPostprocess(post_buffer, out_detections);
+    if (pred_det3d && postprocess_ptr) {
+        postprocess_ptr->DoPostprocess(post_buffer, out_detections, det3d_output_fp16);
     }
     
     if (is_result_save && pred_occ) {
         std::cout << "===============================occ label===============================" << std::endl;
         SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt", occ_label_u8_host, (int)occ_voxel_num);
+        if (panoptic_post_ptr && occ_inst_id_host) {
+            printf("Panoptic detected instances: %d\n", panoptic_post_ptr->GetLastInstanceCount());
+            SavePtrTxt(debug_file_save_path + "bevdet_occ_inst_result_cpu.txt", occ_inst_id_host, (int)occ_voxel_num);
+        }
     }
 
     auto post_end = high_resolution_clock::now();
@@ -786,6 +1040,8 @@ BEVDet::~BEVDet(){
     }
     if (infer_graph_exec) cudaGraphExecDestroy(infer_graph_exec);
     if (infer_graph) cudaGraphDestroy(infer_graph);
+    if (occ_inst_id_host) CHECK_CUDA(cudaFreeHost(occ_inst_id_host));
+    if (occ_inst_id_dev) CHECK_CUDA(cudaFree(occ_inst_id_dev));
     if (occ_label_u8_host) CHECK_CUDA(cudaFreeHost(occ_label_u8_host));
     if (occ_label_u8_dev) CHECK_CUDA(cudaFree(occ_label_u8_dev));
     if (infer_stream) CHECK_CUDA(cudaStreamDestroy(infer_stream));
@@ -840,14 +1096,29 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
     CHECK_CUDA(cudaEventCreate(&e4));
 
     int img_idx = img_binding_idx;
+    const bool has_occ = pred_occ && occ_label_u8_dev && buffer_map.count("cls_occ_label");
+    const int* occ_dev_ptr = has_occ ? reinterpret_cast<const int*>(trt_buffer_dev[buffer_map["cls_occ_label"]]) : nullptr;
     size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
+
+    if (use_adj) {
+        GetAdjBEVFeature(cam_data.param.scene_token,
+                         cam_data.param.ego2global_rot,
+                         cam_data.param.ego2global_trans);
+    }
+    if (use_stereo) {
+        GetStereoInputs(cam_data.param.scene_token,
+                        cam_data.param.ego2global_rot,
+                        cam_data.param.ego2global_trans);
+    }
 
     // 1) Warmup async enqueueV2 path
     for (int i = 0; i < warmup; ++i) {
         preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_idx], infer_stream);
         trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
-        pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
-        CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+        if (has_occ) {
+            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+        }
     }
     CHECK_CUDA(cudaStreamSynchronize(infer_stream));
 
@@ -858,9 +1129,13 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
         CHECK_CUDA(cudaEventRecord(e1, infer_stream));
         trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
         CHECK_CUDA(cudaEventRecord(e2, infer_stream));
-        pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+        if (has_occ) {
+            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+        }
         CHECK_CUDA(cudaEventRecord(e3, infer_stream));
-        CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+        if (has_occ) {
+            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+        }
         CHECK_CUDA(cudaEventRecord(e4, infer_stream));
         CHECK_CUDA(cudaEventSynchronize(e4));
 
@@ -871,14 +1146,16 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
         CHECK_CUDA(cudaEventElapsedTime(&t_total[i], e0, e4));
     }
 
-    // 2) Capture & benchmark full GPU pipeline as CUDA Graph (Preprocess + TRT + Pack + Pinned D2H)
+    // 2) Capture & benchmark full GPU pipeline as CUDA Graph
     cudaGraph_t full_graph = nullptr;
     cudaGraphExec_t full_exec = nullptr;
     CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeGlobal));
     preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_idx], infer_stream);
     trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
-    pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
-    CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+    if (has_occ) {
+        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+        CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+    }
     CHECK_CUDA(cudaStreamEndCapture(infer_stream, &full_graph));
     CHECK_CUDA(cudaGraphInstantiate(&full_exec, full_graph, NULL, NULL, 0));
 
@@ -918,15 +1195,31 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
            dataTypeToString(trt_engine->getBindingDataType(img_idx)).c_str(), trt_buffer_sizes[img_idx]);
     printf("[BENCH] Preprocess (zero-copy)   : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_pre.mean, s_pre.minv, s_pre.p50, s_pre.p95);
     printf("[BENCH] TRT Engine (enqueueV2)   : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_trt.mean, s_trt.minv, s_trt.p50, s_trt.p95);
-    printf("[BENCH] Postprocess Pack (u8)    : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_pack.mean, s_pack.minv, s_pack.p50, s_pack.p95);
-    printf("[BENCH] Postprocess D2H (0.64MB) : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_d2h.mean, s_d2h.minv, s_d2h.p50, s_d2h.p95);
+    if (has_occ) {
+        printf("[BENCH] Postprocess Pack (u8)    : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_pack.mean, s_pack.minv, s_pack.p50, s_pack.p95);
+        printf("[BENCH] Postprocess D2H (%.2fMB) : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n",
+               u8_bytes / 1e6, s_d2h.mean, s_d2h.minv, s_d2h.p50, s_d2h.p95);
+    }
+    if (pred_det3d && postprocess_ptr) {
+        std::vector<Box> det_boxes;
+        auto d0 = high_resolution_clock::now();
+        const int det_iters = 20;
+        for (int i = 0; i < det_iters; ++i) {
+            det_boxes.clear();
+            postprocess_ptr->DoPostprocess(post_buffer, det_boxes, det3d_output_fp16);
+        }
+        auto d1 = high_resolution_clock::now();
+        printf("[BENCH] Postprocess Det3D (NMS)  : mean=%.3f ms (%zu boxes, %s)\n",
+               duration<double, std::milli>(d1 - d0).count() / det_iters,
+               det_boxes.size(), det3d_output_fp16 ? "FP16" : "FP32");
+    }
     printf("[BENCH] GPU Pipeline (enqueueV2) : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f (%.1f FPS)\n",
            s_tot.mean, s_tot.minv, s_tot.p50, s_tot.p95, 1000.0 / s_tot.mean);
     printf("[BENCH] GPU Pipeline (CUDA Graph): mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f (%.1f FPS)\n",
            s_grp.mean, s_grp.minv, s_grp.p50, s_grp.p95, 1000.0 / s_grp.mean);
 
     // Save result for accuracy verification
-    if (is_result_save && pred_occ) {
+    if (is_result_save && has_occ) {
         auto s0 = high_resolution_clock::now();
         SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt", occ_label_u8_host, (int)occ_voxel_num);
         auto s1 = high_resolution_clock::now();
@@ -972,7 +1265,7 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
                 sum_bevpool += avg;
             } else if (name.find("Reformatting") != std::string::npos || name.find("reformat") != std::string::npos || name.find("ForeignNode") != std::string::npos) {
                 sum_reformat += avg;
-            } else if (name.find("ArgMax") != std::string::npos || name.find("occ_head") != std::string::npos || name.find("MatMul") != std::string::npos || name.find("Reshape") != std::string::npos) {
+            } else if (name.find("ArgMax") != std::string::npos || name.find("occ_head") != std::string::npos || name.find("FusedOccHead") != std::string::npos || name.find("MatMul") != std::string::npos || name.find("Reshape") != std::string::npos) {
                 sum_argmax_head += avg;
             } else if (name.find("Conv") != std::string::npos || name.find("conv") != std::string::npos || name.find("Cask") != std::string::npos) {
                 sum_conv += avg;
@@ -1019,6 +1312,10 @@ int BEVDet::GetSafeCropTop() const {
 
 void BEVDet::PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host, int src_y_offset) {
     assert(slot == 0 || slot == 1);
+    slot_imgs_dev[slot] = imgs_dev;
+    slot_occ_host[slot] = occ_u8_host;
+    slot_src_y_offset[slot] = src_y_offset;
+
     if (slot_graph_exec[slot]) {
         CHECK_CUDA(cudaGraphExecDestroy(slot_graph_exec[slot]));
         slot_graph_exec[slot] = nullptr;
@@ -1028,27 +1325,75 @@ void BEVDet::PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_h
         slot_graph[slot] = nullptr;
     }
 
+    const bool has_occ = pred_occ && occ_label_u8_dev && occ_u8_host && buffer_map.count("cls_occ_label");
     size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
+    const int* occ_dev_ptr = has_occ ? reinterpret_cast<const int*>(trt_buffer_dev[buffer_map["cls_occ_label"]]) : nullptr;
+
     // Warmup once on stream so TRT lazy initialization finishes prior to graph capture
     preprocess_ptr->DoPreprocess(imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream, src_y_offset);
     trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
-    pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
-    CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+    if (has_occ) {
+        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+        CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+    }
     CHECK_CUDA(cudaStreamSynchronize(infer_stream));
 
-    CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeGlobal));
-    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream, src_y_offset);
-    trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
-    pack_int32_to_uint8((const int*)post_buffer[0], occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
-    CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
-    CHECK_CUDA(cudaStreamEndCapture(infer_stream, &slot_graph[slot]));
-    CHECK_CUDA(cudaGraphInstantiate(&slot_graph_exec[slot], slot_graph[slot], NULL, NULL, 0));
+    if (!use_adj && !use_stereo && !pred_panoptic) {
+        CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeGlobal));
+        preprocess_ptr->DoPreprocess(imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream, src_y_offset);
+        trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+        if (has_occ) {
+            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+            CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+        }
+        CHECK_CUDA(cudaStreamEndCapture(infer_stream, &slot_graph[slot]));
+        CHECK_CUDA(cudaGraphInstantiate(&slot_graph_exec[slot], slot_graph[slot], NULL, NULL, 0));
+    }
     slot_graph_ready[slot] = true;
 }
 
 void BEVDet::LaunchSlotAsync(int slot, cudaEvent_t done_event) {
     assert((slot == 0 || slot == 1) && slot_graph_ready[slot]);
-    CHECK_CUDA(cudaGraphLaunch(slot_graph_exec[slot], infer_stream));
+    if (slot_graph_exec[slot]) {
+        CHECK_CUDA(cudaGraphLaunch(slot_graph_exec[slot], infer_stream));
+    } else {
+        // Temporal (4D / 4D-Stereo) or Panoptic async path on infer_stream
+        const bool has_occ = pred_occ && occ_label_u8_dev && slot_occ_host[slot] && buffer_map.count("cls_occ_label");
+        size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
+        const int* occ_dev_ptr = has_occ ? reinterpret_cast<const int*>(trt_buffer_dev[buffer_map["cls_occ_label"]]) : nullptr;
+        if (use_adj) {
+            GetAdjBEVFeature("pipeline_stream",
+                             Eigen::Quaternion<float>::Identity(),
+                             Eigen::Translation3f(0.f, 0.f, 0.f));
+        }
+        if (use_stereo) {
+            GetStereoInputs("pipeline_stream",
+                            Eigen::Quaternion<float>::Identity(),
+                            Eigen::Translation3f(0.f, 0.f, 0.f));
+        }
+        preprocess_ptr->DoPreprocess(slot_imgs_dev[slot], trt_buffer_dev[img_binding_idx],
+                                     infer_stream, slot_src_y_offset[slot]);
+        trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+        if (has_occ) {
+            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+            CHECK_CUDA(cudaMemcpyAsync(slot_occ_host[slot], occ_label_u8_dev, u8_bytes,
+                                       cudaMemcpyDeviceToHost, infer_stream));
+        }
+        if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
+            adj_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_bevfeat"]],
+                                           "pipeline_stream",
+                                           Eigen::Quaternion<float>::Identity(),
+                                           Eigen::Translation3f(0.f, 0.f, 0.f),
+                                           infer_stream);
+        }
+        if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
+            stereo_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_stereo_feat"]],
+                                              "pipeline_stream",
+                                              Eigen::Quaternion<float>::Identity(),
+                                              Eigen::Translation3f(0.f, 0.f, 0.f),
+                                              infer_stream);
+        }
+    }
     if (done_event) {
         CHECK_CUDA(cudaEventRecord(done_event, infer_stream));
     }

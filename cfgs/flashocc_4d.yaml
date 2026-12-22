@@ -1,0 +1,36 @@
+# FlashOCC-R50-4D (2-frame Temporal BEV Fusion, adj_num=1, 256x704)
+bev_range: [-51.2, -51.2, -5.0, 51.2, 51.2, 3.0]
+mean: [123.675, 116.28, 103.53]
+std: [58.395, 57.12, 57.375]
+use_depth: true
+use_adj: true
+use_stereo: false
+pred_det3d: false
+pred_occ: true
+pred_panoptic: false
+adj_num: 1
+transform_size: 6
+cam_params_size: 27
+sampling: nearest
+data_config:
+    Ncams: 6
+    cams: [CAM_FRONT_LEFT, CAM_FRONT, CAM_FRONT_RIGHT, CAM_BACK_LEFT, CAM_BACK, CAM_BACK_RIGHT]
+    crop: [140, 0]
+    input_size: [256, 704]
+    resize_test: 0.0
+    src_size: [900, 1600]
+grid_config:
+    depth: [1.0, 45.0, 0.5]
+    x: [-40, 40, 0.4]
+    y: [-40, 40, 0.4]
+    z: [-1, 5.4, 6.4]
+model:
+    bevpool_channels: 64
+    down_sample: 16
+    occ_task:
+        occ_num_class: 18
+        occ_z: 16
+        occ_class_names: ['others','barrier', 'bicycle', 'bus', 'car', 'construction_vehicle',
+                            'motorcycle', 'pedestrian', 'traffic_cone', 'trailer', 'truck',
+                            'driveable_surface', 'other_flat', 'sidewalk',
+                            'terrain', 'manmade', 'vegetation','free']

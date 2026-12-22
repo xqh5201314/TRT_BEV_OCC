@@ -13,6 +13,7 @@
 
 #include "common.h"
 #include "postprocess.h"
+#include "panoptic_postprocess.h"
 #include "preprocess.h"
 #include "data.h"
 
@@ -47,6 +48,10 @@ public:
         return scenes_token[last];
     }
 
+    bool isInit() const {
+        return init;
+    }
+
     void reset(){
         last = 0; // origin -1
         buffer_num = 0;
@@ -56,12 +61,18 @@ public:
     void saveFrameBuffer(const void* curr_buffer, 
                         const std::string &curr_token, 
                         const Eigen::Quaternion<float> &_ego2global_rot,
-                        const Eigen::Translation3f &_ego2global_trans){
+                        const Eigen::Translation3f &_ego2global_trans,
+                        cudaStream_t stream = nullptr){
         int iters = init ? 1 : n;
         while(iters--){
           last = (last + 1) % n;
-          CHECK_CUDA(cudaMemcpy((char*)adj_buffer + last * buf_size, curr_buffer,
-                          buf_size, cudaMemcpyDeviceToDevice));
+          if (stream) {
+              CHECK_CUDA(cudaMemcpyAsync((char*)adj_buffer + last * buf_size, curr_buffer,
+                                         buf_size, cudaMemcpyDeviceToDevice, stream));
+          } else {
+              CHECK_CUDA(cudaMemcpy((char*)adj_buffer + last * buf_size, curr_buffer,
+                                    buf_size, cudaMemcpyDeviceToDevice));
+          }
           scenes_token[last] = curr_token;
           ego2global_rot[last] = _ego2global_rot;
           ego2global_trans[last] = _ego2global_trans;
@@ -121,6 +132,13 @@ public:
 
     // Double-buffered pipeline support (2 independent CUDA Graphs bound to slot input/output buffers)
     size_t GetOccVoxelNum() const { return occ_voxel_num; }
+    int GetOccZ() const { return occ_z; }
+    int GetBevH() const { return bev_h; }
+    int GetBevW() const { return bev_w; }
+    bool IsPredDet3D() const { return pred_det3d; }
+    bool IsPredOcc() const { return pred_occ; }
+    bool IsPredPanoptic() const { return pred_panoptic; }
+    int GetLastPanopticInstances() const { return panoptic_post_ptr ? panoptic_post_ptr->GetLastInstanceCount() : 0; }
     cudaStream_t GetInferStream() const { return infer_stream; }
     int GetSafeCropTop() const;
     void PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host, int src_y_offset = 0);
@@ -153,6 +171,10 @@ protected:
     void GetAdjBEVFeature(const std::string &curr_scene_token, 
                         const Eigen::Quaternion<float> &ego2global_rot,
                         const Eigen::Translation3f &ego2global_trans);
+
+    void GetStereoInputs(const std::string &curr_scene_token,
+                         const Eigen::Quaternion<float> &ego2global_rot,
+                         const Eigen::Translation3f &ego2global_trans);
 
     void GetCurr2AdjTransform(const Eigen::Quaternion<float> &curr_ego2global_rot,
                             const Eigen::Quaternion<float> &adj_ego2global_rot,
@@ -207,11 +229,19 @@ private:
     std::vector<float> mean;
     std::vector<float> std;
 
-    bool use_depth;
-    bool use_adj;
-    bool pred_det3d;
-    bool pred_occ;
-    int adj_num;
+    bool use_depth = true;
+    bool use_adj = false;
+    bool use_stereo = false;
+    bool pred_det3d = false;
+    bool pred_occ = true;
+    bool pred_panoptic = false;
+    int adj_num = 0;
+    int occ_z = 16;
+
+    std::vector<int> panoptic_thing_classes;
+    float panoptic_center_thresh = 0.1f;
+    int panoptic_max_instances = 256;
+    float panoptic_max_assign_dist = 20.0f;
 
 
     int class_num;
@@ -220,6 +250,7 @@ private:
     int nms_pre_maxnum;
     int nms_post_maxnum;
     std::vector<float> nms_rescale_factor;
+    std::vector<float> nms_thr_per_task;
     std::vector<int> class_num_pre_task;
     std::map<std::string, int> out_num_task_head;
 
@@ -253,14 +284,18 @@ private:
 
     std::unique_ptr<PreprocessGPU>  preprocess_ptr;
     std::unique_ptr<PostprocessGPU> postprocess_ptr;
-    // std::unique_ptr<OccPostprocessGPU> occ_postprocess_ptr;
+    std::unique_ptr<PanopticPostprocessGPU> panoptic_post_ptr;
     std::unique_ptr<adjFrame>       adj_frame_ptr;
+    std::unique_ptr<adjFrame>       stereo_frame_ptr;
 
     cudaStream_t infer_stream = nullptr;
     int img_binding_idx = 0;
+    bool det3d_output_fp16 = false;
     size_t occ_voxel_num = 0;
     uint8_t* occ_label_u8_dev = nullptr;
     uint8_t* occ_label_u8_host = nullptr;
+    int32_t* occ_inst_id_dev = nullptr;
+    int32_t* occ_inst_id_host = nullptr;
     cudaGraph_t infer_graph = nullptr;
     cudaGraphExec_t infer_graph_exec = nullptr;
     bool graph_captured = false;
@@ -268,6 +303,9 @@ private:
     cudaGraph_t slot_graph[2] = {nullptr, nullptr};
     cudaGraphExec_t slot_graph_exec[2] = {nullptr, nullptr};
     bool slot_graph_ready[2] = {false, false};
+    const uchar* slot_imgs_dev[2] = {nullptr, nullptr};
+    uint8_t* slot_occ_host[2] = {nullptr, nullptr};
+    int slot_src_y_offset[2] = {0, 0};
 
 };
 

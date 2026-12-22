@@ -50,7 +50,9 @@ int32_t AlignBEVPlugin::getNbOutputs() const noexcept {
  
 DataType AlignBEVPlugin::getOutputDataType(int32_t index, DataType const *inputTypes, 
                                                                 int32_t nbInputs) const noexcept {
-    return DataType::kFLOAT; // FIXME 
+    (void)index;
+    (void)nbInputs;
+    return inputTypes[0];
 }
 
 DimsExprs AlignBEVPlugin::getOutputDimensions(int32_t outputIndex, const DimsExprs *inputs, 
@@ -67,7 +69,7 @@ bool AlignBEVPlugin::supportsFormatCombination(int32_t pos, const PluginTensorDe
                 inOut[pos].format == TensorFormat::kLINEAR;
     }    
     else if(pos == 2){ // out
-        return (inOut[pos].type == DataType::kFLOAT || inOut[pos].type == DataType::kHALF) &&
+        return inOut[pos].type == inOut[0].type &&
                 inOut[pos].format == TensorFormat::kLINEAR;
     }
     else if(pos == 1){ // transform

@@ -210,6 +210,8 @@ __device__ inline float box_overlap(const float* box_a, const float* box_b) {
     }
   }
 
+  if (cnt < 3) return 0.0f;
+
   poly_center.x /= cnt;
   poly_center.y /= cnt;
 
@@ -559,27 +561,31 @@ Iou3dNmsCuda::Iou3dNmsCuda(const int head_x_size,
 int Iou3dNmsCuda::DoIou3dNms(const int box_num_pre,
                              const float* res_box,
                              const int* res_sorted_indices,
-                             long* host_keep_data) {
+                             long* host_keep_data,
+                             float nms_thresh_override) {
+  if (box_num_pre <= 0) return 0;
+  const float thresh = (nms_thresh_override > 0.0f) ? nms_thresh_override : nms_overlap_thresh_;
   const int col_blocks = DIVUP(box_num_pre, THREADS_PER_BLOCK_NMS);      // 划分多少块
   // printf("box_num_pre=%d, col_blocks=%d\n", box_num_pre, col_blocks);
   unsigned long long* dev_mask = NULL;
-  cudaMalloc((void**)&dev_mask, box_num_pre * col_blocks * sizeof(unsigned long long));  // 
+  CHECK_CUDA(cudaMalloc((void**)&dev_mask, static_cast<size_t>(box_num_pre) * col_blocks * sizeof(unsigned long long)));
   // THREADS_PER_BLOCK_NMS 掩码的长度
   dim3 blocks(DIVUP(box_num_pre, THREADS_PER_BLOCK_NMS),
               DIVUP(box_num_pre, THREADS_PER_BLOCK_NMS));
   dim3 threads(THREADS_PER_BLOCK_NMS);
   RotatedNmsWithIndicesKernel<<<blocks, threads>>>(box_num_pre,
-                                                   nms_overlap_thresh_,
+                                                   thresh,
                                                    res_box,
                                                    res_sorted_indices,
                                                    dev_mask);
 
-  unsigned long long host_mask[box_num_pre * col_blocks];
-  cudaMemcpy(host_mask, dev_mask, box_num_pre * col_blocks * sizeof(unsigned long long), cudaMemcpyDeviceToHost);
-  cudaFree(dev_mask);
+  std::vector<unsigned long long> host_mask(static_cast<size_t>(box_num_pre) * col_blocks, 0ULL);
+  CHECK_CUDA(cudaMemcpy(host_mask.data(), dev_mask,
+                        static_cast<size_t>(box_num_pre) * col_blocks * sizeof(unsigned long long),
+                        cudaMemcpyDeviceToHost));
+  CHECK_CUDA(cudaFree(dev_mask));
 
-  unsigned long long host_remv[col_blocks];
-  memset(host_remv, 0, col_blocks * sizeof(unsigned long long));
+  std::vector<unsigned long long> host_remv(col_blocks, 0ULL);
   int num_to_keep = 0;
   for (int i = 0; i < box_num_pre; i++) {
     int nblock = i / THREADS_PER_BLOCK_NMS;
@@ -587,7 +593,7 @@ int Iou3dNmsCuda::DoIou3dNms(const int box_num_pre,
     if (!(host_remv[nblock] & (1ULL << inblock))) { // 满足此要求说明和前面选中的所有box都不冲突
       host_keep_data[num_to_keep++] = i;           // 把满足的box加入
       for (int j = nblock; j < col_blocks; j++) { // 把和序号i的box，overlap超过阈值的都考虑上
-        host_remv[j] |= host_mask[i * col_blocks + j];
+        host_remv[j] |= host_mask[static_cast<size_t>(i) * col_blocks + j];
       }
     }
   }

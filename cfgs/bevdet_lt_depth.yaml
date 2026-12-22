@@ -1,8 +1,12 @@
 bev_range: [-51.2, -51.2, -5.0, 51.2, 51.2, 3.0]
 mean: [123.675, 116.28, 103.53]
 std: [58.395, 57.12, 57.375]
-use_depth: true #false
+use_depth: true
 use_adj: true
+use_stereo: false
+pred_det3d: true
+pred_occ: false
+pred_panoptic: false
 adj_num: 8
 transform_size: 6
 cam_params_size: 27

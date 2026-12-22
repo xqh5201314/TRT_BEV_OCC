@@ -8,6 +8,10 @@ build/
 model/
 onnx_for_c_trt/
 
+# Python cache
+__pycache__/
+*.pyc
+
 # Large datasets & runtime outputs
 data/
 c++_output/
