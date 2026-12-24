@@ -13,6 +13,10 @@ Currently supports:
                             (R50 + CustomFPN + BEVStereo4D SID D=88 + StereoCostVolume + AlignBEV/GatherBEV + OccHead 256->512->288)
   - flashocc_m3_swin_stereo: checkpoints/flashocc-stbase-4d-stereo-512x1408.pth
                             (Swin-Base + FPN_LSS + BEVStereo4D Linear D=88 + StereoCostVolume + AlignBEV/GatherBEV + OccHead 256->512->288)
+  - bevdet_r50            : checkpoints/bevdet-r50-cbgs.pth
+                            (R50 + CustomFPN + LSS D=59 128x128 BEV + CustomResNetBEV + FPN_LSS(640->256) + 1-task 10-class CenterHead)
+  - bevdet_r50_4d         : checkpoints/bevdet-r50-4d-cbgs.pth
+                            (R50 + CustomFPN + LSS D=59 C=80 128x128 BEV + pre_process(2 blocks) + AlignBEV + GatherBEV(curr_first=1) + CenterHead)
 """
 import argparse
 import os
@@ -881,6 +885,57 @@ class FlashOCCM3SwinStereoModel(nn.Module):
         return cls_occ_label, curr_bevfeat, curr_stereo_feat
 
 
+class BEVDetR50Model(nn.Module):
+    """BEVDet-R50 (1f, 256x704, D=59, 128x128 BEV, 1-task 10-class CenterHead)."""
+    def __init__(self):
+        super().__init__()
+        self.img_backbone = ResNet50Backbone(out_indices=(2, 3))
+        self.img_neck = CustomFPN(in_channels=(1024, 2048), out_channels=256, out_ids=(0,))
+        self.img_view_transformer = SimpleViewTransformer(256, 64, depth_num=59)
+        self.img_bev_encoder_backbone = CustomResNetBEV(64, (2, 2, 2), (128, 256, 512), (2, 2, 2))
+        self.img_bev_encoder_neck = FPN_LSS(640, 256)
+        self.pts_bbox_head = AuxCenternessHead(256, 64, num_cls=10)
+
+    def forward(self, img, ranks_depth, ranks_feat, ranks_bev, interval_starts, interval_lengths):
+        x = self.img_neck(self.img_backbone(img))[0]
+        bev = self.img_view_transformer(
+            x, ranks_depth, ranks_feat, ranks_bev, interval_starts, interval_lengths, bev_h=128, bev_w=128
+        )
+        bev = self.img_bev_encoder_neck(self.img_bev_encoder_backbone(bev))
+        heads = self.pts_bbox_head(bev)
+        return heads["reg"], heads["height"], heads["dim"], heads["rot"], heads["vel"], heads["heatmap"]
+
+
+class BEVDetR504DModel(nn.Module):
+    """BEVDet4D-R50 (2f temporal, 256x704, D=59, C=80, 128x128 BEV, 1-task 10-class CenterHead)."""
+    def __init__(self):
+        super().__init__()
+        self.img_backbone = ResNet50Backbone(out_indices=(2, 3))
+        self.img_neck = CustomFPN(in_channels=(1024, 2048), out_channels=256, out_ids=(0,))
+        self.img_view_transformer = SimpleViewTransformer(256, 80, depth_num=59)
+        self.pre_process_net = CustomResNetBEV(80, (2,), (80,), (1,))
+        self.img_bev_encoder_backbone = CustomResNetBEV(160, (2, 2, 2), (160, 320, 640), (2, 2, 2))
+        self.img_bev_encoder_neck = FPN_LSS(800, 256)
+        self.pts_bbox_head = AuxCenternessHead(256, 64, num_cls=10)
+
+    def forward(self, img, ranks_depth, ranks_feat, ranks_bev, interval_starts, interval_lengths,
+                adj_feats, transforms, flag):
+        x = self.img_neck(self.img_backbone(img))[0]
+        bev = self.img_view_transformer(
+            x, ranks_depth, ranks_feat, ranks_bev, interval_starts, interval_lengths, bev_h=128, bev_w=128
+        )
+        curr_bevfeat = self.pre_process_net(bev)[0]
+        aligned_adj = _AlignBEVOp.apply(adj_feats, transforms)
+        # BEVDet4D temporal channel order: [curr, adj] (curr_first=1)
+        bev_cat = _GatherBEVOp.apply(aligned_adj, curr_bevfeat, flag, 1)
+        bev_enc = self.img_bev_encoder_neck(self.img_bev_encoder_backbone(bev_cat))
+        heads = self.pts_bbox_head(bev_enc)
+        return (
+            heads["reg"], heads["height"], heads["dim"], heads["rot"], heads["vel"], heads["heatmap"],
+            curr_bevfeat,
+        )
+
+
 def export_model(arch: str, ckpt_path: str, out_onnx: str, do_fuse: bool):
     sd_raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     sd = sd_raw.get("state_dict", sd_raw)
@@ -934,6 +989,18 @@ def export_model(arch: str, ckpt_path: str, out_onnx: str, do_fuse: bool):
             "cam_params", "adj_feats", "transforms", "flag", "prev_stereo_feat", "curr2adjsensor"
         ])
         output_names = ["cls_occ_label", "curr_bevfeat", "curr_stereo_feat"]
+    elif arch == "bevdet_r50":
+        model = BEVDetR50Model().eval()
+        output_names = ["reg_0", "height_0", "dim_0", "rot_0", "vel_0", "heatmap_0"]
+    elif arch == "bevdet_r50_4d":
+        model = BEVDetR504DModel().eval()
+        inputs.extend([
+            torch.zeros((1, 1, 80, 128, 128), dtype=torch.float32),
+            torch.tensor([[[1.0, 0.0, 0.0, 0.0, 1.0, 0.0]]], dtype=torch.float32),
+            torch.zeros((1, 1), dtype=torch.int32),
+        ])
+        input_names.extend(["adj_feats", "transforms", "flag"])
+        output_names = ["reg_0", "height_0", "dim_0", "rot_0", "vel_0", "heatmap_0", "curr_bevfeat"]
     else:
         raise ValueError(f"Unsupported arch: {arch}")
 
@@ -967,7 +1034,8 @@ def main():
         "--arch",
         required=True,
         choices=["flashocc_m0", "bevdepth_pano", "bevdepth_pano_joint",
-                 "flashocc_m2_stereo", "flashocc_m3_swin_stereo"],
+                 "flashocc_m2_stereo", "flashocc_m3_swin_stereo",
+                 "bevdet_r50", "bevdet_r50_4d"],
     )
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--out-onnx", required=True)

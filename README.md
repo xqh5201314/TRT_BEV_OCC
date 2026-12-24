@@ -66,6 +66,8 @@
 | **Panoptic-FlashOCC-R50-Tiny (INT8 PTQ)** | `engine/panoptic_r50_tiny_int8.engine` | Entropy2 + 敏感层 FP16 | 57 MB | **98.26%**（mIoU 63.69%，16 实例） | **7.65 ms (min 7.29 ms, ~1.45×)** |
 | **M2: FlashOCC-R50-4D-Stereo (FP16)** | [flashocc_m2_4d_stereo.yaml](flashocc_m2_4d_stereo.yaml) | `256×704`, 2f + Stereo, D=88 **SID** | 115 MB | Frame0 **98.46%** / Frame1 **98.44%**（mIoU **93.76%**） | **19.74 ms (50.7 FPS)**（CUDA Graph，优化前 27.33 ms / 36.6 FPS） |
 | **M3: FlashOCC-SwinB-4D-Stereo (FP16)** | [flashocc_m3_4d_stereo.yaml](flashocc_m3_4d_stereo.yaml) | `512×1408`, Swin-B 145M, 2f + Stereo, D=88 Linear | 490 MB | Frame0 **98.24%** / Frame1 **98.23%**（mIoU **91.91%**） | **370.6 ms**（冷态单帧） / **429.6 ms min**（1.49 TFLOPs） |
+| **BEVDet-R50 (1f, FP16)** | [bevdet.yaml](bevdet.yaml) | `256×704`, 1f, D=59, `128×128` 10 类 3D 检测 | 87 MB | 高置信框 **100.0% (50/50)** 匹配（中心均值误差 **5.4 cm**，103 vs 103 框） | **8.49 ms (117.7 FPS)**（Graph；NMS 1.26 ms；双缓冲 **101.9 FPS**） |
+| **BEVDet4D-R50 (2f, FP16)** | [bevdet_4d.yaml](bevdet_4d.yaml) | `256×704`, 2f 时序 (`AlignBEV`+`GatherBEV`), D=59 | 102 MB | 高置信框 **100.0% (38/38)** 匹配（中心均值误差 **8.8 cm**，93 vs 94 框） | **9.52 ms (105.1 FPS)**（Graph；NMS 1.11 ms） |
 
 > **关键对齐细节说明**：
 > - `M2 (flashocc-r50-4d-stereo-256x704.pth)` 训练使用 **`sid: true`**（对数深度间隔），而 `M3 (flashocc-stbase-4d-stereo-512x1408.pth)` 训练使用 **`sid: false`**（均匀深度间隔），且两者均遵循 BEVStereo4D 的 **`[adj, curr]`** 时序拼接顺序（通过 `GatherBEV` 插件属性 `curr_first=0` 自动适配，同时保持原有 BEVDet4D `curr_first=1` 向后兼容）。
@@ -107,9 +109,9 @@
 
 | 模型家族 | 对应配置模板 | 关键特性与已打通能力 | 验证状态 |
 |---|---|---|---|
-| **BEVDet (1f, 6-task)** | [cfgs/bevdet.yaml](cfgs/bevdet.yaml) / [bevdet.yaml](bevdet.yaml) | 36 路检测头（`reg_0..heatmap_5`）、混合标量/列表 `nms_rescale_factor`、每 task 独立 `nms_thr`、旋转 3D IoU NMS、CUDA Graph + 双缓冲流水线 | 端到端导出/解码/NMS 去重/`--bench`/`--pipeline`/`memcheck 0 errors` |
-| **BEVDet-OH (1f, 1-task)** | [cfgs/bevdet-oh.yaml](cfgs/bevdet-oh.yaml) | 原生 **FP16/FP32** 检测头自动适配、兼容 `reg..heatmap` 与 `reg_0..heatmap_0` 命名、动态检测头步长/分辨率（如 stride-2 `64×64`）自动推导 | FP16 + stride-2 `64×64` 精确解码 + `memcheck 0 errors` |
-| **BEVDet4D (2f)** | [cfgs/bevdet_4d.yaml](cfgs/bevdet_4d.yaml) | `adj_num=1` 原生 FP16 `AlignBEV` + `GatherBEV` + `adjFrame` 历史帧 BEV 对齐融合 | 3 帧时序推理 + `memcheck 0 errors` |
+| **BEVDet (1f, 6-task)** | [cfgs/bevdet.yaml](cfgs/bevdet.yaml) | 36 路检测头（`reg_0..heatmap_5`）、混合标量/列表 `nms_rescale_factor`、每 task 独立 `nms_thr`、旋转 3D IoU NMS、CUDA Graph + 双缓冲流水线 | 端到端导出/解码/NMS 去重/`--bench`/`--pipeline`/`memcheck 0 errors` |
+| **BEVDet-R50 / OH (1f, 1-task)** | [cfgs/bevdet-oh.yaml](cfgs/bevdet-oh.yaml) / [bevdet.yaml](bevdet.yaml) | 原生 **FP16/FP32** 检测头自动适配、动态检测头步长/分辨率自动推导、单引擎 10 类 CenterHead | **真实权重 (`bevdet-r50-cbgs.pth`) 实测 117.7 FPS (Graph) / 101.9 FPS (双缓冲)，PyTorch 100% 框对齐，`memcheck 0`** |
+| **BEVDet4D-R50 (2f)** | [cfgs/bevdet_4d.yaml](cfgs/bevdet_4d.yaml) / [bevdet_4d.yaml](bevdet_4d.yaml) | `adj_num=1` 原生 FP16 `AlignBEV` + `GatherBEV (curr_first=1)` + `adjFrame` 历史帧 BEV 对齐融合 | **真实权重 (`bevdet-r50-4d-cbgs.pth`) 实测 105.1 FPS (Graph)，PyTorch 100% 框对齐，`memcheck 0`** |
 | **BEVDet4D-Longterm (9f + BEVDepth)** | [cfgs/bevdet_lt_depth.yaml](cfgs/bevdet_lt_depth.yaml) | `adj_num=8` 长期多帧 BEV 融合 + 相机内外参 `cam_params` 深度估计注入 | 3 帧时序推理 + `memcheck 0 errors` |
 | **Joint BEVDet + FlashOCC (单引擎多任务)** | [cfgs/bevdet_occ_joint.yaml](cfgs/bevdet_occ_joint.yaml) | 共享骨干/BEV 编码器，单引擎同时输出 `reg_0..heatmap_0`（3D 框）+ 融合 `TRT_FusedOccHead`（`cls_occ_label` 640k 体素） | 3D 框 + 640k 体素双输出验证 + `--bench`/`--pipeline`/`memcheck 0` + 叠加可视化 |
 
@@ -148,7 +150,17 @@ python3 tools/fuse_occhead_onnx.py --input model.onnx --output model_fused.onnx
 ./build/export model_fused.onnx engine/custom_fp16.engine cfgs/custom.yaml --fp16
 ./build/export model_fused.onnx engine/custom_int8.engine cfgs/custom.yaml --int8 --calib-data ./flashocc_m0.yaml
 
-# （或使用无需 MMCV 的独立导出脚本直接导出 .pth 权重：支持 flashocc_m0 / bevdepth_pano / flashocc_m2_stereo / flashocc_m3_swin_stereo）
+# （或使用无需 MMCV 的独立导出脚本直接导出 .pth 权重：支持 flashocc_m0 / bevdepth_pano / flashocc_m2_stereo / flashocc_m3_swin_stereo / bevdet_r50 / bevdet_r50_4d）
+python3 tools/export_ckpt_standalone.py --arch bevdet_r50 \
+    --checkpoint checkpoints/bevdet-r50-cbgs.pth \
+    --out-onnx onnx/bevdet_r50/bevdet_r50.onnx
+./build/export onnx/bevdet_r50/bevdet_r50.onnx engine/bevdet_r50_fp16.engine cfgs/bevdet-oh.yaml --fp16
+
+python3 tools/export_ckpt_standalone.py --arch bevdet_r50_4d \
+    --checkpoint checkpoints/bevdet-r50-4d-cbgs.pth \
+    --out-onnx onnx/bevdet_r50_4d/bevdet_r50_4d.onnx
+./build/export onnx/bevdet_r50_4d/bevdet_r50_4d.onnx engine/bevdet_r50_4d_fp16.engine cfgs/bevdet_4d.yaml --fp16
+
 python3 tools/export_ckpt_standalone.py --arch flashocc_m2_stereo \
     --checkpoint checkpoints/flashocc-r50-4d-stereo-256x704.pth \
     --out-onnx onnx/m2_r50_4d_stereo/flashocc_m2.onnx --fuse-occhead
@@ -165,11 +177,13 @@ python3 tools/export_ckpt_standalone.py --arch flashocc_m3_swin_stereo \
     --out-onnx onnx/ckpt_m0/flashocc_m0_qdq.onnx --fuse-occhead
 ./build/export onnx/ckpt_m0/flashocc_m0_qdq_fused_occhead.onnx engine/ckpt_m0_qdq_int8.engine cfgs/flashocc_m0.yaml --int8
 
-# 4) 统一推理（支持 BEVDet / FlashOCC / Panoptic / M2 / M3，支持 --frames N / --pipeline N / --bench）
+# 4) 统一推理（支持 BEVDet / BEVDet4D / FlashOCC / Panoptic / M2 / M3，支持 --frames N / --pipeline N / --bench）
+./build/bevdemo ./bevdet.yaml                            # BEVDet-R50 (1f FP16, Graph 117.7 FPS / 双缓冲 101.9 FPS)
+./build/bevdemo ./bevdet_4d.yaml --frames 2              # BEVDet4D-R50 (2f FP16, Graph 105.1 FPS)
 ./build/bevdemo ./flashocc.yaml                          # M1 FlashOCC-R50 (FP16)
 ./build/bevdemo ./flashocc_m0.yaml --pipeline 50         # M0 FlashOCC-R50-M0 双缓冲（101.5 FPS）
 ./build/bevdemo ./panoptic_flashocc_tiny.yaml            # Panoptic-FlashOCC-R50-Tiny（语义 + 20 实例）
-./build/bevdemo ./flashocc_m2_4d_stereo.yaml --frames 3  # M2 FlashOCC-R50-4D-Stereo 连续帧推理（36.8 FPS）
+./build/bevdemo ./flashocc_m2_4d_stereo.yaml --frames 3  # M2 FlashOCC-R50-4D-Stereo 连续帧推理（50.7 FPS）
 ./build/bevdemo ./flashocc_m3_4d_stereo.yaml --frames 2  # M3 FlashOCC-SwinB-4D-Stereo 512x1408 连续帧推理
 
 # 5) 统一可视化（纯 BEVDet 3D 框 / 纯 OCC / Panoptic 实例 / Joint OCC+Det3D 叠加）

@@ -2,7 +2,7 @@
 bev_range: [-51.2, -51.2, -5.0, 51.2, 51.2, 3.0]
 mean: [123.675, 116.28, 103.53]
 std: [58.395, 57.12, 57.375]
-use_depth: true
+use_depth: false
 use_adj: true
 use_stereo: false
 pred_det3d: true
@@ -23,7 +23,7 @@ data_config:
     rot: [-5.4, 5.4]
     src_size: [900, 1600]
 grid_config:
-    depth: [1.0, 60.0, 0.5]
+    depth: [1.0, 60.0, 1.0]
     x: [-51.2, 51.2, 0.8]
     y: [-51.2, 51.2, 0.8]
     z: [-5, 3, 8]

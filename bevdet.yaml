@@ -1,6 +1,6 @@
 TestNuscenes: false
 
-ModelConfig: cfgs/bevdet.yaml
+ModelConfig: cfgs/bevdet-oh.yaml
 
 N: 6
 H: 900
@@ -16,11 +16,11 @@ sample:
 
 CamConfig: sample0/sample0000.yaml
 InputFile: sample0/0.bin
-OutputLidarBox: c++_output/bevdet_lidarbox.txt
+OutputLidarBox: c++_output/bevdet_r50_lidarbox.txt
 
-EngineFile: engine/bevdet_det3d_fp16.engine
+EngineFile: engine/bevdet_r50_fp16.engine
 
-OutputDir: output/bevdet_det3d_fp16
+OutputDir: output/bevdet_r50_fp16
 
 LoadDim: 5
 UseDim: 4
