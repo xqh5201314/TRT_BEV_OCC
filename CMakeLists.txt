@@ -112,6 +112,8 @@ cuda_add_executable(bevdemo
     src/gatherbev_plugin.cu
     src/occhead_plugin.cpp
     src/occhead_plugin.cu
+    src/stereo_cost_volume_plugin.cpp
+    src/stereo_cost_volume_plugin.cu
 
     src/debug.cpp
 )
@@ -125,6 +127,10 @@ target_link_libraries(bevdemo
 
 cuda_add_executable(export 
   tools/export_engine.cpp
+  src/preprocess.cu
+  src/cpu_jpegdecoder.cpp
+  src/nvjpegdecoder.cpp
+  src/data.cpp
   src/preprocess_plugin.cpp
   src/preprocess_plugin.cu
   src/bevpool_plugin.cpp
@@ -137,12 +143,15 @@ cuda_add_executable(export
   src/gatherbev_plugin.cu
   src/occhead_plugin.cpp
   src/occhead_plugin.cu
+  src/stereo_cost_volume_plugin.cpp
+  src/stereo_cost_volume_plugin.cu
 )
 
 target_link_libraries(export 
   yaml-cpp
   libnvinfer.so
   libnvonnxparser.so
+  libjpeg.so
   libz.so
   pthread
 )

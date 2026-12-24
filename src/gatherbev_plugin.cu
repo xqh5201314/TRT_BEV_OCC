@@ -29,6 +29,7 @@ __global__ void copy_feat_kernel(int nthreads, // b * (adj_num + 1) * map_size
                                 int adj_num,
                                 int channel,
                                 int map_size,
+                                int curr_first,
                                 const T* adj_feats,
                                 const T* curr_feat,
                                 const int* flag,
@@ -40,12 +41,14 @@ __global__ void copy_feat_kernel(int nthreads, // b * (adj_num + 1) * map_size
 
         int start = b * (adj_num + 1) * channel * map_size + n * channel * map_size + m;
         int end = start + channel * map_size;
+        bool use_curr = (flag[b] == 0) || (curr_first ? (n == 0) : (n == adj_num));
+        int adj_idx = curr_first ? (n - 1) : n;
         for(int i = start, c = 0; i < end; i += map_size, c++){
-            if(flag[b] == 0 || n == 0){
+            if(use_curr){
                 out_feats[i] = curr_feat[b * channel * map_size + c * map_size + m];
             }
             else{
-                out_feats[i] = adj_feats[(b * adj_num + (n - 1)) * channel * map_size + c * map_size + m];
+                out_feats[i] = adj_feats[(b * adj_num + adj_idx) * channel * map_size + c * map_size + m];
             }
         }
     }
@@ -53,7 +56,7 @@ __global__ void copy_feat_kernel(int nthreads, // b * (adj_num + 1) * map_size
 
 
 void customGatherBEVPlugin(const PluginTensorDesc *inputDesc, const PluginTensorDesc *outputDesc,
-    const void *const *inputs, void *const *outputs, void *workspace, cudaStream_t stream) noexcept {
+    const void *const *inputs, void *const *outputs, void *workspace, int curr_first, cudaStream_t stream) noexcept {
 
   // input[0] == adj_feat   b x 8 x 80 x 128 x 128
   // input[1] == curr_feat  b x 80 x 128 x 128
@@ -91,6 +94,7 @@ void customGatherBEVPlugin(const PluginTensorDesc *inputDesc, const PluginTensor
                                                     adj_num,
                                                     channel,
                                                     map_size,
+                                                    curr_first,
                                                     reinterpret_cast<const float*>(inputs[0]),
                                                     reinterpret_cast<const float*>(inputs[1]),
                                                     reinterpret_cast<const int*>(inputs[2]),
@@ -104,6 +108,7 @@ void customGatherBEVPlugin(const PluginTensorDesc *inputDesc, const PluginTensor
                                                     adj_num,
                                                     channel,
                                                     map_size,
+                                                    curr_first,
                                                     reinterpret_cast<const __half*>(inputs[0]),
                                                     reinterpret_cast<const __half*>(inputs[1]),
                                                     reinterpret_cast<const int*>(inputs[2]),

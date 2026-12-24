@@ -605,3 +605,116 @@ void launch_fused_occhead_fp16(const __half *feat_in,
             feat_in, w1_t, b1, w2_t, b2, occ_out, H, W, in_dim, hidden_dim, num_z, num_classes, activation, swap_flag);
     }
 }
+
+namespace {
+template <typename WType>
+__device__ __forceinline__ float load_wt_f32(const WType *ptr, size_t idx);
+
+template <>
+__device__ __forceinline__ float load_wt_f32<float>(const float *ptr, size_t idx) {
+    return __ldg(ptr + idx);
+}
+
+template <>
+__device__ __forceinline__ float load_wt_f32<__half>(const __half *ptr, size_t idx) {
+    return __half2float(__ldg(ptr + idx));
+}
+
+template <typename WType>
+__global__ void fused_occhead_generic_fp32_kernel(const float *__restrict__ feat_in,
+                                                  const WType *__restrict__ w1_t,
+                                                  const WType *__restrict__ b1,
+                                                  const WType *__restrict__ w2_t,
+                                                  const WType *__restrict__ b2,
+                                                  int *__restrict__ occ_out,
+                                                  int H, int W,
+                                                  int in_dim, int hidden_dim,
+                                                  int num_z, int num_classes,
+                                                  int activation, int swap_hw) {
+    extern __shared__ float smem_f32[];
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g_row = blockIdx.x * 4 + warp_id;
+    const int M = H * W;
+    if (g_row >= M) return;
+
+    float *s_x = smem_f32 + warp_id * (in_dim + hidden_dim);
+    float *s_h = s_x + in_dim;
+
+    for (int k = lane; k < in_dim; k += 32) {
+        s_x[k] = __ldg(feat_in + static_cast<size_t>(k) * M + g_row);
+    }
+    __syncwarp();
+
+    for (int h = lane; h < hidden_dim; h += 32) {
+        const size_t row_off = static_cast<size_t>(h) * in_dim;
+        float acc = load_wt_f32(b1, h);
+        for (int k = 0; k < in_dim; ++k) {
+            acc = fmaf(s_x[k], load_wt_f32(w1_t, row_off + k), acc);
+        }
+        s_h[h] = apply_act_f32(acc, activation);
+    }
+    __syncwarp();
+
+    int out_pixel = g_row;
+    if (swap_hw) {
+        int h_coord = g_row / W;
+        int w_coord = g_row - h_coord * W;
+        out_pixel = w_coord * H + h_coord;
+    }
+
+    for (int zg = lane; zg < num_z; zg += 32) {
+        const int col_base = zg * num_classes;
+        float best_val = -1e30f;
+        int best_cls = 0;
+        for (int c = 0; c < num_classes; ++c) {
+            const int out_col = col_base + c;
+            const size_t row_off = static_cast<size_t>(out_col) * hidden_dim;
+            float acc = load_wt_f32(b2, out_col);
+            for (int k = 0; k < hidden_dim; ++k) {
+                acc = fmaf(s_h[k], load_wt_f32(w2_t, row_off + k), acc);
+            }
+            if (c == 0 || acc > best_val) {
+                best_val = acc;
+                best_cls = c;
+            }
+        }
+        occ_out[static_cast<size_t>(out_pixel) * num_z + zg] = best_cls;
+    }
+}
+} // namespace
+
+void launch_fused_occhead_fp32(const float *feat_in,
+                               const void *w1_t,
+                               const void *b1,
+                               const void *w2_t,
+                               const void *b2,
+                               bool weights_fp16,
+                               int *occ_out,
+                               int H, int W,
+                               int in_dim, int hidden_dim,
+                               int num_z, int num_classes,
+                               int activation, bool swap_hw,
+                               cudaStream_t stream) {
+    const int M = H * W;
+    const int grid = (M + 3) / 4;
+    const size_t smem_bytes = static_cast<size_t>(4) * (in_dim + hidden_dim) * sizeof(float);
+    const int swap_flag = swap_hw ? 1 : 0;
+    if (weights_fp16) {
+        fused_occhead_generic_fp32_kernel<__half><<<grid, 128, smem_bytes, stream>>>(
+            feat_in,
+            reinterpret_cast<const __half *>(w1_t),
+            reinterpret_cast<const __half *>(b1),
+            reinterpret_cast<const __half *>(w2_t),
+            reinterpret_cast<const __half *>(b2),
+            occ_out, H, W, in_dim, hidden_dim, num_z, num_classes, activation, swap_flag);
+    } else {
+        fused_occhead_generic_fp32_kernel<float><<<grid, 128, smem_bytes, stream>>>(
+            feat_in,
+            reinterpret_cast<const float *>(w1_t),
+            reinterpret_cast<const float *>(b1),
+            reinterpret_cast<const float *>(w2_t),
+            reinterpret_cast<const float *>(b2),
+            occ_out, H, W, in_dim, hidden_dim, num_z, num_classes, activation, swap_flag);
+    }
+}

@@ -232,6 +232,7 @@ private:
     bool use_depth = true;
     bool use_adj = false;
     bool use_stereo = false;
+    bool use_sid = false;
     bool pred_det3d = false;
     bool pred_occ = true;
     bool pred_panoptic = false;

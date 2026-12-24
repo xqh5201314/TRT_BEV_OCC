@@ -5,6 +5,7 @@ std: [58.395, 57.12, 57.375]
 use_depth: true
 use_adj: true
 use_stereo: true
+sid: false
 pred_det3d: false
 pred_occ: true
 pred_panoptic: false
@@ -26,7 +27,7 @@ grid_config:
     z: [-1, 5.4, 6.4]
 model:
     bevpool_channels: 80
-    stereo_channels: 64
+    stereo_channels: 128
     stereo_downsample: 4
     down_sample: 16
     occ_task:

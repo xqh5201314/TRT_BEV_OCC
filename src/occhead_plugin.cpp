@@ -17,6 +17,19 @@ void launch_fused_occhead_fp16(const __half *feat_in,
                                bool is_nhwc,
                                cudaStream_t stream);
 
+void launch_fused_occhead_fp32(const float *feat_in,
+                               const void *w1_t,
+                               const void *b1,
+                               const void *w2_t,
+                               const void *b2,
+                               bool weights_fp16,
+                               int *occ_out,
+                               int H, int W,
+                               int in_dim, int hidden_dim,
+                               int num_z, int num_classes,
+                               int activation, bool swap_hw,
+                               cudaStream_t stream);
+
 namespace nvinfer1 {
 
 REGISTER_TENSORRT_PLUGIN(TRTFusedOccHeadCreator);
@@ -100,10 +113,13 @@ bool TRTFusedOccHead::supportsFormatCombination(int32_t pos, const PluginTensorD
                                                 int32_t nbInputs, int32_t nbOutputs) noexcept {
     (void)nbInputs;
     (void)nbOutputs;
-    // input[0]: feat [1, C, H, W] -> FP16 kHWC8 (when C % 8 == 0, zero-reformat) or kLINEAR
-    // input[1..4]: packed FP16 weight/bias constants -> FP16 kLINEAR
+    // input[0]: feat [1, C, H, W] -> FP16 (kHWC8 or kLINEAR) or FP32 (kLINEAR, for PTQ calib / FP32 mode)
+    // input[1..4]: packed weight/bias constants -> kLINEAR (kHALF or kFLOAT)
     // output[0]: cls_occ_label [1, W/H, H/W, num_z] -> INT32 kLINEAR
     if (pos == 0) {
+        if (inOut[0].type == DataType::kFLOAT) {
+            return inOut[0].format == TensorFormat::kLINEAR;
+        }
         if (inOut[0].type != DataType::kHALF) return false;
         if (inOut[0].format == TensorFormat::kLINEAR) return true;
         if (inOut[0].format == TensorFormat::kHWC8) {
@@ -112,7 +128,15 @@ bool TRTFusedOccHead::supportsFormatCombination(int32_t pos, const PluginTensorD
         }
         return false;
     } else if (pos >= 1 && pos <= 4) {
-        return inOut[pos].type == DataType::kHALF && inOut[pos].format == TensorFormat::kLINEAR;
+        if (inOut[pos].format != TensorFormat::kLINEAR) return false;
+        if (inOut[0].type == DataType::kHALF) {
+            return inOut[pos].type == DataType::kHALF;
+        }
+        // In FP32 mode (including TRT INT8 calibration), accept either FP32 or FP16 constant weights
+        if (pos == 1) {
+            return inOut[pos].type == DataType::kFLOAT || inOut[pos].type == DataType::kHALF;
+        }
+        return inOut[pos].type == inOut[1].type;
     } else if (pos == 5) {
         return inOut[pos].type == DataType::kINT32 && inOut[pos].format == TensorFormat::kLINEAR;
     }
@@ -147,6 +171,20 @@ int32_t TRTFusedOccHead::enqueue(const PluginTensorDesc *inputDesc, const Plugin
     const int H = inputDesc[0].dims.d[2];
     const int W = inputDesc[0].dims.d[3];
     const bool is_nhwc = (inputDesc[0].format == TensorFormat::kHWC8);
+
+    if (inputDesc[0].type == DataType::kFLOAT) {
+        launch_fused_occhead_fp32(
+            reinterpret_cast<const float *>(inputs[0]),
+            inputs[1], inputs[2], inputs[3], inputs[4],
+            (inputDesc[1].type == DataType::kHALF),
+            reinterpret_cast<int *>(outputs[0]),
+            H, W,
+            in_dim, m_.hidden_dim,
+            m_.num_z, m_.num_classes,
+            m_.activation, (m_.swap_hw != 0),
+            stream);
+        return 0;
+    }
 
     launch_fused_occhead_fp16(
         reinterpret_cast<const __half *>(inputs[0]),

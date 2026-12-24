@@ -36,11 +36,12 @@ private:
     const std::string name_;
     std::string       namespace_;
     struct{
+        int curr_first;
     }m_;
 
 public:
     GatherBEVPlugin() = delete;
-    GatherBEVPlugin(const std::string &name);
+    GatherBEVPlugin(const std::string &name, int curr_first = 1);
     GatherBEVPlugin(const std::string &name, const void *buffer, size_t length);
     ~GatherBEVPlugin();
 

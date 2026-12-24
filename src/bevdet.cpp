@@ -17,6 +17,7 @@
 #include "preprocess_plugin.h"
 #include "gatherbev_plugin.h"
 #include "occhead_plugin.h"
+#include "stereo_cost_volume_plugin.h"
 #include "debug.h"
 
 using std::chrono::duration;
@@ -257,6 +258,7 @@ void BEVDet::InitParams(const std::string &config_file){
     z_step = model_config["grid_config"]["z"][2].as<float>();
     use_adj = model_config["use_adj"] ? model_config["use_adj"].as<bool>() : false;
     use_stereo = model_config["use_stereo"] ? model_config["use_stereo"].as<bool>() : false;
+    use_sid = model_config["sid"] ? model_config["sid"].as<bool>() : false;
     if (model_config["pred_det3d"] || model_config["pred_occ"]) {
         pred_det3d = model_config["pred_det3d"] ? model_config["pred_det3d"].as<bool>() : false;
         pred_occ   = model_config["pred_occ"]   ? model_config["pred_occ"].as<bool>()   : false;
@@ -479,13 +481,17 @@ void BEVDet::InitViewTransformer(std::shared_ptr<int> &ranks_bev_ptr,
 
     for(int i = 0; i < N_img; i++){
         for(int d_ = 0; d_ < depth_num; d_++){
+            float depth_val = use_sid
+                ? std::exp(std::log(depth_start) +
+                           (float)d_ / (float)(depth_num - 1) * std::log((depth_end - 1.0f) / depth_start))
+                : ((float)d_ * depth_step + depth_start);
             for(int h_ = 0; h_ < feat_h; h_++){
                 for(int w_ = 0; w_ < feat_w; w_++){
                     int offset = i * depth_num * feat_h * feat_w + d_ * feat_h * feat_w
                                                                  + h_ * feat_w + w_;
                     (frustum + offset)->x() = (float)w_ * (input_img_w - 1) / (feat_w - 1);
                     (frustum + offset)->y() = (float)h_ * (input_img_h - 1) / (feat_h - 1);
-                    (frustum + offset)->z() = (float)d_ * depth_step + depth_start;
+                    (frustum + offset)->z() = depth_val;
 
                     // eliminate post transformation
                     *(frustum + offset) -= post_trans.translation();
@@ -1109,6 +1115,36 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
         GetStereoInputs(cam_data.param.scene_token,
                         cam_data.param.ego2global_rot,
                         cam_data.param.ego2global_trans);
+    }
+    // Prime temporal/stereo history once so benchmark measures true steady-state (flag=1) latency
+    if (use_adj || use_stereo) {
+        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_idx], infer_stream);
+        trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+        if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
+            adj_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_bevfeat"]],
+                                           cam_data.param.scene_token,
+                                           cam_data.param.ego2global_rot,
+                                           cam_data.param.ego2global_trans,
+                                           infer_stream);
+        }
+        if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
+            stereo_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_stereo_feat"]],
+                                              cam_data.param.scene_token,
+                                              cam_data.param.ego2global_rot,
+                                              cam_data.param.ego2global_trans,
+                                              infer_stream);
+        }
+        CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+        if (use_adj) {
+            GetAdjBEVFeature(cam_data.param.scene_token,
+                             cam_data.param.ego2global_rot,
+                             cam_data.param.ego2global_trans);
+        }
+        if (use_stereo) {
+            GetStereoInputs(cam_data.param.scene_token,
+                            cam_data.param.ego2global_rot,
+                            cam_data.param.ego2global_trans);
+        }
     }
 
     // 1) Warmup async enqueueV2 path

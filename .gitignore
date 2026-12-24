@@ -5,7 +5,11 @@ build/
 *.engine
 *.plan
 *.onnx
+*.calib
+checkpoints/
+engine/
 model/
+onnx/
 onnx_for_c_trt/
 
 # Python cache

@@ -20,7 +20,7 @@
 #include <cuda_runtime_api.h>
 
 void customGatherBEVPlugin(const nvinfer1::PluginTensorDesc *inputDesc, const nvinfer1::PluginTensorDesc *outputDesc,
-    const void *const *inputs, void *const *outputs, void *workspace, cudaStream_t stream);
+    const void *const *inputs, void *const *outputs, void *workspace, int curr_first, cudaStream_t stream);
 
 namespace nvinfer1
 {
@@ -35,13 +35,17 @@ std::vector<PluginField> GatherBEVPluginCreator::attr_;
 
 
 // class GatherBEVPlugin
-GatherBEVPlugin::GatherBEVPlugin(const std::string &name):
+GatherBEVPlugin::GatherBEVPlugin(const std::string &name, int curr_first):
     name_(name){
+    m_.curr_first = curr_first;
 }
 
 GatherBEVPlugin::GatherBEVPlugin(const std::string &name, const void *buffer, size_t length):
     name_(name){
-    memcpy(&m_, buffer, sizeof(m_));
+    m_.curr_first = 1;
+    if (length >= sizeof(m_)) {
+        memcpy(&m_, buffer, sizeof(m_));
+    }
 }
 
 GatherBEVPlugin::~GatherBEVPlugin(){
@@ -115,7 +119,7 @@ int32_t GatherBEVPlugin::enqueue(const PluginTensorDesc *inputDesc, const Plugin
     const void *const *inputs, void *const *outputs, void *workspace, cudaStream_t stream) noexcept {
 
     customGatherBEVPlugin(inputDesc, outputDesc,
-    inputs, outputs, workspace, stream);
+    inputs, outputs, workspace, m_.curr_first, stream);
 
     return 0;
 }
@@ -170,6 +174,7 @@ void GatherBEVPlugin::detachFromContext() noexcept {
 
 GatherBEVPluginCreator::GatherBEVPluginCreator() {
     attr_.clear();
+    attr_.emplace_back(PluginField("curr_first", nullptr, PluginFieldType::kINT32, 1));
     fc_.nbFields = attr_.size();
     fc_.fields   = attr_.data();
 }
@@ -180,7 +185,15 @@ GatherBEVPluginCreator::~GatherBEVPluginCreator() {
 
 IPluginV2DynamicExt *GatherBEVPluginCreator::createPlugin(const char *name, 
                                     const PluginFieldCollection *fc) noexcept {
-    GatherBEVPlugin *pObj = new GatherBEVPlugin(name);
+    int curr_first = 1;
+    if (fc) {
+        for (int i = 0; i < fc->nbFields; ++i) {
+            if (std::string(fc->fields[i].name) == "curr_first" && fc->fields[i].data) {
+                curr_first = *static_cast<const int32_t*>(fc->fields[i].data);
+            }
+        }
+    }
+    GatherBEVPlugin *pObj = new GatherBEVPlugin(name, curr_first);
     pObj->setPluginNamespace(namespace_.c_str());
     return pObj;
 }

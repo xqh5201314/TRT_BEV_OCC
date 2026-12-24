@@ -1,23 +1,35 @@
 #include <NvInfer.h>
 #include <NvOnnxParser.h>
 #include <yaml-cpp/yaml.h>
+#include <Eigen/Core>
+#include <Eigen/Geometry>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <set>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
 #include "common.h"
+#include "cpu_jpegdecoder.h"
+#include "data.h"
+#include "preprocess.h"
 #include "preprocess_plugin.h"
 #include "alignbev_plugin.h"
 #include "bevpool_plugin.h"
 #include "bevpoolv2_plugin.h"
 #include "gatherbev_plugin.h"
 #include "occhead_plugin.h"
+#include "stereo_cost_volume_plugin.h"
 
 using namespace nvinfer1;
 
@@ -25,9 +37,26 @@ static Logger gLogger(ILogger::Severity::kERROR);
 
 struct ExportProfileCfg {
     int ncams = 6;
+    int src_h = 900;
+    int src_w = 1600;
     int img_h = 256;
     int img_w = 704;
+    int crop_h = 140;
+    int crop_w = 0;
+    float resize_test = 0.0f;
+    float mean[3] = {123.675f, 116.28f, 103.53f};
+    float std[3]  = {58.395f, 57.12f, 57.375f};
+    std::vector<std::string> cams = {
+        "CAM_FRONT_LEFT", "CAM_FRONT", "CAM_FRONT_RIGHT",
+        "CAM_BACK_LEFT", "CAM_BACK", "CAM_BACK_RIGHT"
+    };
+
     int down_sample = 16;
+    float depth_start = 1.0f, depth_end = 45.0f, depth_step = 0.5f;
+    float x_start = -40.0f, x_end = 40.0f, x_step = 0.4f;
+    float y_start = -40.0f, y_end = 40.0f, y_step = 0.4f;
+    float z_start = -1.0f,  z_end = 5.4f,  z_step = 6.4f;
+
     int depth_num = 88;
     int bev_h = 200;
     int bev_w = 200;
@@ -38,6 +67,7 @@ struct ExportProfileCfg {
     int transform_size = 6;
     int cam_params_size = 27;
     bool use_stereo = false;
+    bool use_sid = false;
     int stereo_channels = 64;
     int stereo_downsample = 4;
 
@@ -46,12 +76,22 @@ struct ExportProfileCfg {
     int intervals_min = -1, intervals_opt = -1, intervals_max = -1;
 };
 
+static bool pathExists(const std::string &p) {
+    struct stat st;
+    return stat(p.c_str(), &st) == 0;
+}
+
+static bool isDirectory(const std::string &p) {
+    struct stat st;
+    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 static ExportProfileCfg LoadExportProfile(const std::string &yaml_path) {
     ExportProfileCfg c;
     if (yaml_path.empty()) {
         // Default M1 calibration (backward-compatible with 2-arg ./export model.onnx model.engine)
-        c.ranks_min = 200000; c.ranks_opt = 305000; c.ranks_max = 370000;
-        c.intervals_min = 8000; c.intervals_opt = 22000; c.intervals_max = 30000;
+        c.ranks_min = 1; c.ranks_opt = 305000; c.ranks_max = 370000;
+        c.intervals_min = 1; c.intervals_opt = 22000; c.intervals_max = 30000;
         return c;
     }
 
@@ -61,13 +101,29 @@ static ExportProfileCfg LoadExportProfile(const std::string &yaml_path) {
         cfg = YAML::LoadFile(cfg["ModelConfig"].as<std::string>());
     }
 
+    if (cfg["mean"] && cfg["mean"].size() >= 3) {
+        for (int i = 0; i < 3; ++i) c.mean[i] = cfg["mean"][i].as<float>();
+    }
+    if (cfg["std"] && cfg["std"].size() >= 3) {
+        for (int i = 0; i < 3; ++i) c.std[i] = cfg["std"][i].as<float>();
+    }
     if (cfg["data_config"]) {
         auto dc = cfg["data_config"];
         if (dc["Ncams"]) c.ncams = dc["Ncams"].as<int>();
+        if (dc["cams"]) c.cams = dc["cams"].as<std::vector<std::string>>();
+        if (dc["src_size"]) {
+            c.src_h = dc["src_size"][0].as<int>();
+            c.src_w = dc["src_size"][1].as<int>();
+        }
         if (dc["input_size"]) {
             c.img_h = dc["input_size"][0].as<int>();
             c.img_w = dc["input_size"][1].as<int>();
         }
+        if (dc["crop"]) {
+            c.crop_h = dc["crop"][0].as<int>();
+            c.crop_w = dc["crop"][1].as<int>();
+        }
+        if (dc["resize_test"]) c.resize_test = dc["resize_test"].as<float>();
     }
     if (cfg["model"]) {
         auto mc = cfg["model"];
@@ -79,25 +135,34 @@ static ExportProfileCfg LoadExportProfile(const std::string &yaml_path) {
     if (cfg["grid_config"]) {
         auto gc = cfg["grid_config"];
         if (gc["depth"]) {
-            float s = gc["depth"][0].as<float>(), e = gc["depth"][1].as<float>(), st = gc["depth"][2].as<float>();
-            c.depth_num = static_cast<int>(std::round((e - s) / st));
+            c.depth_start = gc["depth"][0].as<float>();
+            c.depth_end   = gc["depth"][1].as<float>();
+            c.depth_step  = gc["depth"][2].as<float>();
+            c.depth_num   = static_cast<int>(std::round((c.depth_end - c.depth_start) / c.depth_step));
         }
         if (gc["x"]) {
-            float s = gc["x"][0].as<float>(), e = gc["x"][1].as<float>(), st = gc["x"][2].as<float>();
-            c.bev_w = static_cast<int>(std::round((e - s) / st));
+            c.x_start = gc["x"][0].as<float>();
+            c.x_end   = gc["x"][1].as<float>();
+            c.x_step  = gc["x"][2].as<float>();
+            c.bev_w   = static_cast<int>(std::round((c.x_end - c.x_start) / c.x_step));
         }
         if (gc["y"]) {
-            float s = gc["y"][0].as<float>(), e = gc["y"][1].as<float>(), st = gc["y"][2].as<float>();
-            c.bev_h = static_cast<int>(std::round((e - s) / st));
+            c.y_start = gc["y"][0].as<float>();
+            c.y_end   = gc["y"][1].as<float>();
+            c.y_step  = gc["y"][2].as<float>();
+            c.bev_h   = static_cast<int>(std::round((c.y_end - c.y_start) / c.y_step));
         }
         if (gc["z"]) {
-            float s = gc["z"][0].as<float>(), e = gc["z"][1].as<float>(), st = gc["z"][2].as<float>();
-            c.bev_z = std::max(1, static_cast<int>(std::round((e - s) / st)));
+            c.z_start = gc["z"][0].as<float>();
+            c.z_end   = gc["z"][1].as<float>();
+            c.z_step  = gc["z"][2].as<float>();
+            c.bev_z   = std::max(1, static_cast<int>(std::round((c.z_end - c.z_start) / c.z_step)));
         }
     }
     if (cfg["use_adj"]) c.use_adj = cfg["use_adj"].as<bool>();
     if (cfg["adj_num"]) c.adj_num = cfg["adj_num"].as<int>();
     if (cfg["use_stereo"]) c.use_stereo = cfg["use_stereo"].as<bool>();
+    if (cfg["sid"]) c.use_sid = cfg["sid"].as<bool>();
     if (cfg["transform_size"]) c.transform_size = cfg["transform_size"].as<int>();
     if (cfg["cam_params_size"]) c.cam_params_size = cfg["cam_params_size"].as<int>();
 
@@ -137,6 +202,12 @@ static bool hasDynamicDim(const Dims &d) {
         if (d.d[i] < 0) return true;
     }
     return false;
+}
+
+static size_t dimsVolume(const Dims &d) {
+    size_t v = 1;
+    for (int i = 0; i < d.nbDims; ++i) v *= static_cast<size_t>(std::max(1, d.d[i]));
+    return v;
 }
 
 static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
@@ -237,36 +308,588 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
     }
 }
 
+// ============================================================================
+// INT8 Quantization Support: Explicit Q/DQ detection, Sensitive-layer FP16
+// preservation, and Real-Data LSS PTQ Calibrator (Entropy2 / MinMax)
+// ============================================================================
+
+static bool HasExplicitQDQ(const INetworkDefinition *network) {
+    for (int i = 0; i < network->getNbLayers(); ++i) {
+        LayerType t = network->getLayer(i)->getType();
+        if (t == LayerType::kQUANTIZE || t == LayerType::kDEQUANTIZE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool IsSensitiveName(const std::string &name) {
+    static const char *kPatterns[] = {
+        "img_neck", "lateral_convs", "fpn_convs",
+        "depth_net", "depth_conv", "context_conv", "depth_mlp", "context_mlp",
+        "depth_se", "context_se", "cost_volumn", "pre_process_net",
+        "img_bev_encoder_neck", "up2",
+        "occ_head", "final_conv", "predicter",
+        "aux_centerness", "task_heads", "heatmap", "reg", "height", "dim",
+        "rot", "vel", "inst_center", "inst_offset", "bev_pool", "FusedOccHead"
+    };
+    for (const char *p : kPatterns) {
+        if (name.find(p) != std::string::npos) return true;
+    }
+    // CustomResNet BEV downsample convs have no BatchNorm and 3-4x wider activation scale than main branch
+    if (name.find("img_bev_encoder_backbone") != std::string::npos &&
+        name.find("downsample") != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
+static void ProtectSensitiveLayersFP16(INetworkDefinition *network) {
+    std::set<const ITensor *> sensitive_tensors;
+    std::set<const ITensor *> post_bevpool_tensors;
+    for (int i = 0; i < network->getNbOutputs(); ++i) {
+        sensitive_tensors.insert(network->getOutput(i));
+    }
+    for (int i = 0; i < network->getNbLayers(); ++i) {
+        ILayer *l = network->getLayer(i);
+        LayerType t = l->getType();
+        if (t == LayerType::kSOFTMAX || t == LayerType::kPLUGIN_V2) {
+            for (int k = 0; k < l->getNbInputs(); ++k) {
+                if (l->getInput(k)) sensitive_tensors.insert(l->getInput(k));
+            }
+            if (t == LayerType::kPLUGIN_V2) {
+                for (int o = 0; o < l->getNbOutputs(); ++o) {
+                    if (l->getOutput(o)) post_bevpool_tensors.insert(l->getOutput(o));
+                }
+            }
+        }
+    }
+    // Forward 1 hop through Transpose/Shuffle from bev_pool_v2 so the first sparse BEV layer stays FP16
+    for (int i = 0; i < network->getNbLayers(); ++i) {
+        ILayer *l = network->getLayer(i);
+        if (l->getType() == LayerType::kSHUFFLE) {
+            bool touches = false;
+            for (int k = 0; k < l->getNbInputs(); ++k) {
+                if (post_bevpool_tensors.count(l->getInput(k))) { touches = true; break; }
+            }
+            if (touches) {
+                for (int o = 0; o < l->getNbOutputs(); ++o) {
+                    if (l->getOutput(o)) post_bevpool_tensors.insert(l->getOutput(o));
+                }
+            }
+        }
+    }
+    // Propagate backward 3 hops through lightweight routing/elementwise/resize ops so FPN necks,
+    // DepthNet, OccHead tail, and Det3D heads stay FP16 even on anonymously named ONNX graphs.
+    for (int hop = 0; hop < 3; ++hop) {
+        std::set<const ITensor *> next_set = sensitive_tensors;
+        for (int i = 0; i < network->getNbLayers(); ++i) {
+            ILayer *l = network->getLayer(i);
+            LayerType t = l->getType();
+            if (t == LayerType::kSLICE || t == LayerType::kSHUFFLE ||
+                t == LayerType::kELEMENTWISE || t == LayerType::kACTIVATION ||
+                t == LayerType::kCONCATENATION || t == LayerType::kUNARY ||
+                t == LayerType::kSCALE || t == LayerType::kRESIZE) {
+                bool touches = false;
+                for (int o = 0; o < l->getNbOutputs(); ++o) {
+                    if (sensitive_tensors.count(l->getOutput(o))) { touches = true; break; }
+                }
+                if (touches) {
+                    for (int k = 0; k < l->getNbInputs(); ++k) {
+                        if (l->getInput(k)) next_set.insert(l->getInput(k));
+                    }
+                }
+            }
+        }
+        sensitive_tensors.swap(next_set);
+    }
+
+    int kept_fp16 = 0;
+    int int8_eligible_conv = 0;
+    for (int i = 0; i < network->getNbLayers(); ++i) {
+        ILayer *l = network->getLayer(i);
+        LayerType t = l->getType();
+        bool is_compute = (t == LayerType::kCONVOLUTION || t == LayerType::kDECONVOLUTION ||
+                           t == LayerType::kMATRIX_MULTIPLY || t == LayerType::kFULLY_CONNECTED ||
+                           t == LayerType::kSOFTMAX);
+        if (!is_compute) continue;
+
+        std::string lname = l->getName() ? l->getName() : "";
+        bool sensitive = (t == LayerType::kSOFTMAX) || IsSensitiveName(lname);
+        for (int o = 0; o < l->getNbOutputs() && !sensitive; ++o) {
+            if (sensitive_tensors.count(l->getOutput(o))) sensitive = true;
+        }
+        for (int k = 0; k < l->getNbInputs() && !sensitive; ++k) {
+            if (post_bevpool_tensors.count(l->getInput(k))) sensitive = true;
+        }
+
+        if (sensitive) {
+            l->setPrecision(DataType::kHALF);
+            for (int o = 0; o < l->getNbOutputs(); ++o) {
+                ITensor *ot = l->getOutput(o);
+                if (ot && (ot->getType() == DataType::kFLOAT || ot->getType() == DataType::kHALF)) {
+                    l->setOutputType(o, DataType::kHALF);
+                }
+            }
+            kept_fp16++;
+        } else {
+            int8_eligible_conv++;
+        }
+    }
+    printf("[INT8-PTQ] Sensitive-layer protection: kept %d layers in FP16, %d Conv/MatMul layers eligible for INT8\n",
+           kept_fp16, int8_eligible_conv);
+}
+
+struct CalibLSSGeometry {
+    std::vector<int> ranks_depth;
+    std::vector<int> ranks_feat;
+    std::vector<int> ranks_bev;
+    std::vector<int> interval_starts;
+    std::vector<int> interval_lengths;
+    std::vector<float> cam_params;
+};
+
+static CalibLSSGeometry ComputeCalibGeometry(const ExportProfileCfg &cfg, const camParams &cp) {
+    CalibLSSGeometry g;
+    float resize_radio = std::max(static_cast<float>(cfg.img_h) / cfg.src_h,
+                                  static_cast<float>(cfg.img_w) / cfg.src_w) + cfg.resize_test;
+    Eigen::Matrix3f post_rot;
+    post_rot << resize_radio, 0, 0,
+                0, resize_radio, 0,
+                0, 0, 1;
+    Eigen::Translation3f post_trans(-static_cast<float>(cfg.crop_w), -static_cast<float>(cfg.crop_h), 0.0f);
+
+    const int feat_h = cfg.img_h / cfg.down_sample;
+    const int feat_w = cfg.img_w / cfg.down_sample;
+    const int num_points = cfg.ncams * cfg.depth_num * feat_h * feat_w;
+
+    std::vector<Eigen::Vector3f> frustum(num_points);
+    for (int i = 0; i < cfg.ncams; ++i) {
+        Eigen::Matrix3f inv_intrin = cp.cams_intrin[i].inverse();
+        Eigen::Matrix3f inv_post = post_rot.inverse();
+        for (int d_ = 0; d_ < cfg.depth_num; ++d_) {
+            float depth_val = cfg.use_sid
+                ? std::exp(std::log(cfg.depth_start) +
+                           static_cast<float>(d_) / static_cast<float>(cfg.depth_num - 1) *
+                           std::log((cfg.depth_end - 1.0f) / cfg.depth_start))
+                : (static_cast<float>(d_) * cfg.depth_step + cfg.depth_start);
+            for (int h_ = 0; h_ < feat_h; ++h_) {
+                float py = static_cast<float>(h_) * (cfg.img_h - 1) / (feat_h - 1);
+                for (int w_ = 0; w_ < feat_w; ++w_) {
+                    int offset = i * cfg.depth_num * feat_h * feat_w + d_ * feat_h * feat_w + h_ * feat_w + w_;
+                    Eigen::Vector3f pt(static_cast<float>(w_) * (cfg.img_w - 1) / (feat_w - 1), py, depth_val);
+                    pt -= post_trans.translation();
+                    pt = inv_post * pt;
+                    pt.x() *= pt.z();
+                    pt.y() *= pt.z();
+                    pt = cp.cams2ego_rot[i] * (inv_intrin * pt) + cp.cams2ego_trans[i].translation();
+                    pt -= Eigen::Vector3f(cfg.x_start, cfg.y_start, cfg.z_start);
+                    pt.x() = static_cast<float>(static_cast<int>(pt.x() / cfg.x_step));
+                    pt.y() = static_cast<float>(static_cast<int>(pt.y() / cfg.y_step));
+                    pt.z() = static_cast<float>(static_cast<int>(pt.z() / cfg.z_step));
+                    frustum[offset] = pt;
+                }
+            }
+        }
+    }
+
+    std::vector<int> kept;
+    kept.reserve(num_points);
+    for (int i = 0; i < num_points; ++i) {
+        int gx = static_cast<int>(frustum[i].x());
+        int gy = static_cast<int>(frustum[i].y());
+        int gz = static_cast<int>(frustum[i].z());
+        if (gx >= 0 && gx < cfg.bev_w && gy >= 0 && gy < cfg.bev_h && gz >= 0 && gz < cfg.bev_z) {
+            kept.push_back(i);
+        }
+    }
+
+    const int valid_n = static_cast<int>(kept.size());
+    std::vector<int> raw_bev(valid_n);
+    std::vector<int> order(valid_n);
+    for (int i = 0; i < valid_n; ++i) {
+        const Eigen::Vector3f &p = frustum[kept[i]];
+        raw_bev[i] = static_cast<int>(p.z()) * cfg.bev_w * cfg.bev_h +
+                     static_cast<int>(p.y()) * cfg.bev_w + static_cast<int>(p.x());
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return raw_bev[a] < raw_bev[b];
+    });
+
+    g.ranks_bev.resize(valid_n);
+    g.ranks_depth.resize(valid_n);
+    g.ranks_feat.resize(valid_n);
+    const int hw = feat_h * feat_w;
+    const int dhw = cfg.depth_num * hw;
+    for (int i = 0; i < valid_n; ++i) {
+        int orig_idx = kept[order[i]];
+        g.ranks_bev[i] = raw_bev[order[i]];
+        g.ranks_depth[i] = orig_idx;
+        int cam_i = orig_idx / dhw;
+        int u = orig_idx % hw;
+        g.ranks_feat[i] = cam_i * hw + u;
+    }
+
+    if (valid_n > 0) {
+        g.interval_starts.push_back(0);
+        int len = 1;
+        for (int i = 1; i < valid_n; ++i) {
+            if (g.ranks_bev[i] != g.ranks_bev[i - 1]) {
+                g.interval_starts.push_back(i);
+                g.interval_lengths.push_back(len);
+                len = 1;
+            } else {
+                len++;
+            }
+        }
+        g.interval_lengths.push_back(len);
+    }
+
+    g.cam_params.assign(cfg.ncams * cfg.cam_params_size, 0.0f);
+    for (int i = 0; i < cfg.ncams; ++i) {
+        float *dst = g.cam_params.data() + i * cfg.cam_params_size;
+        dst[0] = cp.cams_intrin[i](0, 0);
+        dst[1] = cp.cams_intrin[i](1, 1);
+        dst[2] = cp.cams_intrin[i](0, 2);
+        dst[3] = cp.cams_intrin[i](1, 2);
+        dst[4] = post_rot(0, 0);
+        dst[5] = post_rot(0, 1);
+        dst[6] = post_trans.translation()(0);
+        dst[7] = post_rot(1, 0);
+        dst[8] = post_rot(1, 1);
+        dst[9] = post_trans.translation()(1);
+        dst[10] = 1.f; dst[11] = 0.f; dst[12] = 0.f; dst[13] = 1.f; dst[14] = 1.f;
+        Eigen::Matrix3f R = cp.cams2ego_rot[i].matrix();
+        Eigen::Vector3f T = cp.cams2ego_trans[i].translation();
+        dst[15] = R(0, 0); dst[16] = R(0, 1); dst[17] = R(0, 2); dst[18] = T(0);
+        dst[19] = R(1, 0); dst[20] = R(1, 1); dst[21] = R(1, 2); dst[22] = T(1);
+        dst[23] = R(2, 0); dst[24] = R(2, 1); dst[25] = R(2, 2); dst[26] = T(2);
+    }
+    return g;
+}
+
+struct CalibDataset {
+    camParams cam_param;
+    std::vector<std::vector<std::string>> sample_img_files;
+};
+
+static CalibDataset LoadCalibDataset(const ExportProfileCfg &cfg, const std::string &calib_data, int max_samples) {
+    CalibDataset ds;
+    std::vector<std::string> cams = cfg.cams;
+
+    std::string cam_yaml_path = "sample0/sample0000.yaml";
+    std::vector<std::string> default_imgs;
+    for (const auto &c : cams) default_imgs.push_back("sample0/imgs/" + c + ".jpg");
+
+    if (!calib_data.empty() && !isDirectory(calib_data) && pathExists(calib_data)) {
+        // Launcher YAML (e.g. flashocc.yaml / bevdet.yaml)
+        YAML::Node y = YAML::LoadFile(calib_data);
+        if (y["CamConfig"]) cam_yaml_path = y["CamConfig"].as<std::string>();
+        if (y["sample"]) {
+            std::vector<std::string> imgs;
+            std::vector<std::string> names;
+            for (auto it : y["sample"]) {
+                names.push_back(it.first.as<std::string>());
+                imgs.push_back(it.second.as<std::string>());
+            }
+            if (static_cast<int>(imgs.size()) == cfg.ncams) {
+                cams = names;
+                ds.sample_img_files.push_back(imgs);
+            }
+        }
+        if (y["dataset_info"] && ds.sample_img_files.empty()) {
+            std::string di = y["dataset_info"].as<std::string>();
+            if (isDirectory(di)) {
+                // fall through to nuScenes info dir logic below
+                YAML::Node ts = YAML::LoadFile(di + "/time_sequence.yaml");
+                for (size_t i = 0; i < ts.size() && static_cast<int>(ds.sample_img_files.size()) < max_samples; ++i) {
+                    int idx = ts[i].as<int>();
+                    char buf[64];
+                    snprintf(buf, sizeof(buf), "/samples_info/sample%04d.yaml", idx);
+                    std::string sp = di + buf;
+                    if (!pathExists(sp)) continue;
+                    YAML::Node sn = YAML::LoadFile(sp);
+                    camParams cp(sn, cfg.ncams, cams);
+                    bool all_ok = true;
+                    for (const auto &f : cp.imgs_file) {
+                        if (!pathExists(f)) { all_ok = false; break; }
+                    }
+                    if (all_ok) {
+                        if (ds.sample_img_files.empty()) cam_yaml_path = sp;
+                        ds.sample_img_files.push_back(cp.imgs_file);
+                    }
+                }
+            }
+        }
+    } else if (!calib_data.empty() && isDirectory(calib_data)) {
+        // Check if nuScenes data_infos dir
+        if (pathExists(calib_data + "/time_sequence.yaml")) {
+            YAML::Node ts = YAML::LoadFile(calib_data + "/time_sequence.yaml");
+            for (size_t i = 0; i < ts.size() && static_cast<int>(ds.sample_img_files.size()) < max_samples; ++i) {
+                int idx = ts[i].as<int>();
+                char buf[64];
+                snprintf(buf, sizeof(buf), "/samples_info/sample%04d.yaml", idx);
+                std::string sp = calib_data + buf;
+                if (!pathExists(sp)) continue;
+                YAML::Node sn = YAML::LoadFile(sp);
+                camParams cp(sn, cfg.ncams, cams);
+                bool all_ok = true;
+                for (const auto &f : cp.imgs_file) {
+                    if (!pathExists(f)) { all_ok = false; break; }
+                }
+                if (all_ok) {
+                    if (ds.sample_img_files.empty()) cam_yaml_path = sp;
+                    ds.sample_img_files.push_back(cp.imgs_file);
+                }
+            }
+        } else {
+            // Flat 6-cam image directory (<dir>/<CAM>.jpg)
+            std::vector<std::string> imgs;
+            bool all_ok = true;
+            for (const auto &c : cams) {
+                std::string p = calib_data + "/" + c + ".jpg";
+                if (!pathExists(p)) { all_ok = false; break; }
+                imgs.push_back(p);
+            }
+            if (all_ok) ds.sample_img_files.push_back(imgs);
+        }
+    }
+
+    if (ds.sample_img_files.empty()) {
+        bool all_ok = true;
+        for (const auto &f : default_imgs) {
+            if (!pathExists(f)) { all_ok = false; break; }
+        }
+        if (all_ok) ds.sample_img_files.push_back(default_imgs);
+    }
+
+    if (pathExists(cam_yaml_path)) {
+        YAML::Node cam_node = YAML::LoadFile(cam_yaml_path);
+        ds.cam_param = camParams(cam_node, cfg.ncams, cams);
+    }
+    return ds;
+}
+
+template <typename BaseCalibrator>
+class BEVInt8Calibrator : public BaseCalibrator {
+public:
+    BEVInt8Calibrator(const ExportProfileCfg &cfg,
+                      const CalibDataset &dataset,
+                      const CalibLSSGeometry &geom,
+                      const INetworkDefinition &network,
+                      const IOptimizationProfile &calib_profile,
+                      const std::string &cache_file)
+        : cfg_(cfg), dataset_(dataset), cache_file_(cache_file), cur_batch_(0) {
+        float resize_radio = std::max(static_cast<float>(cfg_.img_h) / cfg_.src_h,
+                                      static_cast<float>(cfg_.img_w) / cfg_.src_w) + cfg_.resize_test;
+        float offset_h = static_cast<float>(cfg_.crop_h) / resize_radio;
+        float offset_w = static_cast<float>(cfg_.crop_w) / resize_radio;
+        // Match the actual declared input binding dtype of `img` (kHALF in FP16/INT8 DIRECT_IO mode, kFLOAT otherwise)
+        int img_type_int = 0;
+        for (int i = 0; i < network.getNbInputs(); ++i) {
+            std::string n(network.getInput(i)->getName());
+            if (n == "img" || n == "images") {
+                img_type_int = static_cast<int>(network.getInput(i)->getType());
+                break;
+            }
+        }
+        preprocess_.reset(new PreprocessGPU(
+            cfg_.ncams, cfg_.src_h, cfg_.src_w,
+            cfg_.img_h, cfg_.img_w, img_type_int,
+            cfg_.mean, cfg_.std, offset_h, offset_w, resize_radio));
+
+        CHECK_CUDA(cudaMalloc(&raw_imgs_dev_,
+                              static_cast<size_t>(cfg_.ncams) * 3 * cfg_.src_w * cfg_.src_h * sizeof(uchar)));
+
+        for (int i = 0; i < network.getNbInputs(); ++i) {
+            ITensor *it = network.getInput(i);
+            std::string name(it->getName());
+            Dims d = calib_profile.getDimensions(it->getName(), OptProfileSelector::kOPT);
+            if (d.nbDims <= 0) d = it->getDimensions();
+            size_t vol = dimsVolume(d);
+            DataType dt = it->getType();
+            size_t elem_sz = dataTypeToSize(dt);
+            size_t bytes = vol * elem_sz;
+            void *dev_ptr = nullptr;
+            CHECK_CUDA(cudaMalloc(&dev_ptr, bytes));
+            CHECK_CUDA(cudaMemset(dev_ptr, 0, bytes));
+
+            if (name == "ranks_depth" && !geom.ranks_depth.empty()) {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.ranks_depth.data(),
+                                      std::min(bytes, geom.ranks_depth.size() * sizeof(int)),
+                                      cudaMemcpyHostToDevice));
+            } else if (name == "ranks_feat" && !geom.ranks_feat.empty()) {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.ranks_feat.data(),
+                                      std::min(bytes, geom.ranks_feat.size() * sizeof(int)),
+                                      cudaMemcpyHostToDevice));
+            } else if (name == "ranks_bev" && !geom.ranks_bev.empty()) {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.ranks_bev.data(),
+                                      std::min(bytes, geom.ranks_bev.size() * sizeof(int)),
+                                      cudaMemcpyHostToDevice));
+            } else if (name == "interval_starts" && !geom.interval_starts.empty()) {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.interval_starts.data(),
+                                      std::min(bytes, geom.interval_starts.size() * sizeof(int)),
+                                      cudaMemcpyHostToDevice));
+            } else if (name == "interval_lengths" && !geom.interval_lengths.empty()) {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.interval_lengths.data(),
+                                      std::min(bytes, geom.interval_lengths.size() * sizeof(int)),
+                                      cudaMemcpyHostToDevice));
+            } else if ((name == "cam_params" || name == "mlp_input") && !geom.cam_params.empty()) {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.cam_params.data(),
+                                      std::min(bytes, geom.cam_params.size() * sizeof(float)),
+                                      cudaMemcpyHostToDevice));
+            } else if (name == "transforms") {
+                // Identity 2x3 affine per adj frame: [1, 0, 0, 0, 1, 0]
+                std::vector<float> id_t(vol, 0.0f);
+                for (size_t k = 0; k + 5 < vol; k += 6) { id_t[k + 0] = 1.0f; id_t[k + 4] = 1.0f; }
+                CHECK_CUDA(cudaMemcpy(dev_ptr, id_t.data(), bytes, cudaMemcpyHostToDevice));
+            } else if (name == "curr2adjsensor" || name == "stereo_trans") {
+                std::vector<float> id_m(vol, 0.0f);
+                for (size_t k = 0; k + 15 < vol; k += 16) {
+                    id_m[k + 0] = 1.0f; id_m[k + 5] = 1.0f; id_m[k + 10] = 1.0f; id_m[k + 15] = 1.0f;
+                }
+                CHECK_CUDA(cudaMemcpy(dev_ptr, id_m.data(), bytes, cudaMemcpyHostToDevice));
+            }
+            dev_bufs_[name] = dev_ptr;
+        }
+    }
+
+    ~BEVInt8Calibrator() override {
+        for (auto &kv : dev_bufs_) {
+            if (kv.second) cudaFree(kv.second);
+        }
+        if (raw_imgs_dev_) cudaFree(raw_imgs_dev_);
+    }
+
+    int32_t getBatchSize() const noexcept override { return 1; }
+
+    bool getBatch(void *bindings[], char const *names[], int32_t nbBindings) noexcept override {
+        const size_t n_samples = dataset_.sample_img_files.size();
+        if (n_samples == 0) {
+            if (cur_batch_ >= 1) return false;
+            cur_batch_++;
+        } else {
+            if (cur_batch_ >= n_samples) return false;
+            std::vector<std::string> files = dataset_.sample_img_files[cur_batch_];
+            std::vector<std::vector<char>> raw_jpegs;
+            read_sample(files, raw_jpegs);
+            decode_cpu(raw_jpegs, raw_imgs_dev_, cfg_.src_w, cfg_.src_h, 0);
+            void *img_dst = dev_bufs_.count("img") ? dev_bufs_["img"]
+                          : (dev_bufs_.count("images") ? dev_bufs_["images"] : nullptr);
+            if (img_dst) {
+                preprocess_->DoPreprocess(raw_imgs_dev_, img_dst, 0, 0);
+                cudaDeviceSynchronize();
+            }
+            cur_batch_++;
+        }
+
+        for (int32_t i = 0; i < nbBindings; ++i) {
+            auto it = dev_bufs_.find(names[i]);
+            bindings[i] = (it != dev_bufs_.end()) ? it->second : nullptr;
+        }
+        return true;
+    }
+
+    void const *readCalibrationCache(std::size_t &length) noexcept override {
+        cache_data_.clear();
+        std::ifstream in(cache_file_, std::ios::binary);
+        in >> std::noskipws;
+        if (in.good()) {
+            std::copy(std::istream_iterator<char>(in), std::istream_iterator<char>(),
+                      std::back_inserter(cache_data_));
+            printf("[INT8-PTQ] Loaded existing calibration cache: %s (%zu bytes)\n",
+                   cache_file_.c_str(), cache_data_.size());
+        }
+        length = cache_data_.size();
+        return cache_data_.empty() ? nullptr : cache_data_.data();
+    }
+
+    void writeCalibrationCache(void const *ptr, std::size_t length) noexcept override {
+        if (!ptr || length == 0 || cache_file_.empty()) return;
+        std::ofstream out(cache_file_, std::ios::binary);
+        if (out.good()) {
+            out.write(static_cast<const char *>(ptr), length);
+            printf("[INT8-PTQ] Saved calibration cache: %s (%zu bytes)\n",
+                   cache_file_.c_str(), length);
+        }
+    }
+
+private:
+    ExportProfileCfg cfg_;
+    CalibDataset dataset_;
+    std::string cache_file_;
+    size_t cur_batch_;
+    std::unique_ptr<PreprocessGPU> preprocess_;
+    uchar *raw_imgs_dev_ = nullptr;
+    std::map<std::string, void *> dev_bufs_;
+    std::vector<char> cache_data_;
+};
+
 int main(int argc, char *argv[]) {
     if (argc < 3) {
-        printf("Usage: ./export model.onnx model.engine [cfgs/model.yaml] [--fp16|--fp32] [--workspace-gb N]\n");
+        printf("Usage: ./export model.onnx model.engine [cfgs/model.yaml] [options]\n"
+               "Options:\n"
+               "  --fp16                      Build FP16 engine (default)\n"
+               "  --fp32                      Build FP32 engine\n"
+               "  --int8                      Build INT8+FP16 mixed-precision engine (auto Q/DQ or C++ PTQ)\n"
+               "  --calib-algo entropy|minmax PTQ calibration algorithm (default: entropy)\n"
+               "  --calib-data <yaml|dir>     Calibration launcher YAML, nuScenes data_infos dir, or 6-cam jpg dir\n"
+               "  --calib-cache <file>        PTQ calibration cache path (default: <model.engine>.calib)\n"
+               "  --calib-samples <N>         Max calibration frames (default: 64)\n"
+               "  --int8-all                  Allow INT8 on sensitive depth/occ/det head layers too\n"
+               "  --workspace-gb <N>          Workspace size in GB (default: 2)\n");
         return 0;
     }
     std::string onnxFile(argv[1]);
     std::string trtFile(argv[2]);
     std::string cfgFile;
     bool use_fp16 = true;
+    bool use_int8 = false;
+    bool keep_sensitive_fp16 = true;
+    std::string calib_algo = "entropy";
+    std::string calib_data;
+    std::string calib_cache;
+    int calib_samples = 64;
     size_t workspace_gb = 2;
 
     for (int i = 3; i < argc; ++i) {
         std::string arg(argv[i]);
         if (arg == "--fp32") {
             use_fp16 = false;
+            use_int8 = false;
         } else if (arg == "--fp16") {
             use_fp16 = true;
+        } else if (arg == "--int8") {
+            use_int8 = true;
+            use_fp16 = true;
+        } else if (arg == "--int8-all") {
+            keep_sensitive_fp16 = false;
+        } else if (arg == "--calib-algo" && i + 1 < argc) {
+            calib_algo = argv[++i];
+        } else if (arg == "--calib-data" && i + 1 < argc) {
+            calib_data = argv[++i];
+        } else if (arg == "--calib-cache" && i + 1 < argc) {
+            calib_cache = argv[++i];
+        } else if (arg == "--calib-samples" && i + 1 < argc) {
+            calib_samples = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--workspace-gb" && i + 1 < argc) {
             workspace_gb = static_cast<size_t>(std::max(1, std::atoi(argv[++i])));
         } else if (cfgFile.empty() && arg[0] != '-') {
             cfgFile = arg;
         }
     }
+    if (calib_cache.empty()) {
+        calib_cache = trtFile + ".calib";
+    }
 
     ExportProfileCfg prof_cfg = LoadExportProfile(cfgFile);
     if (!cfgFile.empty()) {
-        printf("[Export] Loaded config: %s (img=%dx3x%dx%d, depth=%d, bev=%dx%dx%d, adj=%d, stereo=%d)\n",
+        printf("[Export] Loaded config: %s (img=%dx3x%dx%d, depth=%d, bev=%dx%dx%d, adj=%d, stereo=%d, mode=%s)\n",
                cfgFile.c_str(), prof_cfg.ncams, prof_cfg.img_h, prof_cfg.img_w,
                prof_cfg.depth_num, prof_cfg.bev_h, prof_cfg.bev_w, prof_cfg.bev_z,
-               prof_cfg.use_adj ? prof_cfg.adj_num : 0, prof_cfg.use_stereo ? 1 : 0);
+               prof_cfg.use_adj ? prof_cfg.adj_num : 0, prof_cfg.use_stereo ? 1 : 0,
+               use_int8 ? "INT8+FP16" : (use_fp16 ? "FP16" : "FP32"));
         printf("[Export] Dynamic profile: ranks=[%d, %d, %d], intervals=[%d, %d, %d]\n",
                prof_cfg.ranks_min, prof_cfg.ranks_opt, prof_cfg.ranks_max,
                prof_cfg.intervals_min, prof_cfg.intervals_opt, prof_cfg.intervals_max);
@@ -302,6 +925,9 @@ int main(int argc, char *argv[]) {
         config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, workspace_gb << 30UL);
         if (use_fp16) {
             config->setFlag(BuilderFlag::kFP16);
+        }
+        if (use_int8) {
+            config->setFlag(BuilderFlag::kINT8);
         }
         config->setFlag(BuilderFlag::kDIRECT_IO);
         config->setAvgTimingIterations(4);
@@ -360,6 +986,58 @@ int main(int argc, char *argv[]) {
             config->addOptimizationProfile(profile);
         }
 
+        // INT8 configuration: Explicit Q/DQ vs Implicit PTQ Calibration
+        std::unique_ptr<IInt8Calibrator> calibrator;
+        if (use_int8) {
+            bool is_explicit_qdq = HasExplicitQDQ(network);
+            if (is_explicit_qdq) {
+                printf("[INT8-QDQ] Detected explicit QuantizeLinear/DequantizeLinear nodes -> Explicit Quantization mode (no calibrator needed)\n");
+                config->setInt8Calibrator(nullptr);
+            } else {
+                printf("[INT8-PTQ] No Q/DQ nodes found -> Running C++ PTQ calibration (algo=%s, cache=%s)\n",
+                       calib_algo.c_str(), calib_cache.c_str());
+                if (keep_sensitive_fp16) {
+                    config->setFlag(BuilderFlag::kPREFER_PRECISION_CONSTRAINTS);
+                    ProtectSensitiveLayersFP16(network);
+                }
+                CalibDataset ds = LoadCalibDataset(prof_cfg, calib_data, calib_samples);
+                printf("[INT8-PTQ] Loaded %zu real 6-cam calibration frame(s)\n", ds.sample_img_files.size());
+                CalibLSSGeometry geom;
+                if (!ds.cam_param.cams_intrin.empty()) {
+                    geom = ComputeCalibGeometry(prof_cfg, ds.cam_param);
+                    printf("[INT8-PTQ] Calibration LSS geometry: valid_feat=%zu, unique_bev=%zu\n",
+                           geom.ranks_bev.size(), geom.interval_starts.size());
+                }
+
+                IOptimizationProfile *calib_profile = builder->createOptimizationProfile();
+                for (int i = 0; i < nbInputs; ++i) {
+                    ITensor *it = network->getInput(i);
+                    std::string name(it->getName());
+                    Dims d = opt_shapes[i];
+                    if ((name == "ranks_depth" || name == "ranks_feat" || name == "ranks_bev") && !geom.ranks_bev.empty()) {
+                        d = Dims{1, {static_cast<int32_t>(geom.ranks_bev.size())}};
+                    } else if ((name == "interval_starts" || name == "interval_lengths") && !geom.interval_starts.empty()) {
+                        d = Dims{1, {static_cast<int32_t>(geom.interval_starts.size())}};
+                    }
+                    calib_profile->setDimensions(it->getName(), OptProfileSelector::kMIN, d);
+                    calib_profile->setDimensions(it->getName(), OptProfileSelector::kOPT, d);
+                    calib_profile->setDimensions(it->getName(), OptProfileSelector::kMAX, d);
+                }
+                if (need_profile) {
+                    config->setCalibrationProfile(calib_profile);
+                }
+
+                if (calib_algo == "minmax") {
+                    calibrator.reset(new BEVInt8Calibrator<IInt8MinMaxCalibrator>(
+                        prof_cfg, ds, geom, *network, *calib_profile, calib_cache));
+                } else {
+                    calibrator.reset(new BEVInt8Calibrator<IInt8EntropyCalibrator2>(
+                        prof_cfg, ds, geom, *network, *calib_profile, calib_cache));
+                }
+                config->setInt8Calibrator(calibrator.get());
+            }
+        }
+
         IHostMemory *engineString = builder->buildSerializedNetwork(*network, *config);
         if (engineString == nullptr || engineString->size() == 0) {
             std::cout << "Failed building serialized engine!" << std::endl;
@@ -416,10 +1094,7 @@ int main(int argc, char *argv[]) {
     std::vector<size_t> vBindingSize(nBinding, 0);
     for (int i = 0; i < nBinding; ++i) {
         Dims dim = context->getBindingDimensions(i);
-        size_t sz = 1;
-        for (int j = 0; j < dim.nbDims; ++j) {
-            sz *= static_cast<size_t>(std::max(1, dim.d[j]));
-        }
+        size_t sz = dimsVolume(dim);
         vBindingSize[i] = sz * dataTypeToSize(engine->getBindingDataType(i));
         printf("id : %d, %zu\n", i, vBindingSize[i]);
     }
