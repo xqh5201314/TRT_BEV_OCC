@@ -145,11 +145,90 @@ __global__ void preprocess_kernel_coalesced(const uint8_t *__restrict__ src_dev,
     }
 }
 
+// Coalesced GPU preprocess kernel (2x2 Bilinear, align_corners=False, exact PyTorch/OpenCV pixel-center mapping):
+// Matches F.interpolate(..., mode="bilinear", align_corners=False) + crop + normalize with 3-FMA per channel.
+template <typename T>
+__global__ void preprocess_kernel_bilinear_coalesced(const uint8_t *__restrict__ src_dev,
+                                                     T *__restrict__ dst_dev,
+                                                     int src_roi_h, int src_w,
+                                                     int src_y_offset,
+                                                     int dst_h, int dst_w,
+                                                     int n_img,
+                                                     float inv_resize,
+                                                     float offset_h, float offset_w,
+                                                     float inv_std0, float inv_std1, float inv_std2,
+                                                     float bias0, float bias1, float bias2) {
+    int dst_hw = dst_h * dst_w;
+    int total = n_img * dst_hw;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int k = idx / dst_hw;
+    int rem = idx - k * dst_hw;
+    int i = rem / dst_w;
+    int j = rem - i * dst_w;
+
+    float fy = fmaf(static_cast<float>(i) + 0.5f, inv_resize, offset_h - 0.5f - static_cast<float>(src_y_offset));
+    float fx = fmaf(static_cast<float>(j) + 0.5f, inv_resize, offset_w - 0.5f);
+    fy = fminf(fmaxf(fy, 0.0f), static_cast<float>(src_roi_h - 1));
+    fx = fminf(fmaxf(fx, 0.0f), static_cast<float>(src_w - 1));
+
+    int y0 = static_cast<int>(floorf(fy));
+    int x0 = static_cast<int>(floorf(fx));
+    int y1 = min(y0 + 1, src_roi_h - 1);
+    int x1 = min(x0 + 1, src_w - 1);
+    float wy = fy - static_cast<float>(y0);
+    float wx = fx - static_cast<float>(x0);
+
+    int src_hw = src_roi_h * src_w;
+    int c0_base = k * 3 * src_hw;
+    int r0 = y0 * src_w;
+    int r1 = y1 * src_w;
+
+    // Channel 0
+    {
+        const uint8_t *p = src_dev + c0_base;
+        float p00 = static_cast<float>(__ldg(p + r0 + x0));
+        float p01 = static_cast<float>(__ldg(p + r0 + x1));
+        float p10 = static_cast<float>(__ldg(p + r1 + x0));
+        float p11 = static_cast<float>(__ldg(p + r1 + x1));
+        float top = fmaf(wx, p01 - p00, p00);
+        float bot = fmaf(wx, p11 - p10, p10);
+        float val = fmaf(wy, bot - top, top);
+        dst_dev[k * 3 * dst_hw + rem] = cast_from_float<T>(fmaf(val, inv_std0, bias0));
+    }
+    // Channel 1
+    {
+        const uint8_t *p = src_dev + c0_base + src_hw;
+        float p00 = static_cast<float>(__ldg(p + r0 + x0));
+        float p01 = static_cast<float>(__ldg(p + r0 + x1));
+        float p10 = static_cast<float>(__ldg(p + r1 + x0));
+        float p11 = static_cast<float>(__ldg(p + r1 + x1));
+        float top = fmaf(wx, p01 - p00, p00);
+        float bot = fmaf(wx, p11 - p10, p10);
+        float val = fmaf(wy, bot - top, top);
+        dst_dev[k * 3 * dst_hw + dst_hw + rem] = cast_from_float<T>(fmaf(val, inv_std1, bias1));
+    }
+    // Channel 2
+    {
+        const uint8_t *p = src_dev + c0_base + 2 * src_hw;
+        float p00 = static_cast<float>(__ldg(p + r0 + x0));
+        float p01 = static_cast<float>(__ldg(p + r0 + x1));
+        float p10 = static_cast<float>(__ldg(p + r1 + x0));
+        float p11 = static_cast<float>(__ldg(p + r1 + x1));
+        float top = fmaf(wx, p01 - p00, p00);
+        float bot = fmaf(wx, p11 - p10, p10);
+        float val = fmaf(wy, bot - top, top);
+        dst_dev[k * 3 * dst_hw + 2 * dst_hw + rem] = cast_from_float<T>(fmaf(val, inv_std2, bias2));
+    }
+}
+
 PreprocessGPU::PreprocessGPU(
     const int n_img, const int src_img_h, const int src_img_w,
     const int dst_img_h, const int dst_img_w, const int type_int,
     const float *mean_cpu, const float *std_cpu,
-    const float offset_h, const float offset_w, const float resize_radio
+    const float offset_h, const float offset_w, const float resize_radio,
+    const SamplingMode sampling_mode
 ) :
     n_img(n_img),
     src_img_h(src_img_h),
@@ -159,7 +238,8 @@ PreprocessGPU::PreprocessGPU(
     type_int(type_int),
     offset_h(offset_h),
     offset_w(offset_w),
-    resize_radio(resize_radio)
+    resize_radio(resize_radio),
+    sampling_mode(sampling_mode)
 {
     for (int i = 0; i < 3; ++i) {
         mean_host[i] = mean_cpu[i];
@@ -190,6 +270,7 @@ void PreprocessGPU::DoPreprocess(const uchar *inputs, void *outputs, cudaStream_
     int safe_y_off = (src_y_offset > 0 && src_y_offset < src_img_h) ? src_y_offset : 0;
     int src_roi_h = src_img_h - safe_y_off;
 
+    float inv_resize = 1.0f / resize_radio;
     float inv_std0 = 1.0f / std_host[0];
     float inv_std1 = 1.0f / std_host[1];
     float inv_std2 = 1.0f / std_host[2];
@@ -200,23 +281,45 @@ void PreprocessGPU::DoPreprocess(const uchar *inputs, void *outputs, cudaStream_
     int DataType_kFLOAT_int = int(nvinfer1::DataType::kFLOAT);  // 0
     int DataType_kHALF_int = int(nvinfer1::DataType::kHALF);    // 1
 
-    if (type_int == DataType_kFLOAT_int) {
-        preprocess_kernel_coalesced<float><<<grid, block, 0, stream>>>(
-            reinterpret_cast<const uint8_t *>(inputs),
-            reinterpret_cast<float *>(outputs),
-            src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
-            resize_radio, offset_h, offset_w,
-            inv_std0, inv_std1, inv_std2,
-            bias0, bias1, bias2);
-    } else if (type_int == DataType_kHALF_int) {
-        preprocess_kernel_coalesced<__half><<<grid, block, 0, stream>>>(
-            reinterpret_cast<const uint8_t *>(inputs),
-            reinterpret_cast<__half *>(outputs),
-            src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
-            resize_radio, offset_h, offset_w,
-            inv_std0, inv_std1, inv_std2,
-            bias0, bias1, bias2);
+    if (sampling_mode == SamplingMode::kBilinear) {
+        if (type_int == DataType_kFLOAT_int) {
+            preprocess_kernel_bilinear_coalesced<float><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const uint8_t *>(inputs),
+                reinterpret_cast<float *>(outputs),
+                src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
+                inv_resize, offset_h, offset_w,
+                inv_std0, inv_std1, inv_std2,
+                bias0, bias1, bias2);
+        } else if (type_int == DataType_kHALF_int) {
+            preprocess_kernel_bilinear_coalesced<__half><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const uint8_t *>(inputs),
+                reinterpret_cast<__half *>(outputs),
+                src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
+                inv_resize, offset_h, offset_w,
+                inv_std0, inv_std1, inv_std2,
+                bias0, bias1, bias2);
+        } else {
+            printf("Unsupported preprocess output type_int=%d!\n", type_int);
+        }
     } else {
-        printf("Unsupported preprocess output type_int=%d!\n", type_int);
+        if (type_int == DataType_kFLOAT_int) {
+            preprocess_kernel_coalesced<float><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const uint8_t *>(inputs),
+                reinterpret_cast<float *>(outputs),
+                src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
+                resize_radio, offset_h, offset_w,
+                inv_std0, inv_std1, inv_std2,
+                bias0, bias1, bias2);
+        } else if (type_int == DataType_kHALF_int) {
+            preprocess_kernel_coalesced<__half><<<grid, block, 0, stream>>>(
+                reinterpret_cast<const uint8_t *>(inputs),
+                reinterpret_cast<__half *>(outputs),
+                src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
+                resize_radio, offset_h, offset_w,
+                inv_std0, inv_std1, inv_std2,
+                bias0, bias1, bias2);
+        } else {
+            printf("Unsupported preprocess output type_int=%d!\n", type_int);
+        }
     }
 }

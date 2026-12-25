@@ -5,6 +5,8 @@
 #include <thread>
 #include <chrono>
 #include <cassert>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #include <yaml-cpp/yaml.h>
 #include "bevdet.h"
@@ -85,34 +87,71 @@ void Egobox2Lidarbox(const std::vector<Box>& ego_boxes,
 }
 
 
-void TestNuscenes(YAML::Node &config){
+static void MakeDirs(const std::string &dir) {
+    if (dir.empty()) return;
+    std::string cur;
+    for (size_t i = 0; i < dir.size(); ++i) {
+        cur.push_back(dir[i]);
+        if (dir[i] == '/' || i + 1 == dir.size()) {
+            if (!cur.empty() && cur != "/") {
+                mkdir(cur.c_str(), 0755);
+            }
+        }
+    }
+}
+
+void TestNuscenes(YAML::Node &config, const std::string &override_dataset = "",
+                  const std::string &override_outdir = ""){
     size_t img_N = config["N"].as<size_t>();
     int img_w = config["W"].as<int>();
     int img_h = config["H"].as<int>();
-    std::string data_info_path = config["dataset_info"].as<std::string>();
+    std::string data_info_path = override_dataset.empty()
+                                     ? config["dataset_info"].as<std::string>()
+                                     : override_dataset;
     std::string model_config = config["ModelConfig"].as<std::string>();
     std::string engine_file = config["EngineFile"].as<std::string>();
-    std::string output_dir = config["OutputDir"].as<std::string>();
+    std::string output_dir = override_outdir.empty()
+                                 ? config["OutputDir"].as<std::string>()
+                                 : override_outdir;
     std::vector<std::string> cams_name = config["cams"].as<std::vector<std::string>>();
+
+    MakeDirs(output_dir);
+    // Avoid overwriting c++_output txt on every frame during dataset batch eval
+    YAML::Node eval_cfg = YAML::Clone(config);
+    eval_cfg["is_result_save"] = false;
 
     DataLoader nuscenes(img_N, img_h, img_w, data_info_path, cams_name);
     BEVDet bevdet(model_config, img_N, nuscenes.get_cams_intrin(), 
-            nuscenes.get_cams2ego_rot(), nuscenes.get_cams2ego_trans(), engine_file, config);
+            nuscenes.get_cams2ego_rot(), nuscenes.get_cams2ego_trans(), engine_file, eval_cfg);
     std::vector<Box> ego_boxes;
     double sum_time = 0;
-    int  cnt = 0;
-    for(int i = 0; i < 200; i++){
-    // for(int i = 0; i < 2; i++){
+    int cnt = 0;
+    int total_frames = nuscenes.size();
+    printf("[EvalDataset] Running %d frames from %s -> %s\n",
+           total_frames, data_info_path.c_str(), output_dir.c_str());
+    for (int i = 0; i < total_frames; i++) {
         ego_boxes.clear();
         float time = 0.f;
         bevdet.DoInfer(nuscenes.data(i), ego_boxes, time, i);
-        if(i != 0){
+        if (i != 0) {
             sum_time += time;
             cnt++;
         }
-        Boxes2Txt(ego_boxes, output_dir + "/bevdet_egoboxes_" + std::to_string(i) + ".txt", true);
+        if (bevdet.IsPredDet3D()) {
+            Boxes2Txt(ego_boxes, output_dir + "/bevdet_egoboxes_" + std::to_string(i) + ".txt", true);
+        }
+        if (bevdet.IsPredOcc() && bevdet.GetOccLabelHost() && bevdet.GetOccVoxelNum() > 0) {
+            std::ofstream occ_out(output_dir + "/occ_label_" + std::to_string(i) + ".bin",
+                                  std::ios::out | std::ios::binary);
+            occ_out.write(reinterpret_cast<const char*>(bevdet.GetOccLabelHost()),
+                          bevdet.GetOccVoxelNum() * sizeof(uint8_t));
+        }
     }
-    printf("Infer mean cost time : %.5lf ms\n", sum_time / cnt);
+    if (cnt > 0) {
+        double mean_ms = sum_time / cnt;
+        printf("[EvalDataset] Finished %d frames | mean infer=%.3f ms (%.1f FPS)\n",
+               total_frames, mean_ms, 1000.0 / mean_ms);
+    }
 }
 
 static void RunPipelineBenchmark(BEVDet &bevdet,
@@ -275,7 +314,12 @@ int main(int argc, char **argv){
     YAML::Node config = YAML::LoadFile(config_file);
     printf("Successful load config : %s!\n", config_file.c_str());
     bool testNuscenes = config["TestNuscenes"].as<bool>();
-    if(testNuscenes){
+    if (mode == "--eval-dataset") {
+        std::string ds_dir = (argc >= 4) ? std::string(argv[3]) : "";
+        std::string out_dir = (argc >= 5) ? std::string(argv[4]) : "";
+        TestNuscenes(config, ds_dir, out_dir);
+    }
+    else if(testNuscenes){
         TestNuscenes(config);
     }
     else{

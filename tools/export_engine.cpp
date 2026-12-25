@@ -68,6 +68,7 @@ struct ExportProfileCfg {
     int cam_params_size = 27;
     bool use_stereo = false;
     bool use_sid = false;
+    SamplingMode sampling_mode = SamplingMode::kBilinear;
     int stereo_channels = 64;
     int stereo_downsample = 4;
 
@@ -163,6 +164,9 @@ static ExportProfileCfg LoadExportProfile(const std::string &yaml_path) {
     if (cfg["adj_num"]) c.adj_num = cfg["adj_num"].as<int>();
     if (cfg["use_stereo"]) c.use_stereo = cfg["use_stereo"].as<bool>();
     if (cfg["sid"]) c.use_sid = cfg["sid"].as<bool>();
+    if (cfg["sampling"] && cfg["sampling"].as<std::string>() == "nearest") {
+        c.sampling_mode = SamplingMode::kNearest;
+    }
     if (cfg["transform_size"]) c.transform_size = cfg["transform_size"].as<int>();
     if (cfg["cam_params_size"]) c.cam_params_size = cfg["cam_params_size"].as<int>();
 
@@ -697,7 +701,8 @@ public:
         preprocess_.reset(new PreprocessGPU(
             cfg_.ncams, cfg_.src_h, cfg_.src_w,
             cfg_.img_h, cfg_.img_w, img_type_int,
-            cfg_.mean, cfg_.std, offset_h, offset_w, resize_radio));
+            cfg_.mean, cfg_.std, offset_h, offset_w, resize_radio,
+            cfg_.sampling_mode));
 
         CHECK_CUDA(cudaMalloc(&raw_imgs_dev_,
                               static_cast<size_t>(cfg_.ncams) * 3 * cfg_.src_w * cfg_.src_h * sizeof(uchar)));

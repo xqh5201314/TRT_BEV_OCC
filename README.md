@@ -66,8 +66,23 @@
 | **Panoptic-FlashOCC-R50-Tiny (INT8 PTQ)** | `engine/panoptic_r50_tiny_int8.engine` | Entropy2 + 敏感层 FP16 | 57 MB | **98.26%**（mIoU 63.69%，16 实例） | **7.65 ms (min 7.29 ms, ~1.45×)** |
 | **M2: FlashOCC-R50-4D-Stereo (FP16)** | [flashocc_m2_4d_stereo.yaml](flashocc_m2_4d_stereo.yaml) | `256×704`, 2f + Stereo, D=88 **SID** | 115 MB | Frame0 **98.46%** / Frame1 **98.44%**（mIoU **93.76%**） | **19.74 ms (50.7 FPS)**（CUDA Graph，优化前 27.33 ms / 36.6 FPS） |
 | **M3: FlashOCC-SwinB-4D-Stereo (FP16)** | [flashocc_m3_4d_stereo.yaml](flashocc_m3_4d_stereo.yaml) | `512×1408`, Swin-B 145M, 2f + Stereo, D=88 Linear | 490 MB | Frame0 **98.24%** / Frame1 **98.23%**（mIoU **91.91%**） | **370.6 ms**（冷态单帧） / **429.6 ms min**（1.49 TFLOPs） |
-| **BEVDet-R50 (1f, FP16)** | [bevdet.yaml](bevdet.yaml) | `256×704`, 1f, D=59, `128×128` 10 类 3D 检测 | 87 MB | 高置信框 **100.0% (50/50)** 匹配（中心均值误差 **5.4 cm**，103 vs 103 框） | **8.49 ms (117.7 FPS)**（Graph；NMS 1.26 ms；双缓冲 **101.9 FPS**） |
-| **BEVDet4D-R50 (2f, FP16)** | [bevdet_4d.yaml](bevdet_4d.yaml) | `256×704`, 2f 时序 (`AlignBEV`+`GatherBEV`), D=59 | 102 MB | 高置信框 **100.0% (38/38)** 匹配（中心均值误差 **8.8 cm**，93 vs 94 框） | **9.52 ms (105.1 FPS)**（Graph；NMS 1.11 ms） |
+| **BEVDet-R50 (1f, FP16)** | [bevdet.yaml](bevdet.yaml) | `256×704`, 1f, D=59, `128×128` 10 类 3D 检测 (`bilinear`) | 87 MB | `mini_val` 官方 **mAP 0.2990 / NDS 0.3553**（超 PyTorch PIL 0.2957） | **8.57 ms (116.7 FPS)**（Graph；双缓冲 **103.2 FPS**） |
+| **BEVDet4D-R50 (2f, FP16)** | [bevdet_4d.yaml](bevdet_4d.yaml) | `256×704`, 2f 时序 (`AlignBEV`+`GatherBEV`), D=59 (`bilinear`) | 102 MB | `mini_val` 官方 **mAP 0.2978 / NDS 0.3768**（超 PyTorch PIL 0.2968） | **9.57 ms (104.5 FPS)**（Graph；81 帧均值 **94.9 FPS**） |
+
+### 4. 官方 nuScenes `v1.0-mini / mini_val`（81 帧未见真实运动场景）Ground-Truth 评测
+
+通过 [tools/prepare_nuscenes_infos.py](tools/prepare_nuscenes_infos.py) + `./build/bevdemo --eval-dataset`（支持跨车标定自动重算）+ 官方 `nuscenes-devkit`（[tools/eval_nuscenes_official.py](tools/eval_nuscenes_official.py)，`detection_cvpr_2019`）在 `mini_val`（`scene-0103` `n008` + `scene-0916` `n015`，共 81 帧真实运动序列）上实测：
+
+| 模型 | 推理后端 / 预处理 | 官方 mAP ↑ | 官方 NDS ↑ | mATE ↓ | mAOE ↓ | mAVE ↓ | Car AP | Cone AP | 81 帧平均推理 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **BEVDet-R50 (1f)** | TRT FP16 (Nearest) | 0.2844 | 0.3456 | 0.7511 m | 0.7334 | 0.7269 | 0.567 | 0.584 | 13.55 ms (73.8 FPS) |
+| **BEVDet-R50 (1f)** | **TRT FP16 (2×2 Bilinear)** | **0.2990 (+1.46)** | **0.3553 (+0.97)** | **0.7309 m** | 0.7327 | 0.7257 | **0.578** | **0.611** | **9.07 ms (110.3 FPS)** |
+| **BEVDet-R50 (1f)** | *PyTorch FP32 (官方 PIL)* | *0.2957* | *0.3548* | *0.7433 m* | *0.7323* | *0.6907* | *0.580* | *0.578* | — |
+| **BEVDet4D-R50 (2f)** | TRT FP16 (Nearest) | 0.2855 | 0.3685 | 0.7934 m | 0.6794 | 0.5108 | 0.588 | 0.557 | 10.52 ms (95.1 FPS) |
+| **BEVDet4D-R50 (2f)** | **TRT FP16 (2×2 Bilinear)** | **0.2978 (+1.23)** | **0.3768 (+0.83)** | **0.7768 m** | **0.6749** | **0.5094** | **0.597** | **0.635** | **10.53 ms (94.9 FPS)** |
+| **BEVDet4D-R50 (2f)** | *PyTorch FP32 (官方 PIL)* | *0.2968* | *0.3785* | *0.7655 m* | *0.6640* | *0.5150* | *0.592* | *0.608* | — |
+
+- 同 81 帧真实 LiDAR 点云与 2,320 个可见 GT 3D 框（`lidar_pts ≥ 5`）上的 FlashOCC 双线性评测：**M0** 语义命中 **90.5%**（`8.58 ms / 116.6 FPS`）、**M1** **85.5%**（`12.03 ms / 83.2 FPS`）、**Panoptic-Tiny** **86.3%**（`11.10 ms / 90.1 FPS`）、**M2 4D-Stereo** LiDAR ±1 体素召回 **92.9%** / 语义命中 **89.8%**（`23.02 ms / 43.4 FPS`）、**M3 SwinB 4D-Stereo** LiDAR ±1 体素召回 **95.5%** / 语义命中 **89.9%**。
 
 > **关键对齐细节说明**：
 > - `M2 (flashocc-r50-4d-stereo-256x704.pth)` 训练使用 **`sid: true`**（对数深度间隔），而 `M3 (flashocc-stbase-4d-stereo-512x1408.pth)` 训练使用 **`sid: false`**（均匀深度间隔），且两者均遵循 BEVStereo4D 的 **`[adj, curr]`** 时序拼接顺序（通过 `GatherBEV` 插件属性 `curr_first=0` 自动适配，同时保持原有 BEVDet4D `curr_first=1` 向后兼容）。
@@ -81,8 +96,8 @@
 
 1. **编译目标修复与优化（`CMakeLists.txt`）**
    - 将 NVCC 编译架构从写死的 `sm_70` 修正为 `sm_86`（同时生成 `compute_86` PTX），解决 Ampere 显卡上自定义 CUDA kernel 静默报 `cudaErrorNoKernelImageForDevice` 的问题；编译选项改为 `-O3 --use_fast_math -Xptxas -O3`。
-2. **合并访存零拷贝 FP16 预处理（`src/preprocess.cu`、`src/bevdet.cpp`）**
-   - 重写线程映射实现 100% 合并写与 L1/L2 局部性，常量寄存器传参 + `fmaf`，直接输出 `FP16` 写入 TensorRT 输入显存（消除 12.97 MB D2D 拷贝），并支持 `src_y_offset` 匹配 ROI 裁剪解码。
+2. **合并访存零拷贝 FP16 双线性预处理（`src/preprocess.cu`、`src/bevdet.cpp`）**
+   - 重写线程映射实现 100% 合并写与 L1/L2 局部性，新增 **3-FMA 融合 `2×2 Bilinear`（`align_corners=False`）** CUDA 内核（默认开启，支持 YAML `sampling: bilinear | nearest` 切换），实测仅 **`0.055 ms`**（较最近邻仅增 `17 µs`），在 nuScenes `mini_val` 上为 BEVDet / BEVDet4D 直接挽回 **`+1.46 / +1.23 mAP`** 与 **`+0.97 / +0.83 NDS`**；直接输出 `FP16` 写入 TensorRT 输入显存并支持 `src_y_offset` ROI 裁剪解码与跨场景相机标定动态更新。
 3. **原生 FP16 向量化 `TRTBEVPoolV2` 插件（`src/bevpoolv2_plugin.cu`、`src/bevpoolv2_plugin.cpp`）**
    - 新增 `DataType::kHALF` 支持与 `half2` 向量化（`c=64` 时 1 个 warp 处理 1 个完整 BEV pillar，128B 合并读写 + FP32 累加），并用 `cudaMemsetAsync(..., stream)` 替代原缺流清零 kernel。
 4. **TensorRT 引擎重构（`tools/export_engine.cpp`）**

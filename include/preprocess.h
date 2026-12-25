@@ -13,13 +13,19 @@ void convert_RGBHWC_to_BGRCHW_batch(const uchar *input, uchar *output,
 
 void pack_int32_to_uint8(const int *src, uint8_t *dst, int n, cudaStream_t stream = 0);
 
+enum class SamplingMode {
+    kNearest = 0,
+    kBilinear = 1,
+};
+
 class PreprocessGPU{
 public:
     PreprocessGPU(
         const int n_img, const int src_img_h, const int src_img_w,
         const int dst_img_h, const int dst_img_w, const int type_int,
         const float *mean_cpu, const float *std_cpu,
-        const float offset_h, const float offset_w, const float resize_radio
+        const float offset_h, const float offset_w, const float resize_radio,
+        const SamplingMode sampling_mode = SamplingMode::kBilinear
     );
 
     void DoPreprocess(const uchar *inputs);
@@ -40,6 +46,7 @@ public:
     float offset_h;
     float offset_w;
     float resize_radio;
+    SamplingMode sampling_mode;
     float* imgs_dev_processed;
 };
 

@@ -388,11 +388,19 @@ void BEVDet::InitParams(const std::string &config_file){
     int type_int = 0;
     float mean_cpu[3] = {model_config["mean"][0].as<float>(), model_config["mean"][1].as<float>(), model_config["mean"][2].as<float>()};
     float std_cpu[3] = {model_config["std"][0].as<float>(), model_config["std"][1].as<float>(), model_config["std"][2].as<float>()};
+    SamplingMode sampling_mode = SamplingMode::kBilinear;
+    if (model_config["sampling"]) {
+        std::string sm = model_config["sampling"].as<std::string>();
+        if (sm == "nearest") sampling_mode = SamplingMode::kNearest;
+    }
+    printf("[BEVDet] Preprocess sampling: %s\n",
+           sampling_mode == SamplingMode::kBilinear ? "bilinear" : "nearest");
     preprocess_ptr.reset(new PreprocessGPU(\
         n_img, src_img_h, src_img_w, \
         dst_img_h, dst_img_w, type_int, \
         mean_cpu, std_cpu, \
-        offset_h, offset_w, resize_radio \
+        offset_h, offset_w, resize_radio, \
+        sampling_mode \
     ));
 
     // PostprocessGPU is constructed after InitEngine()/MallocDeviceMemory() so it can
@@ -402,6 +410,7 @@ void BEVDet::InitParams(const std::string &config_file){
 void BEVDet::MallocDeviceMemory(){
 
     trt_buffer_sizes.resize(trt_engine->getNbBindings());
+    trt_buffer_capacities.resize(trt_engine->getNbBindings());
     trt_buffer_dev = (void**)new void*[trt_engine->getNbBindings()];
     for(int i = 0; i < trt_engine->getNbBindings(); i++){
         nvinfer1::Dims32 dim = trt_context->getBindingDimensions(i);
@@ -409,10 +418,23 @@ void BEVDet::MallocDeviceMemory(){
         for(int j = 0; j < dim.nbDims; j++){
             size *= dim.d[j];
         }
-        size *= dataTypeToSize(trt_engine->getBindingDataType(i));
+        size_t elem_sz = dataTypeToSize(trt_engine->getBindingDataType(i));
+        size *= elem_sz;
+        size_t cap = size;
+        if (trt_engine->bindingIsInput(i) && trt_engine->getNbOptimizationProfiles() > 0) {
+            nvinfer1::Dims max_dim = trt_engine->getProfileDimensions(i, 0, nvinfer1::OptProfileSelector::kMAX);
+            if (max_dim.nbDims > 0) {
+                size_t max_vol = 1;
+                for (int j = 0; j < max_dim.nbDims; ++j) {
+                    if (max_dim.d[j] > 0) max_vol *= static_cast<size_t>(max_dim.d[j]);
+                }
+                cap = std::max(cap, max_vol * elem_sz);
+            }
+        }
         trt_buffer_sizes[i] = size;
-        CHECK_CUDA(cudaMalloc(&trt_buffer_dev[i], size));
-        CHECK_CUDA(cudaMemset(trt_buffer_dev[i], 0, size));
+        trt_buffer_capacities[i] = cap;
+        CHECK_CUDA(cudaMalloc(&trt_buffer_dev[i], cap));
+        CHECK_CUDA(cudaMemset(trt_buffer_dev[i], 0, cap));
         std::cout << i << ", " << size << " : " << std::endl;
         std::cout << "       "  << trt_engine->getBindingName(i) << std::endl;
         std::cout << "       "  << buffer_map[trt_engine->getBindingName(i)] << std::endl;
@@ -888,8 +910,77 @@ void BEVDet::GetCurr2AdjTransform(const Eigen::Quaternion<float> &curr_ego2globa
 
 
 
+void BEVDet::UpdateSceneCalibration(const camParams &param) {
+    if (is_load_input_from_torch || static_cast<int>(param.cams_intrin.size()) != N_img ||
+        static_cast<int>(param.cams2ego_rot.size()) != N_img ||
+        static_cast<int>(param.cams2ego_trans.size()) != N_img) {
+        return;
+    }
+    bool changed = false;
+    for (int i = 0; i < N_img; ++i) {
+        if ((cams_intrin[i] - param.cams_intrin[i]).cwiseAbs().maxCoeff() > 1e-4f ||
+            (cams2ego_rot[i].matrix() - param.cams2ego_rot[i].matrix()).cwiseAbs().maxCoeff() > 1e-4f ||
+            (cams2ego_trans[i].translation() - param.cams2ego_trans[i].translation()).cwiseAbs().maxCoeff() > 1e-4f) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return;
+
+    cams_intrin = param.cams_intrin;
+    cams2ego_rot = param.cams2ego_rot;
+    cams2ego_trans = param.cams2ego_trans;
+
+    std::shared_ptr<int> ranks_bev_ptr, ranks_depth_ptr, ranks_feat_ptr;
+    std::shared_ptr<int> interval_starts_ptr, interval_lengths_ptr;
+    InitViewTransformer(ranks_bev_ptr, ranks_depth_ptr, ranks_feat_ptr,
+                        interval_starts_ptr, interval_lengths_ptr);
+
+    auto update_1d_int = [&](const std::string &name, const int *host_ptr, int count) {
+        if (!buffer_map.count(name)) return;
+        int idx = buffer_map[name];
+        size_t bytes = static_cast<size_t>(count) * sizeof(int);
+        if (bytes > trt_buffer_capacities[idx]) {
+            CHECK_CUDA(cudaFree(trt_buffer_dev[idx]));
+            CHECK_CUDA(cudaMalloc(&trt_buffer_dev[idx], bytes));
+            trt_buffer_capacities[idx] = bytes;
+        }
+        trt_buffer_sizes[idx] = bytes;
+        trt_context->setBindingDimensions(idx, nvinfer1::Dims{1, {count}});
+        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[idx], host_ptr, bytes, cudaMemcpyHostToDevice));
+    };
+
+    update_1d_int("ranks_bev", ranks_bev_ptr.get(), valid_feat_num);
+    update_1d_int("ranks_depth", ranks_depth_ptr.get(), valid_feat_num);
+    update_1d_int("ranks_feat", ranks_feat_ptr.get(), valid_feat_num);
+    update_1d_int("interval_starts", interval_starts_ptr.get(), unique_bev_num);
+    update_1d_int("interval_lengths", interval_lengths_ptr.get(), unique_bev_num);
+
+    if (buffer_map.count("cam_params") || buffer_map.count("mlp_input")) {
+        int cp_idx = buffer_map.count("cam_params") ? buffer_map["cam_params"] : buffer_map["mlp_input"];
+        if (!cam_params_host) cam_params_host = new float[N_img * cam_params_size];
+        InitCamParams(cams2ego_rot, cams2ego_trans, cams_intrin);
+        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[cp_idx], cam_params_host,
+                              std::min(trt_buffer_sizes[cp_idx],
+                                       static_cast<size_t>(N_img * cam_params_size) * sizeof(float)),
+                              cudaMemcpyHostToDevice));
+    }
+
+    // Invalidate captured CUDA Graph so next frame recaptures with updated LSS binding dimensions
+    if (graph_captured) {
+        CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+        if (infer_graph_exec) { cudaGraphExecDestroy(infer_graph_exec); infer_graph_exec = nullptr; }
+        if (infer_graph) { cudaGraphDestroy(infer_graph); infer_graph = nullptr; }
+        graph_captured = false;
+    }
+    printf("[BEVDet] Updated calibration for scene %s (valid_feat=%d, unique_bev=%d)\n",
+           param.scene_token.c_str(), valid_feat_num, unique_bev_num);
+}
+
 int BEVDet::DoInfer(const camsData& cam_data, std::vector<Box> &out_detections, float &cost_time,
                                                                     int idx){
+
+    UpdateSceneCalibration(cam_data.param);
 
     // uint8_t* img_ori_cpu = (uint8_t*)malloc(6 * 900 * 1600 * 3 * sizeof(uint8_t));
     // CHECK_CUDA(cudaMemcpy(img_ori_cpu, cam_data.imgs_dev, 6 *900 * 1600 * 3 * sizeof(uint8_t), cudaMemcpyDeviceToHost));
@@ -1340,8 +1431,11 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
 int BEVDet::GetSafeCropTop() const {
     if (!preprocess_ptr || preprocess_ptr->offset_h <= 0.0f) return 0;
     // Align downward to 16-row JPEG MCU boundary so both libjpeg_skip_scanlines and nvjpeg ROI
-    // stay fast and 100% cover the minimum sampled row roundf(offset_h).
-    int raw_top = static_cast<int>(std::floor(preprocess_ptr->offset_h));
+    // stay fast and 100% cover the minimum sampled row for both nearest and 2x2 bilinear modes.
+    float min_src_y = (preprocess_ptr->sampling_mode == SamplingMode::kBilinear)
+                          ? (0.5f / preprocess_ptr->resize_radio + preprocess_ptr->offset_h - 0.5f)
+                          : preprocess_ptr->offset_h;
+    int raw_top = static_cast<int>(std::floor(min_src_y));
     int aligned = (raw_top / 16) * 16;
     return (aligned > 0 && aligned < src_img_h) ? aligned : 0;
 }

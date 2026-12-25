@@ -132,6 +132,7 @@ public:
 
     // Double-buffered pipeline support (2 independent CUDA Graphs bound to slot input/output buffers)
     size_t GetOccVoxelNum() const { return occ_voxel_num; }
+    const uint8_t* GetOccLabelHost() const { return occ_label_u8_host; }
     int GetOccZ() const { return occ_z; }
     int GetBevH() const { return bev_h; }
     int GetBevW() const { return bev_w; }
@@ -167,6 +168,8 @@ protected:
     void InitCamParams(const std::vector<Eigen::Quaternion<float>> &curr_cams2ego_rot,
                        const std::vector<Eigen::Translation3f> &curr_cams2ego_trans,
                        const std::vector<Eigen::Matrix3f> &cams_intrin);
+
+    void UpdateSceneCalibration(const camParams &param);
 
     void GetAdjBEVFeature(const std::string &curr_scene_token, 
                         const Eigen::Quaternion<float> &ego2global_rot,
@@ -266,6 +269,7 @@ private:
     Eigen::Translation3f post_trans;
 
     std::vector<size_t> trt_buffer_sizes;
+    std::vector<size_t> trt_buffer_capacities;
     void** trt_buffer_dev;
     float* cam_params_host;
     void** post_buffer;
