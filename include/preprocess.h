@@ -49,7 +49,8 @@ public:
         const int dst_img_h, const int dst_img_w, const int type_int,
         const float *mean_cpu, const float *std_cpu,
         const float offset_h, const float offset_w, const float resize_radio,
-        const SamplingMode sampling_mode = SamplingMode::kBilinear
+        const SamplingMode sampling_mode = SamplingMode::kBilinear,
+        const bool to_rgb = false
     );
 
     trt_bev_occ::Status DoPreprocess(const uchar *inputs, void *outputs,
@@ -73,4 +74,5 @@ public:
     float offset_w;
     float resize_radio;
     SamplingMode sampling_mode;
+    bool to_rgb = false;
 };

@@ -101,6 +101,8 @@ set(TRT_BEV_OCC_PLUGIN_SRCS
   src/occhead_plugin.cu
   src/stereo_cost_volume_plugin.cpp
   src/stereo_cost_volume_plugin.cu
+  src/dfa_plugin.cpp
+  src/dfa_plugin.cu
 )
 
 set(TRT_BEV_OCC_FAST_MATH_CU_SRCS
@@ -121,6 +123,7 @@ set_source_files_properties(${TRT_BEV_OCC_FAST_MATH_CU_SRCS} PROPERTIES
 set(TRT_BEV_OCC_CORE_SRCS
   src/bevdet.cpp
   src/sdk_runtime.cpp
+  src/sparse4d_instance_bank.cpp
   src/preprocess.cu
   src/iou3d_nms.cu
   src/postprocess.cu

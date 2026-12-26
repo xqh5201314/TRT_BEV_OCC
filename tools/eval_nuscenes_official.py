@@ -55,12 +55,17 @@ def load_ego_boxes_txt(txt_path: Path):
             p = [float(v) for v in line.strip().split()]
             if len(p) < 9:
                 continue
-            if len(p) >= 11:
+            if len(p) >= 12:
+                x, y, z_bot, l, w, h, yaw, vx, vy, score, lbl, tid = p[:12]
+                tid = int(round(tid))
+            elif len(p) >= 11:
                 x, y, z_bot, l, w, h, yaw, vx, vy, score, lbl = p[:11]
+                tid = -1
             else:
                 x, y, z_bot, l, w, h, yaw, score, lbl = p[:9]
                 vx, vy = 0.0, 0.0
-            boxes.append((x, y, z_bot, l, w, h, yaw, vx, vy, score, int(round(lbl))))
+                tid = -1
+            boxes.append((x, y, z_bot, l, w, h, yaw, vx, vy, score, int(round(lbl)), tid))
     return boxes
 
 
@@ -79,7 +84,7 @@ def eval_det3d_official(pred_dir: str, info_dir: str, dataroot: str, version: st
 
         raw_boxes = load_ego_boxes_txt(pred_path / f"bevdet_egoboxes_{idx}.txt")
         annos = []
-        for x, y, z_bot, l, w, h, yaw, vx, vy, score, lbl in raw_boxes:
+        for x, y, z_bot, l, w, h, yaw, vx, vy, score, lbl, _tid in raw_boxes:
             if not (0 <= lbl < len(CLASSES)):
                 continue
             cname = CLASSES[lbl]
@@ -258,13 +263,103 @@ def eval_occ_multiframe(occ_dir: str, info_dir: str, name: str):
           f"Sem={tot_gt_sem}/{tot_gt_boxes} ({tot_gt_sem/max(1,tot_gt_boxes)*100:5.1f}%)")
 
 
+def eval_track3d_official(pred_dir: str, info_dir: str, dataroot: str, version: str,
+                          eval_set: str, name: str, track_thresh: float = 0.2):
+    from nuscenes.eval.common.config import config_factory as track_config_factory
+    from nuscenes.eval.tracking.evaluate import TrackingEval
+
+    TRACKING_CLASSES = {
+        "bicycle", "bus", "car", "motorcycle", "pedestrian", "trailer", "truck",
+    }
+    meta = json.load(open(Path(info_dir) / "eval_meta.json", "r", encoding="utf-8"))
+    pred_path = Path(pred_dir)
+
+    results = {}
+    total_boxes = 0
+    for item in meta:
+        idx = item["idx"]
+        stok = item["sample_token"]
+        trans = np.array(item["ego2global_translation"], dtype=np.float64)
+        rot = Quaternion(item["ego2global_rotation"])
+
+        raw_boxes = load_ego_boxes_txt(pred_path / f"bevdet_egoboxes_{idx}.txt")
+        annos = []
+        for x, y, z_bot, l, w, h, yaw, vx, vy, score, lbl, tid in raw_boxes:
+            if not (0 <= lbl < len(CLASSES)):
+                continue
+            cname = CLASSES[lbl]
+            if cname not in TRACKING_CLASSES:
+                continue
+            if score < track_thresh or tid < 0:
+                continue
+            center = np.array([x, y, z_bot + 0.5 * h], dtype=np.float64)
+            wlh = np.array([w, l, h], dtype=np.float64)
+            quat = Quaternion(axis=[0, 0, 1], radians=yaw)
+            vel = np.array([vx, vy, 0.0], dtype=np.float64)
+
+            nbox = NuScenesBox(center, wlh, quat, velocity=vel)
+            nbox.rotate(rot)
+            nbox.translate(trans)
+
+            annos.append({
+                "sample_token": stok,
+                "translation": nbox.center.tolist(),
+                "size": nbox.wlh.tolist(),
+                "rotation": nbox.orientation.elements.tolist(),
+                "velocity": nbox.velocity[:2].tolist(),
+                "tracking_id": str(tid),
+                "tracking_name": cname,
+                "tracking_score": float(score),
+            })
+        total_boxes += len(annos)
+        results[stok] = annos
+
+    submission = {
+        "meta": {
+            "use_camera": True,
+            "use_lidar": False,
+            "use_radar": False,
+            "use_map": False,
+            "use_external": False,
+        },
+        "results": results,
+    }
+    eval_out = pred_path / "nusc_track_eval"
+    eval_out.mkdir(parents=True, exist_ok=True)
+    res_json = eval_out / "results_nusc_tracking.json"
+    with open(res_json, "w", encoding="utf-8") as f:
+        json.dump(submission, f)
+
+    cfg = track_config_factory("tracking_nips_2019")
+    track_eval = TrackingEval(
+        config=cfg,
+        result_path=str(res_json),
+        eval_set=eval_set,
+        output_dir=str(eval_out),
+        verbose=False,
+        nusc_version=version,
+        nusc_dataroot=dataroot,
+    )
+    metrics_summary = track_eval.main(render_curves=False)
+    print(f"\n==================== OFFICIAL TrackingEval ({version}/{eval_set}): {name} ====================")
+    print(f"Frames: {len(meta)} | Total tracked boxes (score>={track_thresh:.2f}): {total_boxes}")
+    print(f"  AMOTA : {metrics_summary['amota']:.4f}")
+    print(f"  AMOTP : {metrics_summary['amotp']:.4f} m")
+    print(f"  RECALL: {metrics_summary['recall']:.4f}")
+    print(f"  MOTA  : {metrics_summary['mota']:.4f}")
+    print(f"  IDS   : {metrics_summary['ids']} | FRAG: {metrics_summary['frag']} | TP: {metrics_summary['tp']} | FP: {metrics_summary['fp']} | FN: {metrics_summary['fn']}")
+    return metrics_summary
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Official NuScenesEval + Multi-Frame FlashOCC Evaluator")
+    parser = argparse.ArgumentParser(description="Official NuScenesEval + TrackingEval + Multi-Frame FlashOCC Evaluator")
     parser.add_argument("--dataroot", required=True)
     parser.add_argument("--version", default="v1.0-mini")
     parser.add_argument("--eval-set", default="mini_val")
     parser.add_argument("--info-dir", required=True)
-    parser.add_argument("--det", action="append", default=[], help="NAME:PRED_DIR pairs for BEVDet evaluation")
+    parser.add_argument("--det", action="append", default=[], help="NAME:PRED_DIR pairs for Det3D evaluation")
+    parser.add_argument("--track", action="append", default=[], help="NAME:PRED_DIR pairs for Sparse4D 3D MOT TrackingEval")
+    parser.add_argument("--track-thresh", type=float, default=0.2, help="Score threshold for TrackingEval")
     parser.add_argument("--occ", action="append", default=[], help="NAME:OCC_DIR pairs for FlashOCC evaluation")
     args = parser.parse_args()
 
@@ -273,6 +368,10 @@ def main():
     for spec in args.det:
         name, pdir = spec.split(":", 1)
         eval_det3d_official(pdir, args.info_dir, args.dataroot, args.version, args.eval_set, name, nusc)
+
+    for spec in args.track:
+        name, pdir = spec.split(":", 1)
+        eval_track3d_official(pdir, args.info_dir, args.dataroot, args.version, args.eval_set, name, args.track_thresh)
 
     if args.occ:
         print(f"\n==================== Multi-Frame FlashOCC vs LiDAR & GT 3D Boxes ({args.eval_set}) ====================")

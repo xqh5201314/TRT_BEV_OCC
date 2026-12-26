@@ -139,6 +139,12 @@ Status BuildSensorInputs(const FrameInput& input, int expected_ncams,
     param.ego2global_trans = Eigen::Translation3f(
         input.ego_pose.ego2global_trans[0], input.ego_pose.ego2global_trans[1],
         input.ego_pose.ego2global_trans[2]);
+    param.lidar2ego_rot = Eigen::Quaternion<float>(
+        input.lidar2ego_pose.ego2global_quat[0], input.lidar2ego_pose.ego2global_quat[1],
+        input.lidar2ego_pose.ego2global_quat[2], input.lidar2ego_pose.ego2global_quat[3]);
+    param.lidar2ego_trans = Eigen::Translation3f(
+        input.lidar2ego_pose.ego2global_trans[0], input.lidar2ego_pose.ego2global_trans[1],
+        input.lidar2ego_pose.ego2global_trans[2]);
     if (!input.cam_calibs.empty()) {
         TRT_RETURN_IF_ERROR(FillCalibsFromSdk(input.cam_calibs, input.num_cams,
                                               param.cams_intrin, param.cams2ego_rot, param.cams2ego_trans));
@@ -246,6 +252,7 @@ RuntimeHealthStats PerceptionEngine::GetHealthStats() const {
 }
 
 bool PerceptionEngine::HasDet3D() const noexcept { return impl_ && impl_->core && impl_->core->IsPredDet3D(); }
+bool PerceptionEngine::HasTracking() const noexcept { return impl_ && impl_->core && impl_->core->IsPredTracking(); }
 bool PerceptionEngine::HasOcc() const noexcept { return impl_ && impl_->core && impl_->core->IsPredOcc(); }
 bool PerceptionEngine::HasPanoptic() const noexcept { return impl_ && impl_->core && impl_->core->IsPredPanoptic(); }
 int32_t PerceptionEngine::NumCams() const noexcept { return (impl_ && impl_->core) ? impl_->core->GetNumCams() : 0; }

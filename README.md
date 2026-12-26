@@ -1,6 +1,22 @@
-# TRT_BEV_OCC (v2.1) — BEVDet & FlashOCC 统一纯 C++17 / TensorRT 10.9 生产级推理框架
+# TRT_BEV_OCC (v2.2) — BEVDet · FlashOCC · Sparse4D (v2/v3 + Tracking) 统一纯 C++17 / TensorRT 10.9 推理框架
 
-> 由 `TRT_FlashOcc` 全面演进并完成生产级安全加固的 **纯 C++17 / CUDA 12.8 / TensorRT 10.9** 统一感知推理框架与共享库 SDK（`libtrt_bev_occ.so`）——单套运行时同时覆盖 **BEVDet / BEVDet4D / FlashOCC (M0–M3) / BEVDetOCC / Panoptic-FlashOCC / Joint Det3D+OCC**，内置**零 Python 纯 C++17 可视化渲染器**（仅依赖 `zlib`）、**零外部依赖 CMake SDK 包导出**与 **11 项 CTest 算子数值对齐 / 实机并发集成测试套件**。
+> 由 `TRT_FlashOcc` 全面演进的 **纯 C++17 / CUDA 12.8 / TensorRT 10.9** 统一自动驾驶视觉感知推理框架与共享库 SDK（`libtrt_bev_occ.so`）——单套运行时同时覆盖 **Dense BEV（BEVDet / BEVDet4D / FlashOCC M0–M3 / BEVDetOCC / Panoptic-FlashOCC / Joint Det3D+OCC）** 与 **Sparse Query（Sparse4D v1 / v2 / v3 + 端到端 3D 多目标跟踪 `track_id`）**，内置**零 Python 纯 C++17 可视化渲染器**（支持 3D 框 + 跟踪 ID 渲染，仅依赖 `zlib`）、**零外部依赖 CMake SDK 包导出**与 **15 项 CTest 算子数值对齐 / 实机并发集成测试套件**。
+
+---
+
+## v2.2 新增：Sparse4D (v1 / v2 / v3) 单引擎推理与端到端 3D MOT 跟踪
+
+1. **统一单引擎 Sparse4D 架构（[tools/export_sparse4d_onnx.py](tools/export_sparse4d_onnx.py)）**
+   - 将上游 `SparseEnd2End` 拆分的 3 个引擎（`backbone` + `head1st` + `head2nd`）合并为 **1 个统一 `.onnx` / `.engine`**，消除 ~90 MB 中间特征显存往返，并将 `spatial_shapes`、`scale_start_index`、`init_instance_feature`、`init_anchor` 直接烘焙进 ONNX（部署零外部 `.bin` 文件）。
+   - 在 `temp_gnn` 中使用 `mask` 切换的显式 Scaled Dot-Product Attention 与 FP16 安全 `-1e4` 掩码，实现 **Frame 0 (`mask=0`) 比特级对齐（`max_err = 0.00e+00`）与 Frame 1+ (`mask=1`) 浮点级对齐（`max_err = 1.21e-4`）**，单图同时兼容 **Sparse4D v3**（含 `pred_quality_score` 中心度重打分）、**Sparse4D v2**（无质量分支）与 **单帧 Sparse4D v1**。
+2. **原生 FP32 / FP16 无原子冲突 `DeformableAttentionAggrPlugin`（[include/dfa_plugin.h](include/dfa_plugin.h) / [src/dfa_plugin.cpp](src/dfa_plugin.cpp) / [src/dfa_plugin.cu](src/dfa_plugin.cu)）**
+   - 保持精确 ONNX 插件名与版本 `"DeformableAttentionAggrPlugin" v1`（100% 兼容 `SparseEnd2End`），同时彻底修复上游两大缺陷：
+     - 改用 **Warp 合并访存 + 零 `atomicAdd` 线程映射**，无需 `cudaMemsetAsync` 且彻底消除原子冲突与非确定性；越界 `(pts, cam)` 在整个 Warp 内统一提前退出，100% 兼容 CUDA Graph。
+     - 原生支持 **FP32 与 FP16 双精度内核**（FP32 累加、全边界与 `NaN` 安全保护），CTest 直接 `enqueue` 校验 FP32 误差 `< 1e-5`、FP16 误差 `< 2e-2`。
+3. **纯 C++17 `SparseInstanceBank` 时序记忆库与 3D MOT 跟踪解码器（[include/sparse4d_instance_bank.h](include/sparse4d_instance_bank.h) / [src/sparse4d_instance_bank.cpp](src/sparse4d_instance_bank.cpp)）**
+   - 双精度 `T_temp2cur = global2lidar_cur @ lidar2global_prev` 自车运动补偿、恒速目标外推、置信度衰减融合（`max(prev * 0.6, cur)`）、Top-600 缓存、跨帧持久化 `track_id` 分配与场景切换/超时自动重置。
+   - 自动适配 v3（`cls * sigmoid(quality_cns)`）与 v2（纯分类分数），并将 Sparse4D LiDAR 系 3D 框无缝统一转换到框架标准 Ego 坐标系（含 `Detection3D::track_id`），在 `PerceptionEngine` SDK（`HasTracking()`）、纯 C++ `Visualizer`（`#ID` 彩色标注 + `TID` 列表）和官方 `TrackingEval`（[tools/eval_nuscenes_official.py](tools/eval_nuscenes_official.py) `--track`）中全链路贯通。
+   - `./build/export` 内置 Sparse4D FP16 数值保护（自动将透视除法 `Div(1/1e-5)`、`Exp`、`LayerNorm`、`Softmax` 锚定在 FP32，避免 FP16 溢出同时让 Backbone/FPN/MatMul/DFA 全速运行在 FP16）。
 
 ---
 
@@ -25,8 +41,8 @@
 4. **零 Python 纯 C++17 可视化引擎升级（[include/visualizer.h](include/visualizer.h) / [src/visualizer.cpp](src/visualizer.cpp)）**
    - 仅依赖系统 `zlib`，零 Python / OpenCV / Open3D：新增内存 RGB 渲染接口 **`RenderPerceptionRgb()`**、可配 `png_compression_level`、`--eval-dataset --vis-dir <dir>` 批量逐帧出图、**Liang-Barsky** 解析线段裁剪（近距离跨视口 3D 框边线零丢失）、**Joint Det3D+OCC** 联合看板、1–12 路自适应拼图与掉线相机 **`CAM OFFLINE`** 标识。
    - 修复 `demo_bevdet.cpp` 中 `Egobox2Lidarbox` 速度矢量旋转与朝向向量 `atan2` 变换（彻底消除欧拉角 180° 翻转）。
-5. **11 项离线 + 实机 CTest 测试套件（[tests/test_framework.cpp](tests/test_framework.cpp)）**
-   - 覆盖 `Status/Manifest/config_digest`、`PreprocessGPU`（FP32/FP16/NV12/UYVY/NaN LUT/奇数分辨率/ROI）、**全部 5 个活跃 TRT 插件直接 `enqueue` 数值对齐**、CUB FP32/FP16 + 共线 NMS、确定性 FP16 Panoptic、Visualizer 3D 投影与 Joint 布局，以及 **实机 `PerceptionEngine` 内存 YAML + 延迟标定 + NV12 `Infer` + `InferDevice` + 2 线程并发压测**；**11/11 通过且 `compute-sanitizer --tool memcheck` 0 errors**。
+5. **15 项离线 + 实机 CTest 测试套件（[tests/test_framework.cpp](tests/test_framework.cpp)）**
+   - 覆盖 `Status/Manifest/config_digest`、`PreprocessGPU`（FP32/FP16/RGB/BGR/NV12/UYVY/NaN LUT/奇数分辨率/ROI）、**全部 6 个活跃 TRT 插件直接 `enqueue` 数值对齐**（含 `DeformableAttentionAggrPlugin` FP32/FP16）、`SparseInstanceBank` 时序投影与跨帧 `track_id` 跟踪、CUB FP32/FP16 + 共线 NMS、确定性 FP16 Panoptic、Visualizer 3D 投影与 Joint/Tracking 布局，以及 **实机 `PerceptionEngine` BEVDet + Sparse4D v3 跟踪集成与多线程并发压测**；**15/15 通过且 `compute-sanitizer --tool memcheck` 0 errors**。
 
 ---
 
@@ -35,12 +51,14 @@
 ### 测试环境
 - **GPU**：NVIDIA GeForce RTX 3070 Laptop GPU（8 GB，GA104 `sm_86`，40 SMs）
 - **软件栈**：WSL2 Ubuntu、**CUDA 12.8.61**、**TensorRT 10.9.0.34**、`g++ 9.4.0`（C++17，**0 warning**）、`CMake 3.27.9`、`yaml-cpp`、`Eigen3`、`libjpeg-turbo`、`nvJPEG`、`zlib`
-- **内存与并发验证**：11/11 CTest、`BEVDet4D`、`FlashOCC-M2-4D-Stereo`、`Panoptic-FlashOCC-Tiny` 全部通过 `compute-sanitizer --tool memcheck`（**0 errors**）；外部纯 C++17 消费工程 `find_package(TRT_BEV_OCC REQUIRED)` 零依赖编译运行通过。
+- **内存与并发验证**：15/15 CTest、`BEVDet4D`、`FlashOCC-M2-4D-Stereo`、`Panoptic-FlashOCC-Tiny`、`Sparse4D-v3-R50` 全部通过 `compute-sanitizer --tool memcheck`（**0 errors**）；外部纯 C++17 消费工程 `find_package(TRT_BEV_OCC REQUIRED)` 零依赖编译运行通过。
 
-### 1. 全模型家族 v2.1 实测总表（均启用 2×2 Bilinear GPU 预处理 + CUB 零分配后处理）
+### 1. 全模型家族 v2.2 实测总表（均启用 2×2 Bilinear GPU 预处理 + 零分配后处理）
 
 | 模型 / 精度 | 启动配置 | 输入分辨率 / 特性 | TRT10 引擎 | GPU `enqueueV3` | GPU `CUDA Graph` | 双缓冲端到端（含 6×1600×900 解码） |
 |---|---|---|---:|---:|---:|---:|
+| **Sparse4D-v3-R50 (FP16, 跟踪)** | [launch/sparse4d_v3_r50.yaml](launch/sparse4d_v3_r50.yaml) | `256×704` RGB, Q=900/K=600, `DFA`+3D MOT (Post `0.47 ms`) | 109 MB | 29.09 ms (min 17.77) | **16.98 ms p50 / 19.44 mean (51.4 FPS, 峰值 61.7)** | **26.29 ms (38.04 FPS)**（nvJPEG，97.0% 重叠） |
+| **Sparse4D-v2-R50 (FP16, 跟踪)** | [launch/sparse4d_v2_r50.yaml](launch/sparse4d_v2_r50.yaml) | `256×704` RGB, Q=900/K=600, 无 Quality 头 + 3D MOT | 108 MB | **16.60 ms** (稳态) | **~16.6 ms (~60 FPS)** | 支持双缓冲流水线 + 300 框持久化 `track_id` |
 | **BEVDet-R50 (1f, FP16)** | [launch/bevdet.yaml](launch/bevdet.yaml) | `256×704`, 1f, D=59, CUB NMS (0.78 ms) | 89 MB | 8.45 ms (118.3 FPS) | **8.21 ms (121.9 FPS)** | **9.17 ms (109.1 FPS)**（含 Det3D 解码，1.55×） |
 | **BEVDet4D-R50 (2f, FP16)** | [launch/bevdet_4d.yaml](launch/bevdet_4d.yaml) | `256×704`, 2f 时序 (`AlignBEV`+`GatherBEV`) | 105 MB | 9.43 ms (106.1 FPS) | **9.09 ms (110.0 FPS)** | **9.91 ms (100.9 FPS)**（含 Det3D 解码，92.3% 重叠） |
 | **M0: FlashOCC-R50-M0 (FP16)** | [launch/flashocc_m0.yaml](launch/flashocc_m0.yaml) | `256×704`, 1f, D=44, `TRT_FusedOccHead` | 81 MB | 8.80 ms (113.7 FPS) | **8.49 ms (117.8 FPS)** | **8.68 ms (115.2 FPS)**（1.59×，91.5% 重叠） |
@@ -78,15 +96,22 @@ export LD_LIBRARY_PATH=/usr/lib/wsl/lib:$LD_LIBRARY_PATH
 cmake -B build -S . -DCMAKE_CUDA_ARCHITECTURES="86;87"
 cmake --build build -j4
 
-# 运行 11 项 CTest（单元 + 5 插件数值对齐 + 实机 SDK 并发测试）
+# 运行 15 项 CTest（单元 + 6 插件数值对齐 + BEVDet & Sparse4D 实机 SDK 并发测试）
 ctest --test-dir build --output-on-failure
 
 # 可选：安装纯 C++17 SDK（仅导出 3 个无 CUDA/TRT 依赖头文件 + 零依赖 CMake 包）
 cmake --install build --prefix /opt/trt_bev_occ
 ```
 
-### 2. 构建 TensorRT 10.9 引擎（支持 `--timing-cache` 与 `--device`，自动写入 `.manifest.json`）
+### 2. 导出与构建 TensorRT 10.9 引擎（支持 `--timing-cache` 与 `--device`，自动写入 `.manifest.json`）
 ```bash
+# Sparse4D v3 / v2（统一单引擎 + 端到端 3D MOT 跟踪，传入预训练 sparse4dv3_r50.pth 或 --synthetic-weights）
+python3 tools/export_sparse4d_onnx.py --variant v3 --ckpt checkpoints/sparse4dv3_r50.pth --verify-pytorch --output model/sparse4d_v3_r50.onnx
+./build/export model/sparse4d_v3_r50.onnx model/sparse4d_v3_r50_fp16.engine cfgs/sparse4d_v3_r50.yaml --fp16 --force
+
+python3 tools/export_sparse4d_onnx.py --variant v2 --ckpt checkpoints/sparse4dv2_r50.pth --verify-pytorch --output model/sparse4d_v2_r50.onnx
+./build/export model/sparse4d_v2_r50.onnx model/sparse4d_v2_r50_fp16.engine cfgs/sparse4d_v2_r50.yaml --fp16 --force
+
 # BEVDet 1f / 4D
 ./build/export onnx/bevdet_r50/bevdet_r50.onnx engine/bevdet_r50_fp16.engine cfgs/bevdet-oh.yaml --fp16 --force
 ./build/export onnx/bevdet_r50_4d/bevdet_r50_4d.onnx engine/bevdet_r50_4d_fp16.engine cfgs/bevdet_4d.yaml --fp16 --force
@@ -105,6 +130,15 @@ cmake --install build --prefix /opt/trt_bev_occ
 > 配置目录说明：`cfgs/*.yaml` 为纯算法/几何模型规格（供 SDK 与 `export` 使用），`launch/*.yaml` 为 `bevdemo` CLI 启动配置（指定 `.engine`、测试样本与输出路径）。
 
 ```bash
+# Sparse4D v3 / v2 多帧推理 + 3D MOT 跟踪纯 C++ 看板可视化 + 基准测试
+./build/bevdemo launch/sparse4d_v3_r50.yaml --frames 5 --vis c++_output/sparse4d_v3_vis.png --score 0.25
+./build/bevdemo launch/sparse4d_v3_r50.yaml --bench 50
+./build/bevdemo launch/sparse4d_v3_r50.yaml --eval-dataset data/nuscenes_mini_val c++_output/eval_sparse4d_v3 \
+    --vis-dir c++_output/vis_sparse4d_v3
+# 官方 nuScenes 检测 (mAP/NDS) + 跟踪 (AMOTA/AMOTP/IDS) 评测
+python3 tools/eval_nuscenes_official.py --dataroot /path/to/nuscenes --info-dir data/nuscenes_mini_val \
+    --det Sparse4Dv3:c++_output/eval_sparse4d_v3 --track Sparse4Dv3:c++_output/eval_sparse4d_v3
+
 # 单帧纯 C++ 高清可视化（6 路相机 Liang-Barsky 3D 框投影 + BEV/LiDAR/GT + 3D 等轴测体素）
 ./build/bevdemo launch/bevdet_4d.yaml --frames 5 --vis c++_output/cpp_vis_bevdet4d.png \
     --gt sample0/sample0000.yaml --lidar sample0/0.bin
@@ -182,6 +216,7 @@ auto health = engine->GetHealthStats();
 
 | 模型家族 | 对应配置模板 | 关键特性 |
 |---|---|---|
+| **Sparse4D v3 / v2 / v1 (+3D MOT)** | [cfgs/sparse4d_v3_r50.yaml](cfgs/sparse4d_v3_r50.yaml) / [cfgs/sparse4d_v2_r50.yaml](cfgs/sparse4d_v2_r50.yaml) | 单引擎统一图 + 原生 FP16/FP32 `DeformableAttentionAggrPlugin` + `SparseInstanceBank` 端到端 3D 跟踪 (`track_id`) |
 | **BEVDet / BEVDet-OH (1f)** | [cfgs/bevdet.yaml](cfgs/bevdet.yaml) / [cfgs/bevdet-oh.yaml](cfgs/bevdet-oh.yaml) | 1-task / 6-task CenterHead、原生 FP16/FP32、CUB 零分配异步旋转 3D NMS |
 | **BEVDet4D (2f) / Longterm (9f)** | [cfgs/bevdet_4d.yaml](cfgs/bevdet_4d.yaml) / [cfgs/bevdet_lt_depth.yaml](cfgs/bevdet_lt_depth.yaml) | `AlignBEV` + `GatherBEV` 时序对齐 + 4D CUDA Graph + 双槽 DMA Staging |
 | **Joint BEVDet + FlashOCC** | [cfgs/bevdet_occ_joint.yaml](cfgs/bevdet_occ_joint.yaml) | 单引擎同时输出 3D 检测框 + 640k 语义体素 + 纯 C++ Joint 看板 |
@@ -191,11 +226,12 @@ auto health = engine->GetHealthStats();
 | **BEVDetOCC (1f / 4D-Stereo 5D)** | [cfgs/bevdet_occ_3d.yaml](cfgs/bevdet_occ_3d.yaml) / [cfgs/bevdet_occ_r50_4d_stereo.yaml](cfgs/bevdet_occ_r50_4d_stereo.yaml) | `TRTBEVPoolV2` 5D 输出 `[1, Z, H, W, C]` |
 | **Panoptic-FlashOCC** | [cfgs/panoptic_flashocc_r50_tiny.yaml](cfgs/panoptic_flashocc_r50_tiny.yaml) | 语义占据 + 确定性 CUDA-Graph 兼容 `PanopticPostprocessGPU` |
 
-模型导出与转换工具保留在 [`tools/`](tools/)（[export_ckpt_standalone.py](tools/export_ckpt_standalone.py)、[export_flashocc_onnx.py](tools/export_flashocc_onnx.py)、[fuse_occhead_onnx.py](tools/fuse_occhead_onnx.py)、[export_qdq_modelopt.py](tools/export_qdq_modelopt.py)）；**运行时推理与可视化均 100% 纯 C++17，无需 Python 环境**。
+模型导出与转换工具保留在 [`tools/`](tools/)（[export_sparse4d_onnx.py](tools/export_sparse4d_onnx.py)、[export_ckpt_standalone.py](tools/export_ckpt_standalone.py)、[export_flashocc_onnx.py](tools/export_flashocc_onnx.py)、[fuse_occhead_onnx.py](tools/fuse_occhead_onnx.py)、[export_qdq_modelopt.py](tools/export_qdq_modelopt.py)）；**运行时推理与可视化均 100% 纯 C++17，无需 Python 环境**。
 
 ---
 
 ## 参考项目
+- [SparseEnd2End / Sparse4D](https://github.com/ThomasVonWu/SparseEnd2End)
 - [FlashOcc](https://github.com/Yzichen/FlashOCC)
 - [TRT_FlashOcc（上游仓库）](https://github.com/hitumwangli/TRT_FlashOcc)
 - [MMDetection3D](https://github.com/open-mmlab/mmdetection3d)

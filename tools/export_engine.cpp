@@ -28,6 +28,7 @@
 #include "preprocess.h"
 #include "alignbev_plugin.h"
 #include "bevpoolv2_plugin.h"
+#include "dfa_plugin.h"
 #include "gatherbev_plugin.h"
 #include "occhead_plugin.h"
 #include "stereo_cost_volume_plugin.h"
@@ -72,6 +73,7 @@ struct ExportProfileCfg {
     int cam_params_size = 27;
     bool use_stereo = false;
     bool use_sid = false;
+    bool use_sparse4d = false;
     SamplingMode sampling_mode = SamplingMode::kBilinear;
     int stereo_channels = 64;
     int stereo_downsample = 4;
@@ -168,6 +170,10 @@ static ExportProfileCfg LoadExportProfile(const std::string &yaml_path,
     if (cfg["adj_num"]) c.adj_num = cfg["adj_num"].as<int>();
     if (cfg["use_stereo"]) c.use_stereo = cfg["use_stereo"].as<bool>();
     if (cfg["sid"]) c.use_sid = cfg["sid"].as<bool>();
+    if ((cfg["use_sparse4d"] && cfg["use_sparse4d"].as<bool>()) ||
+        (cfg["paradigm"] && cfg["paradigm"].as<std::string>() == "sparse4d")) {
+        c.use_sparse4d = true;
+    }
     if (cfg["sampling"] && cfg["sampling"].as<std::string>() == "nearest") {
         c.sampling_mode = SamplingMode::kNearest;
     }
@@ -227,7 +233,14 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
     d_min = orig; d_opt = orig; d_max = orig;
 
     if (name == "img" || name == "images") {
-        d_min = d_opt = d_max = Dims4{cfg.ncams, 3, cfg.img_h, cfg.img_w};
+        if (orig.nbDims == 5) {
+            Dims d{};
+            d.nbDims = 5;
+            d.d[0] = 1; d.d[1] = cfg.ncams; d.d[2] = 3; d.d[3] = cfg.img_h; d.d[4] = cfg.img_w;
+            d_min = d_opt = d_max = d;
+        } else {
+            d_min = d_opt = d_max = Dims4{cfg.ncams, 3, cfg.img_h, cfg.img_w};
+        }
     } else if (name == "ranks_depth" || name == "ranks_feat" || name == "ranks_bev") {
         d_min = Dims{1, {cfg.ranks_min}};
         d_opt = Dims{1, {cfg.ranks_opt}};
@@ -1033,6 +1046,12 @@ int main(int argc, char *argv[]) {
         bool need_profile = false;
         int nbInputs = network->getNbInputs();
 
+        bool is_sparse4d_net = prof_cfg.use_sparse4d;
+        for (int i = 0; i < nbInputs; ++i) {
+            std::string n(network->getInput(i)->getName());
+            if (n == "lidar2img" || n == "temp_anchor") is_sparse4d_net = true;
+        }
+
         for (int i = 0; i < nbInputs; ++i) {
             ITensor *it = network->getInput(i);
             std::string name(it->getName());
@@ -1062,6 +1081,52 @@ int main(int argc, char *argv[]) {
                 if (name == "curr_bevfeat" || name == "curr_stereo_feat") {
                     ot->setType(DataType::kHALF);
                 }
+            }
+            // Sparse4D FP16 precision guard: prevent FP16 overflow in perspective div (1/1e-5 > 65504),
+            // anchor exp(ln_dims), LayerNorm variance reduction, and Softmax while running Conv/MatMul/DFA in FP16!
+            if (is_sparse4d_net) {
+                config->setFlag(BuilderFlag::kPREFER_PRECISION_CONSTRAINTS);
+                int guarded = 0;
+                for (int i = 0; i < network->getNbLayers(); ++i) {
+                    ILayer *l = network->getLayer(i);
+                    LayerType lt = l->getType();
+                    bool keep_fp32 = false;
+                    if (lt == LayerType::kNORMALIZATION || lt == LayerType::kSOFTMAX || lt == LayerType::kREDUCE) {
+                        keep_fp32 = true;
+                    } else if (lt == LayerType::kELEMENTWISE) {
+                        auto *ew = static_cast<IElementWiseLayer *>(l);
+                        if (ew->getOperation() == ElementWiseOperation::kDIV ||
+                            ew->getOperation() == ElementWiseOperation::kPOW) {
+                            keep_fp32 = true;
+                        }
+                    } else if (lt == LayerType::kUNARY) {
+                        auto *un = static_cast<IUnaryLayer *>(l);
+                        if (un->getOperation() == UnaryOperation::kEXP ||
+                            un->getOperation() == UnaryOperation::kRECIP ||
+                            un->getOperation() == UnaryOperation::kSQRT) {
+                            keep_fp32 = true;
+                        }
+                    }
+                    if (keep_fp32) {
+                        bool is_float_in = false;
+                        for (int k = 0; k < l->getNbInputs(); ++k) {
+                            if (l->getInput(k) && l->getInput(k)->getType() == DataType::kFLOAT) {
+                                is_float_in = true;
+                                break;
+                            }
+                        }
+                        if (is_float_in) {
+                            l->setPrecision(DataType::kFLOAT);
+                            for (int o = 0; o < l->getNbOutputs(); ++o) {
+                                if (l->getOutput(o) && l->getOutput(o)->getType() == DataType::kFLOAT) {
+                                    l->setOutputType(o, DataType::kFLOAT);
+                                }
+                            }
+                            guarded++;
+                        }
+                    }
+                }
+                printf("[Export] Sparse4D FP16 precision guard: pinned %d Div/Exp/Norm/Softmax ops to FP32\n", guarded);
             }
         }
         if (need_profile) {
@@ -1214,6 +1279,10 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         CHECK_CUDA(cudaMemset(devBufs[i].get(), 0, vTensorBytes[i]));
+        if (tensorNames[i] == "time_interval" && vTensorBytes[i] >= sizeof(float)) {
+            float dt = 0.5f;
+            CHECK_CUDA(cudaMemcpy(devBufs[i].get(), &dt, sizeof(float), cudaMemcpyHostToDevice));
+        }
         context->setTensorAddress(tensorNames[i].c_str(), devBufs[i].get());
     }
 

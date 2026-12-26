@@ -47,7 +47,8 @@ void Getinfo(void) {
     printf("\n");
 }
 
-void Boxes2Txt(const std::vector<Box> &boxes, std::string file_name, bool with_vel = false) {
+void Boxes2Txt(const std::vector<Box> &boxes, std::string file_name,
+               bool with_vel = false, bool with_track_id = false) {
     std::ofstream out_file(file_name, std::ios::out);
     if (out_file.is_open()) {
         for (const auto &box : boxes) {
@@ -57,7 +58,11 @@ void Boxes2Txt(const std::vector<Box> &boxes, std::string file_name, bool with_v
             if (with_vel) {
                 out_file << box.vx << " " << box.vy << " ";
             }
-            out_file << box.score << " " << box.label << "\n";
+            out_file << box.score << " " << box.label;
+            if (with_track_id) {
+                out_file << " " << box.track_id;
+            }
+            out_file << "\n";
         }
     }
 }
@@ -202,6 +207,7 @@ static trt_bev_occ::Status RenderFrameDashboard(
         d.l = b.l; d.w = b.w; d.h = b.h;
         d.yaw = b.r; d.vx = b.vx; d.vy = b.vy;
         d.score = b.score; d.label = b.label;
+        d.track_id = b.track_id;
         scene.pred_boxes.push_back(d);
     }
 
@@ -307,7 +313,8 @@ int TestNuscenes(YAML::Node &config, const CliOptions &cli) {
             cnt++;
         }
         if (bevdet.IsPredDet3D()) {
-            Boxes2Txt(ego_boxes, output_dir + "/bevdet_egoboxes_" + std::to_string(i) + ".txt", true);
+            Boxes2Txt(ego_boxes, output_dir + "/bevdet_egoboxes_" + std::to_string(i) + ".txt",
+                      true, bevdet.IsPredTracking());
         }
         if (bevdet.IsPredOcc() && bevdet.GetOccLabelHost() && bevdet.GetOccVoxelNum() > 0) {
             std::ofstream occ_out(output_dir + "/occ_label_" + std::to_string(i) + ".bin",
@@ -507,13 +514,15 @@ int TestSample(YAML::Node &config, const CliOptions &cli) {
         Egobox2Lidarbox(ego_boxes, lidar_boxes, sampleData.param.lidar2ego_rot,
                         sampleData.param.lidar2ego_trans);
         MakeParentDir(output_lidarbox);
-        Boxes2Txt(lidar_boxes, output_lidarbox, true);
+        Boxes2Txt(lidar_boxes, output_lidarbox, true, bevdet.IsPredTracking());
         if (config["is_result_save"] && config["is_result_save"].as<bool>() && config["debug_file_save_path"]) {
             std::string ego_box_path = config["debug_file_save_path"].as<std::string>() + "bevdet_egobox.txt";
             MakeParentDir(ego_box_path);
-            Boxes2Txt(ego_boxes, ego_box_path, true);
+            Boxes2Txt(ego_boxes, ego_box_path, true, bevdet.IsPredTracking());
         }
-        printf("Det3D detected boxes: %zu (saved to %s)\n", lidar_boxes.size(), output_lidarbox.c_str());
+        printf("Det3D detected boxes: %zu%s (saved to %s)\n", lidar_boxes.size(),
+               bevdet.IsPredTracking() ? " [with 3D MOT track_id]" : "",
+               output_lidarbox.c_str());
     }
 
     if (!cli.vis_out_path.empty()) {

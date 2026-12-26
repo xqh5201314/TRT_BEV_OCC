@@ -96,7 +96,8 @@ __global__ void preprocess_kernel_coalesced(const uint8_t *__restrict__ src_dev,
                                             float resize_radio,
                                             float offset_h, float offset_w,
                                             float inv_std0, float inv_std1, float inv_std2,
-                                            float bias0, float bias1, float bias2) {
+                                            float bias0, float bias1, float bias2,
+                                            int to_rgb) {
     int dst_hw = dst_h * dst_w;
     int total = n_img * dst_hw;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -114,9 +115,12 @@ __global__ void preprocess_kernel_coalesced(const uint8_t *__restrict__ src_dev,
 
     int src_hw = src_roi_h * src_w;
     int src_base = k * 3 * src_hw + pX * src_w + pY;
-    float c0 = static_cast<float>(__ldg(src_dev + src_base));
-    float c1 = static_cast<float>(__ldg(src_dev + src_base + src_hw));
-    float c2 = static_cast<float>(__ldg(src_dev + src_base + 2 * src_hw));
+    float b = static_cast<float>(__ldg(src_dev + src_base));
+    float g = static_cast<float>(__ldg(src_dev + src_base + src_hw));
+    float r = static_cast<float>(__ldg(src_dev + src_base + 2 * src_hw));
+    float c0 = to_rgb ? r : b;
+    float c1 = g;
+    float c2 = to_rgb ? b : r;
 
     int dst_base = k * 3 * dst_hw + rem;
     dst_dev[dst_base] = cast_from_float<T>(fmaf(c0, inv_std0, bias0));
@@ -135,7 +139,8 @@ __global__ void preprocess_kernel_bilinear_coalesced(const uint8_t *__restrict__
                                                      float inv_resize,
                                                      float offset_h, float offset_w,
                                                      float inv_std0, float inv_std1, float inv_std2,
-                                                     float bias0, float bias1, float bias2) {
+                                                     float bias0, float bias1, float bias2,
+                                                     int to_rgb) {
     int dst_hw = dst_h * dst_w;
     int total = n_img * dst_hw;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -163,36 +168,28 @@ __global__ void preprocess_kernel_bilinear_coalesced(const uint8_t *__restrict__
     int r0 = y0 * src_w;
     int r1 = y1 * src_w;
 
-    {
-        const uint8_t *p = src_dev + c0_base;
+    auto sample_plane = [&](int plane_idx) -> float {
+        const uint8_t *p = src_dev + c0_base + plane_idx * src_hw;
         float p00 = static_cast<float>(__ldg(p + r0 + x0));
         float p01 = static_cast<float>(__ldg(p + r0 + x1));
         float p10 = static_cast<float>(__ldg(p + r1 + x0));
         float p11 = static_cast<float>(__ldg(p + r1 + x1));
         float top = fmaf(wx, p01 - p00, p00);
         float bot = fmaf(wx, p11 - p10, p10);
-        dst_dev[k * 3 * dst_hw + rem] = cast_from_float<T>(fmaf(fmaf(wy, bot - top, top), inv_std0, bias0));
-    }
-    {
-        const uint8_t *p = src_dev + c0_base + src_hw;
-        float p00 = static_cast<float>(__ldg(p + r0 + x0));
-        float p01 = static_cast<float>(__ldg(p + r0 + x1));
-        float p10 = static_cast<float>(__ldg(p + r1 + x0));
-        float p11 = static_cast<float>(__ldg(p + r1 + x1));
-        float top = fmaf(wx, p01 - p00, p00);
-        float bot = fmaf(wx, p11 - p10, p10);
-        dst_dev[k * 3 * dst_hw + dst_hw + rem] = cast_from_float<T>(fmaf(fmaf(wy, bot - top, top), inv_std1, bias1));
-    }
-    {
-        const uint8_t *p = src_dev + c0_base + 2 * src_hw;
-        float p00 = static_cast<float>(__ldg(p + r0 + x0));
-        float p01 = static_cast<float>(__ldg(p + r0 + x1));
-        float p10 = static_cast<float>(__ldg(p + r1 + x0));
-        float p11 = static_cast<float>(__ldg(p + r1 + x1));
-        float top = fmaf(wx, p01 - p00, p00);
-        float bot = fmaf(wx, p11 - p10, p10);
-        dst_dev[k * 3 * dst_hw + 2 * dst_hw + rem] = cast_from_float<T>(fmaf(fmaf(wy, bot - top, top), inv_std2, bias2));
-    }
+        return fmaf(wy, bot - top, top);
+    };
+
+    float b = sample_plane(0);
+    float g = sample_plane(1);
+    float r = sample_plane(2);
+    float c0 = to_rgb ? r : b;
+    float c1 = g;
+    float c2 = to_rgb ? b : r;
+
+    int dst_base = k * 3 * dst_hw + rem;
+    dst_dev[dst_base] = cast_from_float<T>(fmaf(c0, inv_std0, bias0));
+    dst_dev[dst_base + dst_hw] = cast_from_float<T>(fmaf(c1, inv_std1, bias1));
+    dst_dev[dst_base + 2 * dst_hw] = cast_from_float<T>(fmaf(c2, inv_std2, bias2));
 }
 
 struct SensorKernelParams {
@@ -204,6 +201,7 @@ struct SensorKernelParams {
     const float* lut_xy;
     int format;
     int bilinear;
+    int to_rgb;
     int src_roi_h;
     int src_w;
     int src_y_offset;
@@ -326,7 +324,7 @@ __global__ void preprocess_sensor_kernel(SensorKernelParams P, T* __restrict__ d
     int pitch0 = P.pitch0[k];
     int pitch1 = P.pitch1[k];
 
-    float c0, c1, c2;
+    float b_val, g_val, r_val;
     if (P.bilinear) {
         int x0 = static_cast<int>(floorf(fx));
         int y0 = static_cast<int>(floorf(fy));
@@ -341,14 +339,18 @@ __global__ void preprocess_sensor_kernel(SensorKernelParams P, T* __restrict__ d
         fetch_bgr_pixel(P.format, p0, p1, pitch0, pitch1, P.src_roi_h, x0, y1, b10, g10, r10);
         fetch_bgr_pixel(P.format, p0, p1, pitch0, pitch1, P.src_roi_h, x1, y1, b11, g11, r11);
 
-        c0 = fmaf(wy, fmaf(wx, b11 - b10, b10) - fmaf(wx, b01 - b00, b00), fmaf(wx, b01 - b00, b00));
-        c1 = fmaf(wy, fmaf(wx, g11 - g10, g10) - fmaf(wx, g01 - g00, g00), fmaf(wx, g01 - g00, g00));
-        c2 = fmaf(wy, fmaf(wx, r11 - r10, r10) - fmaf(wx, r01 - r00, r00), fmaf(wx, r01 - r00, r00));
+        b_val = fmaf(wy, fmaf(wx, b11 - b10, b10) - fmaf(wx, b01 - b00, b00), fmaf(wx, b01 - b00, b00));
+        g_val = fmaf(wy, fmaf(wx, g11 - g10, g10) - fmaf(wx, g01 - g00, g00), fmaf(wx, g01 - g00, g00));
+        r_val = fmaf(wy, fmaf(wx, r11 - r10, r10) - fmaf(wx, r01 - r00, r00), fmaf(wx, r01 - r00, r00));
     } else {
         int ix = max(0, min(static_cast<int>(roundf(fx)), P.src_w - 1));
         int iy = max(0, min(static_cast<int>(roundf(fy)), P.src_roi_h - 1));
-        fetch_bgr_pixel(P.format, p0, p1, pitch0, pitch1, P.src_roi_h, ix, iy, c0, c1, c2);
+        fetch_bgr_pixel(P.format, p0, p1, pitch0, pitch1, P.src_roi_h, ix, iy, b_val, g_val, r_val);
     }
+
+    float c0 = P.to_rgb ? r_val : b_val;
+    float c1 = g_val;
+    float c2 = P.to_rgb ? b_val : r_val;
 
     dst_dev[dst_base] = cast_from_float<T>(fmaf(c0, P.inv_std0, P.bias0));
     dst_dev[dst_base + dst_hw] = cast_from_float<T>(fmaf(c1, P.inv_std1, P.bias1));
@@ -362,7 +364,8 @@ PreprocessGPU::PreprocessGPU(
     const int dst_img_h, const int dst_img_w, const int type_int,
     const float *mean_cpu, const float *std_cpu,
     const float offset_h, const float offset_w, const float resize_radio,
-    const SamplingMode sampling_mode
+    const SamplingMode sampling_mode,
+    const bool to_rgb
 ) :
     n_img(n_img),
     src_img_h(src_img_h),
@@ -373,7 +376,8 @@ PreprocessGPU::PreprocessGPU(
     offset_h(offset_h),
     offset_w(offset_w),
     resize_radio(resize_radio),
-    sampling_mode(sampling_mode)
+    sampling_mode(sampling_mode),
+    to_rgb(to_rgb)
 {
     for (int i = 0; i < 3; ++i) {
         mean_host[i] = mean_cpu[i];
@@ -404,6 +408,7 @@ trt_bev_occ::Status PreprocessGPU::DoPreprocess(const uchar *inputs, void *outpu
 
     int DataType_kFLOAT_int = int(nvinfer1::DataType::kFLOAT);
     int DataType_kHALF_int = int(nvinfer1::DataType::kHALF);
+    int rgb_flag = to_rgb ? 1 : 0;
 
     if (sampling_mode == SamplingMode::kBilinear) {
         if (type_int == DataType_kFLOAT_int) {
@@ -413,7 +418,7 @@ trt_bev_occ::Status PreprocessGPU::DoPreprocess(const uchar *inputs, void *outpu
                 src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
                 inv_resize, offset_h, offset_w,
                 inv_std0, inv_std1, inv_std2,
-                bias0, bias1, bias2);
+                bias0, bias1, bias2, rgb_flag);
         } else if (type_int == DataType_kHALF_int) {
             preprocess_kernel_bilinear_coalesced<__half><<<grid, block, 0, stream>>>(
                 reinterpret_cast<const uint8_t *>(inputs),
@@ -421,7 +426,7 @@ trt_bev_occ::Status PreprocessGPU::DoPreprocess(const uchar *inputs, void *outpu
                 src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
                 inv_resize, offset_h, offset_w,
                 inv_std0, inv_std1, inv_std2,
-                bias0, bias1, bias2);
+                bias0, bias1, bias2, rgb_flag);
         } else {
             return trt_bev_occ::Status::InvalidArgument("Unsupported preprocess output dtype: " + std::to_string(type_int));
         }
@@ -433,7 +438,7 @@ trt_bev_occ::Status PreprocessGPU::DoPreprocess(const uchar *inputs, void *outpu
                 src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
                 resize_radio, offset_h, offset_w,
                 inv_std0, inv_std1, inv_std2,
-                bias0, bias1, bias2);
+                bias0, bias1, bias2, rgb_flag);
         } else if (type_int == DataType_kHALF_int) {
             preprocess_kernel_coalesced<__half><<<grid, block, 0, stream>>>(
                 reinterpret_cast<const uint8_t *>(inputs),
@@ -441,7 +446,7 @@ trt_bev_occ::Status PreprocessGPU::DoPreprocess(const uchar *inputs, void *outpu
                 src_roi_h, src_img_w, safe_y_off, dst_img_h, dst_img_w, n_img,
                 resize_radio, offset_h, offset_w,
                 inv_std0, inv_std1, inv_std2,
-                bias0, bias1, bias2);
+                bias0, bias1, bias2, rgb_flag);
         } else {
             return trt_bev_occ::Status::InvalidArgument("Unsupported preprocess output dtype: " + std::to_string(type_int));
         }
@@ -494,6 +499,7 @@ trt_bev_occ::Status PreprocessGPU::DoPreprocessSensor(const SensorBatchInput &ba
     SensorKernelParams P{};
     P.format = fmt_int;
     P.bilinear = (sampling_mode == SamplingMode::kBilinear) ? 1 : 0;
+    P.to_rgb = to_rgb ? 1 : 0;
     P.src_roi_h = src_roi_h;
     P.src_w = sw;
     P.src_y_offset = safe_y_off;

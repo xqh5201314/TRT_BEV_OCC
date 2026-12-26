@@ -20,6 +20,7 @@
 #include "panoptic_postprocess.h"
 #include "postprocess.h"
 #include "preprocess.h"
+#include "sparse4d_instance_bank.h"
 #include "status.h"
 #include "trt_bev_occ_sdk.h"
 
@@ -194,6 +195,8 @@ public:
     int GetInputW() const noexcept { return input_img_w; }
     int GetDeviceId() const noexcept { return device_id_; }
     bool IsPredDet3D() const noexcept { return pred_det3d; }
+    bool IsPredTracking() const noexcept { return use_sparse4d && sparse4d_cfg_.enable_tracking && sparse4d_cfg_.num_temp_instances > 0; }
+    bool IsSparse4D() const noexcept { return use_sparse4d; }
     bool IsPredOcc() const noexcept { return pred_occ; }
     bool IsPredPanoptic() const noexcept { return pred_panoptic; }
     int GetLastPanopticInstances() const noexcept { return panoptic_post_ptr ? panoptic_post_ptr->GetLastInstanceCount() : 0; }
@@ -250,6 +253,16 @@ protected:
                                         const Eigen::Translation3f &ego2global_trans,
                                         cudaStream_t stream,
                                         int staging_slot);
+
+    trt_bev_occ::Status PrepareSparse4DInputs(const camParams &param,
+                                              const Eigen::Quaternion<float> &ego_rot_norm,
+                                              cudaStream_t stream,
+                                              int staging_slot,
+                                              bool &out_was_reset);
+
+    trt_bev_occ::Status DecodeSparse4DOutputs(const camParams &param,
+                                              cudaStream_t stream,
+                                              std::vector<Box> &out_boxes);
 
     void ComputeCurr2AdjTransformHost(const Eigen::Quaternion<float> &curr_ego2global_rot,
                                       const Eigen::Quaternion<float> &adj_ego2global_rot,
@@ -314,11 +327,33 @@ private:
     bool use_adj = false;
     bool use_stereo = false;
     bool use_sid = false;
+    bool use_sparse4d = false;
+    bool to_rgb_ = false;
     bool pred_det3d = false;
     bool pred_occ = true;
     bool pred_panoptic = false;
     int adj_num = 0;
     int occ_z = 16;
+
+    trt_bev_occ::Sparse4DConfig sparse4d_cfg_;
+    std::unique_ptr<trt_bev_occ::SparseInstanceBank> sparse4d_bank_;
+    trt_bev_occ::CudaPinnedBuffer s4d_lidar2img_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer s4d_image_wh_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer s4d_time_interval_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer s4d_mask_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer s4d_temp_feat_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer s4d_temp_anchor_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer s4d_track_id_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer s4d_pred_feat_pinned_;
+    trt_bev_occ::CudaPinnedBuffer s4d_pred_anchor_pinned_;
+    trt_bev_occ::CudaPinnedBuffer s4d_pred_cls_pinned_;
+    trt_bev_occ::CudaPinnedBuffer s4d_pred_quality_pinned_;
+    trt_bev_occ::CudaPinnedBuffer s4d_pred_track_id_pinned_;
+    std::vector<float> s4d_fp32_feat_tmp_;
+    std::vector<float> s4d_fp32_anchor_tmp_;
+    std::vector<float> s4d_fp32_cls_tmp_;
+    std::vector<float> s4d_fp32_quality_tmp_;
+    camParams s4d_last_slot_param_;
 
     std::vector<int> panoptic_thing_classes;
     float panoptic_center_thresh = 0.1f;

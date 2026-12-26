@@ -18,12 +18,14 @@
 #include "alignbev_plugin.h"
 #include "bevpoolv2_plugin.h"
 #include "cuda_utils.h"
+#include "dfa_plugin.h"
 #include "engine_manifest.h"
 #include "gatherbev_plugin.h"
 #include "occhead_plugin.h"
 #include "panoptic_postprocess.h"
 #include "postprocess.h"
 #include "preprocess.h"
+#include "sparse4d_instance_bank.h"
 #include "status.h"
 #include "stereo_cost_volume_plugin.h"
 #include "trt_bev_occ_sdk.h"
@@ -1057,6 +1059,7 @@ bool TestCustomPluginRegistry() {
         "GatherBEV",
         "TRT_FusedOccHead",
         "StereoCostVolume",
+        "DeformableAttentionAggrPlugin",
     };
     for (const char* name : active_plugins) {
         auto* creator = registry->getPluginCreator(name, "1", "");
@@ -1263,11 +1266,439 @@ bool TestLivePerceptionEngineSdk() {
     return true;
 }
 
+// ============================================================================
+// 12. PreprocessGPU to_rgb=true Parity (Sparse4D RGB Channel Swap, FP32 & FP16)
+// ============================================================================
+bool TestPreprocessToRgbParity() {
+    const int N = 2, sh = 8, sw = 8, dh = 8, dw = 8;
+    const float mean[3] = {123.675f, 116.28f, 103.53f};
+    const float stdv[3] = {58.395f, 57.12f, 57.375f};
+
+    // Constant BGR planar image: B=10, G=120, R=230
+    const size_t plane = static_cast<size_t>(sh) * sw;
+    std::vector<uint8_t> bgr_planar(static_cast<size_t>(N) * 3 * plane);
+    for (int k = 0; k < N; ++k) {
+        size_t base = static_cast<size_t>(k) * 3 * plane;
+        std::fill(bgr_planar.begin() + base + 0 * plane, bgr_planar.begin() + base + 1 * plane, 10);   // B
+        std::fill(bgr_planar.begin() + base + 1 * plane, bgr_planar.begin() + base + 2 * plane, 120);  // G
+        std::fill(bgr_planar.begin() + base + 2 * plane, bgr_planar.begin() + base + 3 * plane, 230);  // R
+    }
+
+    trt_bev_occ::CudaDeviceBuffer d_in, d_out_f, d_out_h;
+    d_in.Allocate(bgr_planar.size());
+    d_out_f.Allocate(static_cast<size_t>(N) * 3 * dh * dw * sizeof(float));
+    d_out_h.Allocate(static_cast<size_t>(N) * 3 * dh * dw * sizeof(__half));
+    cudaMemcpy(d_in.get(), bgr_planar.data(), bgr_planar.size(), cudaMemcpyHostToDevice);
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+
+    PreprocessGPU pre_rgb_f(N, sh, sw, dh, dw, static_cast<int>(nvinfer1::DataType::kFLOAT),
+                            mean, stdv, 0.0f, 0.0f, 1.0f, SamplingMode::kBilinear, true);
+    EXPECT_TRUE(pre_rgb_f.DoPreprocess(d_in.as<uchar>(), d_out_f.get(), stream).ok(),
+                "PreprocessGPU(to_rgb=true, FP32) failed");
+
+    PreprocessGPU pre_rgb_h(N, sh, sw, dh, dw, static_cast<int>(nvinfer1::DataType::kHALF),
+                            mean, stdv, 0.0f, 0.0f, 1.0f, SamplingMode::kBilinear, true);
+    SensorBatchInput sb;
+    sb.format = PixelFormat::kBGRPlanar;
+    sb.num_cams = N;
+    sb.src_h = sh; sb.src_w = sw;
+    sb.plane0[0] = d_in.as<uint8_t>();
+    EXPECT_TRUE(pre_rgb_h.DoPreprocessSensor(sb, d_out_h.get(), stream).ok(),
+                "PreprocessGPU::DoPreprocessSensor(to_rgb=true, FP16) failed");
+
+    std::vector<float> got_f(static_cast<size_t>(N) * 3 * dh * dw);
+    std::vector<__half> got_h(got_f.size());
+    cudaMemcpyAsync(got_f.data(), d_out_f.get(), d_out_f.size(), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(got_h.data(), d_out_h.get(), d_out_h.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    cudaStreamDestroy(stream);
+
+    // Expected RGB channels: c0=(R=230 - mean0)/std0, c1=(G=120 - mean1)/std1, c2=(B=10 - mean2)/std2
+    const float exp_c[3] = {
+        (230.0f - mean[0]) / stdv[0],
+        (120.0f - mean[1]) / stdv[1],
+        (10.0f  - mean[2]) / stdv[2],
+    };
+    const size_t dplane = static_cast<size_t>(dh) * dw;
+    for (int k = 0; k < N; ++k) {
+        for (int c = 0; c < 3; ++c) {
+            size_t idx = static_cast<size_t>(k) * 3 * dplane + c * dplane + (dh / 2) * dw + (dw / 2);
+            EXPECT_NEAR(got_f[idx], exp_c[c], 1e-4, "PreprocessGPU to_rgb FP32 mismatch");
+            EXPECT_NEAR(__half2float(got_h[idx]), exp_c[c], 5e-3, "PreprocessGPU to_rgb FP16 mismatch");
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// 13. Direct Plugin Parity: DeformableAttentionAggrPlugin (FP32 & FP16 vs CPU f64)
+// ============================================================================
+bool TestDfaPluginParityFp32AndFp16() {
+    using namespace nvinfer1;
+    const int B = 2, Cams = 3, Lvls = 2, Q = 17, Pts = 5, Groups = 4, C = 64;
+    const int sp_h[2] = {6, 3};
+    const int sp_w[2] = {8, 4};
+
+    std::vector<int32_t> spatial_shapes(Cams * Lvls * 2);
+    std::vector<int32_t> scale_start(Cams * Lvls);
+    int32_t cur_start = 0;
+    for (int cam = 0; cam < Cams; ++cam) {
+        for (int lvl = 0; lvl < Lvls; ++lvl) {
+            spatial_shapes[(cam * Lvls + lvl) * 2 + 0] = sp_h[lvl];
+            spatial_shapes[(cam * Lvls + lvl) * 2 + 1] = sp_w[lvl];
+            scale_start[cam * Lvls + lvl] = cur_start;
+            cur_start += sp_h[lvl] * sp_w[lvl];
+        }
+    }
+    const int num_feat = cur_start;
+
+    std::vector<float> value_f(static_cast<size_t>(B) * num_feat * C);
+    for (size_t i = 0; i < value_f.size(); ++i) {
+        value_f[i] = 0.5f * std::sin(static_cast<float>(i) * 0.07f + 0.3f);
+    }
+
+    std::vector<float> loc_f(static_cast<size_t>(B) * Q * Pts * Cams * 2);
+    for (size_t i = 0; i < loc_f.size() / 2; ++i) {
+        // Mix in-bounds, boundary, OOB (<=0, >=1), and NaN!
+        if (i % 11 == 0) {
+            loc_f[i * 2 + 0] = -0.25f;
+            loc_f[i * 2 + 1] = 0.5f;
+        } else if (i % 13 == 0) {
+            loc_f[i * 2 + 0] = 1.0f;
+            loc_f[i * 2 + 1] = 0.4f;
+        } else if (i % 17 == 0) {
+            loc_f[i * 2 + 0] = std::numeric_limits<float>::quiet_NaN();
+            loc_f[i * 2 + 1] = 0.3f;
+        } else {
+            loc_f[i * 2 + 0] = 0.05f + 0.90f * std::fmod(static_cast<float>(i) * 0.314159f, 1.0f);
+            loc_f[i * 2 + 1] = 0.05f + 0.90f * std::fmod(static_cast<float>(i) * 0.271828f, 1.0f);
+        }
+    }
+
+    std::vector<float> wt_f(static_cast<size_t>(B) * Q * Pts * Cams * Lvls * Groups);
+    for (size_t i = 0; i < wt_f.size(); ++i) {
+        wt_f[i] = 0.1f + 0.2f * std::cos(static_cast<float>(i) * 0.11f);
+    }
+
+    // Exact CPU float64 reference matching SparseEnd2End deformable_aggregation_cuda.cu
+    std::vector<double> ref(static_cast<size_t>(B) * Q * C, 0.0);
+    const int gdim = C / Groups;
+    for (int b = 0; b < B; ++b) {
+        for (int q = 0; q < Q; ++q) {
+            int af = b * Q + q;
+            for (int p = 0; p < Pts; ++p) {
+                for (int cam = 0; cam < Cams; ++cam) {
+                    size_t lo = ((static_cast<size_t>(af) * Pts + p) * Cams + cam) * 2;
+                    double lw_n = loc_f[lo + 0], lh_n = loc_f[lo + 1];
+                    if (!(lw_n > 0.0 && lw_n < 1.0 && lh_n > 0.0 && lh_n < 1.0)) continue;
+                    for (int lvl = 0; lvl < Lvls; ++lvl) {
+                        int cs = cam * Lvls + lvl;
+                        int h = spatial_shapes[cs * 2 + 0];
+                        int w = spatial_shapes[cs * 2 + 1];
+                        int st = scale_start[cs];
+                        double h_im = lh_n * h - 0.5;
+                        double w_im = lw_n * w - 0.5;
+                        int hl = static_cast<int>(std::floor(h_im));
+                        int wl = static_cast<int>(std::floor(w_im));
+                        int hh_i = hl + 1, wh_i = wl + 1;
+                        double lh = h_im - hl, lw = w_im - wl;
+                        double w1 = (1.0 - lh) * (1.0 - lw), w2 = (1.0 - lh) * lw;
+                        double w3 = lh * (1.0 - lw), w4 = lh * lw;
+                        for (int ch = 0; ch < C; ++ch) {
+                            auto fetch = [&](int yy, int xx) -> double {
+                                if (yy < 0 || yy >= h || xx < 0 || xx >= w) return 0.0;
+                                size_t idx = (static_cast<size_t>(b * num_feat + st + yy * w + xx)) * C + ch;
+                                return static_cast<double>(value_f[idx]);
+                            };
+                            double val = w1 * fetch(hl, wl) + w2 * fetch(hl, wh_i) +
+                                         w3 * fetch(hh_i, wl) + w4 * fetch(hh_i, wh_i);
+                            int g = ch / gdim;
+                            size_t wo = ((((static_cast<size_t>(af) * Pts + p) * Cams + cam) * Lvls + lvl) * Groups + g);
+                            ref[static_cast<size_t>(af) * C + ch] += val * static_cast<double>(wt_f[wo]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Instantiate via TRT Plugin Registry (verifies creator registration & plugin name/version!)
+    auto* creator = getPluginRegistry()->getPluginCreator("DeformableAttentionAggrPlugin", "1", "");
+    EXPECT_TRUE(creator != nullptr, "DeformableAttentionAggrPlugin creator not registered");
+    PluginFieldCollection empty_fc{0, nullptr};
+    IPluginV2* raw_plugin = creator->createPlugin("test_dfa", &empty_fc);
+    EXPECT_TRUE(raw_plugin != nullptr, "createPlugin returned nullptr");
+    auto* plugin = static_cast<IPluginV2DynamicExt*>(raw_plugin);
+
+    std::vector<__half> value_h(value_f.size()), loc_h(loc_f.size()), wt_h(wt_f.size());
+    for (size_t i = 0; i < value_f.size(); ++i) value_h[i] = __float2half(value_f[i]);
+    for (size_t i = 0; i < loc_f.size(); ++i) loc_h[i] = std::isnan(loc_f[i]) ? __float2half(loc_f[i]) : __float2half(loc_f[i]);
+    for (size_t i = 0; i < wt_f.size(); ++i) wt_h[i] = __float2half(wt_f[i]);
+
+    trt_bev_occ::CudaDeviceBuffer d_vf, d_vh, d_sp, d_st, d_lf, d_lh, d_wf, d_wh, d_of, d_oh;
+    d_vf.Allocate(value_f.size() * sizeof(float));
+    d_vh.Allocate(value_h.size() * sizeof(__half));
+    d_sp.Allocate(spatial_shapes.size() * sizeof(int32_t));
+    d_st.Allocate(scale_start.size() * sizeof(int32_t));
+    d_lf.Allocate(loc_f.size() * sizeof(float));
+    d_lh.Allocate(loc_h.size() * sizeof(__half));
+    d_wf.Allocate(wt_f.size() * sizeof(float));
+    d_wh.Allocate(wt_h.size() * sizeof(__half));
+    d_of.Allocate(ref.size() * sizeof(float));
+    d_oh.Allocate(ref.size() * sizeof(__half));
+
+    // Pre-poison outputs with 0x7F (non-zero garbage!) to prove atomic-free kernel needs ZERO cudaMemset!
+    cudaMemset(d_of.get(), 0x7F, d_of.size());
+    cudaMemset(d_oh.get(), 0x7F, d_oh.size());
+
+    cudaMemcpy(d_vf.get(), value_f.data(), d_vf.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_vh.get(), value_h.data(), d_vh.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_sp.get(), spatial_shapes.data(), d_sp.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_st.get(), scale_start.data(), d_st.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_lf.get(), loc_f.data(), d_lf.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_lh.get(), loc_h.data(), d_lh.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wf.get(), wt_f.data(), d_wf.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wh.get(), wt_h.data(), d_wh.size(), cudaMemcpyHostToDevice);
+
+    PluginTensorDesc in_desc[5]{}, out_desc[1]{};
+    in_desc[0].dims = Dims{3, {B, num_feat, C}};
+    in_desc[1].dims = Dims{3, {Cams, Lvls, 2}};
+    in_desc[2].dims = Dims{2, {Cams, Lvls}};
+    in_desc[3].dims = Dims{5, {B, Q, Pts, Cams, 2}};
+    in_desc[4].dims = Dims{6, {B, Q, Pts, Cams, Lvls, Groups}};
+    out_desc[0].dims = Dims{3, {B, Q, C}};
+    for (int i = 0; i < 5; ++i) in_desc[i].format = TensorFormat::kLINEAR;
+    out_desc[0].format = TensorFormat::kLINEAR;
+    in_desc[1].type = in_desc[2].type = DataType::kINT32;
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+
+    // FP32 enqueue
+    in_desc[0].type = in_desc[3].type = in_desc[4].type = out_desc[0].type = DataType::kFLOAT;
+    const void* ins_f[5] = {d_vf.get(), d_sp.get(), d_st.get(), d_lf.get(), d_wf.get()};
+    void* outs_f[1] = {d_of.get()};
+    EXPECT_TRUE(plugin->enqueue(in_desc, out_desc, ins_f, outs_f, nullptr, stream) == 0, "DFA FP32 enqueue failed");
+
+    // FP16 enqueue (upstream SparseEnd2End crashed/corrupted here!)
+    in_desc[0].type = in_desc[3].type = in_desc[4].type = out_desc[0].type = DataType::kHALF;
+    const void* ins_h[5] = {d_vh.get(), d_sp.get(), d_st.get(), d_lh.get(), d_wh.get()};
+    void* outs_h[1] = {d_oh.get()};
+    EXPECT_TRUE(plugin->enqueue(in_desc, out_desc, ins_h, outs_h, nullptr, stream) == 0, "DFA FP16 enqueue failed");
+
+    std::vector<float> got_f(ref.size());
+    std::vector<__half> got_h(ref.size());
+    cudaMemcpyAsync(got_f.data(), d_of.get(), d_of.size(), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(got_h.data(), d_oh.get(), d_oh.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    cudaStreamDestroy(stream);
+    plugin->destroy();
+
+    double max_err_f = 0.0, max_err_h = 0.0;
+    int non_zero = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        EXPECT_TRUE(std::isfinite(got_f[i]) && std::isfinite(__half2float(got_h[i])), "DFA produced non-finite output");
+        if (std::fabs(ref[i]) > 1e-3) non_zero++;
+        max_err_f = std::max(max_err_f, std::fabs(static_cast<double>(got_f[i]) - ref[i]));
+        max_err_h = std::max(max_err_h, std::fabs(static_cast<double>(__half2float(got_h[i])) - ref[i]));
+    }
+    EXPECT_TRUE(non_zero > 0, "DFA reference output all zeros");
+    EXPECT_TRUE(max_err_f < 1e-5, "DFA FP32 parity mismatch vs CPU float64 ref");
+    EXPECT_TRUE(max_err_h < 2e-2, "DFA FP16 parity mismatch vs CPU float64 ref");
+    return true;
+}
+
+// ============================================================================
+// 14. SparseInstanceBank + SparseBox3DDecoder (v2 & v3, Ego Motion, Track ID)
+// ============================================================================
+bool TestSparseInstanceBankAndTracking() {
+    using namespace trt_bev_occ;
+    Sparse4DConfig cfg;
+    cfg.num_anchor = 8;
+    cfg.num_temp_instances = 4;
+    cfg.embed_dims = 8;
+    cfg.anchor_dims = 11;
+    cfg.num_classes = 10;
+    cfg.max_output_boxes = 6;
+    cfg.confidence_decay = 0.6f;
+    cfg.max_time_interval = 2.0f;
+    cfg.default_time_interval = 0.5f;
+    cfg.enable_tracking = true;
+    cfg.legacy_yaw_projection = true;
+    cfg.convert_lidar_to_ego = true;
+
+    SparseInstanceBank bank(cfg);
+    EXPECT_TRUE(!bank.IsWarm(), "Fresh bank should not be warm");
+
+    // LiDAR -> Ego: +90 deg around Z (x_ego = -y_l, y_ego = x_l) + translate (0, 0, 1.8)
+    Eigen::Quaternion<float> l2e_rot(Eigen::AngleAxisf(static_cast<float>(M_PI * 0.5), Eigen::Vector3f::UnitZ()));
+    Eigen::Translation3f l2e_trans(0.0f, 0.0f, 1.8f);
+
+    // Frame 0: mask must be 0
+    Eigen::Matrix4d l2g0 = Eigen::Matrix4d::Identity();
+    auto tin0 = bank.PrepareFrame("scene_A", 100.0, l2g0);
+    EXPECT_TRUE(tin0.mask == 0 && !tin0.was_reset, "Frame 0 must have mask=0");
+    EXPECT_NEAR(tin0.time_interval, 0.5f, 1e-6, "Frame 0 default dt");
+
+    std::vector<float> feat(cfg.num_anchor * cfg.embed_dims, 0.0f);
+    std::vector<float> anch(cfg.num_anchor * cfg.anchor_dims, 0.0f);
+    std::vector<float> cls(cfg.num_anchor * cfg.num_classes, -5.0f);
+    std::vector<float> qual(cfg.num_anchor * 2, 0.0f);  // sigmoid(0) = 0.5
+
+    // Plant query 2 (high confidence car moving +4 m/s in LiDAR X) & query 5 (pedestrian)
+    auto set_anchor = [&](int q, float x, float y, float z, float l, float w, float h,
+                          float yaw, float vx, float vy, int c, float logit, float cns_logit) {
+        float* a = anch.data() + q * 11;
+        a[0] = x; a[1] = y; a[2] = z;
+        a[3] = std::log(l); a[4] = std::log(w); a[5] = std::log(h);
+        a[6] = std::sin(yaw); a[7] = std::cos(yaw);
+        a[8] = vx; a[9] = vy; a[10] = 0.0f;
+        cls[q * 10 + c] = logit;
+        qual[q * 2 + 0] = cns_logit;
+        feat[q * 8 + 0] = static_cast<float>(q + 1);
+    };
+    set_anchor(2, 10.0f, 2.0f, 0.0f, 4.5f, 2.0f, 1.6f, 0.0f, 4.0f, 0.0f, 0, 3.0f, 2.0f);
+    set_anchor(5, -5.0f, 3.0f, -0.2f, 0.8f, 0.7f, 1.7f, 0.3f, 0.0f, 1.0f, 8, 2.0f, 1.0f);
+
+    std::vector<Box> boxes0;
+    EXPECT_TRUE(bank.UpdateAndDecode(feat.data(), anch.data(), cls.data(), qual.data(),
+                                     nullptr, l2e_rot, l2e_trans, boxes0).ok(),
+                "Frame 0 UpdateAndDecode failed");
+    EXPECT_TRUE(bank.IsWarm(), "Bank must be warm after Frame 0");
+    EXPECT_TRUE(boxes0.size() == 6, "max_output_boxes=6 mismatch");
+    // Top box is query 2: LiDAR (10, 2, 0) rotated +90 deg -> Ego (-2, 10, 1.8 - 0.8 = 1.0)
+    EXPECT_TRUE(boxes0[0].label == 0 && boxes0[0].track_id == 2, "Query 2 must get track_id=2 on frame 0");
+    EXPECT_NEAR(boxes0[0].x, -2.0f, 1e-4, "LiDAR->Ego x mismatch");
+    EXPECT_NEAR(boxes0[0].y, 10.0f, 1e-4, "LiDAR->Ego y mismatch");
+    EXPECT_NEAR(boxes0[0].z, 1.0f, 1e-4, "LiDAR->Ego bottom-center z mismatch");
+    EXPECT_NEAR(boxes0[0].r, static_cast<float>(M_PI * 0.5), 1e-4, "LiDAR->Ego yaw mismatch");
+    EXPECT_NEAR(boxes0[0].vx, 0.0f, 1e-4, "LiDAR->Ego vx mismatch");
+    EXPECT_NEAR(boxes0[0].vy, 4.0f, 1e-4, "LiDAR->Ego vy mismatch");
+    // Check v3 quality centerness multiplication: sigmoid(3.0) * sigmoid(2.0)
+    float exp_score0 = (1.0f / (1.0f + std::exp(-3.0f))) * (1.0f / (1.0f + std::exp(-2.0f)));
+    EXPECT_NEAR(boxes0[0].score, exp_score0, 1e-5, "Sparse4D v3 quality re-scoring mismatch");
+
+    // Frame 1: +0.5s, ego moves +1.0m in global X -> car at LiDAR x=10 with vx=+4 moves to 10 + 4*0.5 - 1.0 = 11.0!
+    Eigen::Matrix4d l2g1 = Eigen::Matrix4d::Identity();
+    l2g1(0, 3) = 1.0;
+    auto tin1 = bank.PrepareFrame("scene_A", 100.5, l2g1);
+    EXPECT_TRUE(tin1.mask == 1 && !tin1.was_reset, "Frame 1 must have mask=1");
+    EXPECT_NEAR(tin1.time_interval, 0.5f, 1e-6, "Frame 1 dt mismatch");
+    // Top-0 cached anchor is query 2 -> projected x = 10 + 4*0.5 - 1.0 = 11.0!
+    EXPECT_NEAR(tin1.temp_anchor[0], 11.0f, 1e-4, "AnchorProjection velocity + ego-motion x mismatch");
+    EXPECT_TRUE(tin1.track_ids[0] == 2 && tin1.track_ids[1] == 5 && tin1.track_ids[4] == -1,
+                "Track ID propagation into frame 1 [0..K-1] + pad(-1) mismatch");
+
+    // Run Frame 1 UpdateAndDecode WITHOUT quality (Sparse4D v2 mode!) — slot 0 keeps track_id=2!
+    std::vector<float> anch1(cfg.num_anchor * cfg.anchor_dims, 0.0f);
+    std::vector<float> cls1(cfg.num_anchor * cfg.num_classes, -5.0f);
+    std::memcpy(anch1.data(), tin1.temp_anchor, cfg.num_temp_instances * 11 * sizeof(float));
+    cls1[0 * 10 + 0] = 3.5f;  // slot 0 carries query 2 (track_id=2)!
+    std::vector<Box> boxes1;
+    EXPECT_TRUE(bank.UpdateAndDecode(feat.data(), anch1.data(), cls1.data(), nullptr,
+                                     tin1.track_ids, l2e_rot, l2e_trans, boxes1).ok(),
+                "Frame 1 (v2 no-quality) UpdateAndDecode failed");
+    EXPECT_TRUE(boxes1[0].track_id == 2, "Persistent track_id=2 must survive across Frame 0 -> Frame 1");
+    float exp_score1_v2 = 1.0f / (1.0f + std::exp(-3.5f));
+    EXPECT_NEAR(boxes1[0].score, exp_score1_v2, 1e-5, "Sparse4D v2 (no quality) score mismatch");
+
+    // Frame 2: scene switch -> MUST auto-reset bank & track IDs!
+    auto tin2 = bank.PrepareFrame("scene_B", 101.0, l2g1);
+    EXPECT_TRUE(tin2.mask == 0 && tin2.was_reset && bank.PrevTrackId() == 0,
+                "Scene token change must reset SparseInstanceBank and track_id counter");
+    return true;
+}
+
+// ============================================================================
+// 15. Live Sparse4D v3 TRT 10.9 Engine + Built-in Tracking + C++ Visualizer
+// ============================================================================
+bool TestLiveSparse4DTrackingEngineAndVis() {
+    using namespace trt_bev_occ;
+    const std::string engine_path = SrcPath("model/sparse4d_v3_r50_fp16.engine");
+    const std::string cfg_path = SrcPath("cfgs/sparse4d_v3_r50.yaml");
+    if (!FileExists(engine_path) || !FileExists(cfg_path)) {
+        std::printf("  [SKIP] %s not present\n", engine_path.c_str());
+        return true;
+    }
+
+    EngineConfig cfg;
+    cfg.engine_path = engine_path;
+    cfg.model_config_path = cfg_path;
+    cfg.manifest_policy = ManifestPolicy::kStrict;
+    cfg.enable_cuda_graph = true;
+    cfg.initial_calibs.resize(6);
+    for (int k = 0; k < 6; ++k) {
+        cfg.initial_calibs[k].intrin[0] = 1266.4f; cfg.initial_calibs[k].intrin[2] = 816.3f;
+        cfg.initial_calibs[k].intrin[4] = 1266.4f; cfg.initial_calibs[k].intrin[5] = 491.5f;
+        cfg.initial_calibs[k].intrin[8] = 1.0f;
+        float yaw = static_cast<float>(k) * 1.04719755f;
+        float cy = std::cos(yaw * 0.5f), sy = std::sin(yaw * 0.5f);
+        float bw = 0.5f, bx = -0.5f, by = 0.5f, bz = -0.5f;
+        cfg.initial_calibs[k].sensor2ego_quat[0] = cy * bw - sy * bz;
+        cfg.initial_calibs[k].sensor2ego_quat[1] = cy * bx - sy * by;
+        cfg.initial_calibs[k].sensor2ego_quat[2] = cy * by + sy * bx;
+        cfg.initial_calibs[k].sensor2ego_quat[3] = cy * bz + sy * bw;
+        cfg.initial_calibs[k].sensor2ego_trans[0] = 1.0f * std::cos(yaw);
+        cfg.initial_calibs[k].sensor2ego_trans[1] = 1.0f * std::sin(yaw);
+        cfg.initial_calibs[k].sensor2ego_trans[2] = 1.5f;
+    }
+
+    auto eng_or = PerceptionEngine::Create(cfg);
+    EXPECT_TRUE(eng_or.ok(), ("Sparse4D PerceptionEngine::Create failed: " + eng_or.status().ToString()).c_str());
+    auto engine = eng_or.take();
+    EXPECT_TRUE(engine->HasDet3D() && engine->HasTracking() && !engine->HasOcc() && engine->NumCams() == 6,
+                "Sparse4D engine capability flags mismatch");
+
+    const int src_h = 900, src_w = 1600;
+    CudaDeviceBuffer imgs_dev;
+    EXPECT_TRUE(imgs_dev.Allocate(static_cast<size_t>(6) * 3 * src_h * src_w, true).ok(), "alloc imgs failed");
+
+    FrameInput fin;
+    fin.format = SdkPixelFormat::kBGRPlanar;
+    fin.num_cams = 6;
+    fin.src_h = src_h; fin.src_w = src_w;
+    fin.plane0[0] = imgs_dev.as<uint8_t>();
+    fin.scene_token = "sparse4d_scene";
+
+    PerceptionOutput out0, out1, out2;
+    fin.timestamp_us = 1000000ULL;
+    fin.ego_pose.ego2global_trans[0] = 0.0f;
+    EXPECT_TRUE(engine->Infer(fin, out0).ok(), "Sparse4D Frame 0 Infer failed");
+    EXPECT_TRUE(!out0.detections.empty() && out0.detections[0].track_id >= 0,
+                "Sparse4D Frame 0 must output tracked detections");
+
+    fin.timestamp_us = 1500000ULL;
+    fin.ego_pose.ego2global_trans[0] = 2.0f;
+    EXPECT_TRUE(engine->Infer(fin, out1).ok(), "Sparse4D Frame 1 Infer failed");
+    EXPECT_TRUE(out1.metrics.cuda_graph_used && !out1.metrics.temporal_reset,
+                "Sparse4D Frame 1 must run CUDA Graph without temporal reset");
+
+    // Scene change triggers clean temporal reset!
+    fin.scene_token = "sparse4d_scene_2";
+    fin.timestamp_us = 2000000ULL;
+    EXPECT_TRUE(engine->Infer(fin, out2).ok(), "Sparse4D Frame 2 (scene change) Infer failed");
+    EXPECT_TRUE(out2.metrics.temporal_reset, "Sparse4D scene change must set temporal_reset=true");
+
+    // Render pure-C++ tracking dashboard PNG (zero Python!)
+    VisSceneInput vscene;
+    vscene.pred_boxes = out1.detections;
+    VisualizerOptions vopts;
+    vopts.title = "Sparse4D v3 Tracking CTest";
+    vopts.score_thresh = 0.0f;
+    vopts.infer_ms = out1.metrics.total_ms;
+    vopts.png_compression_level = 1;
+    EXPECT_TRUE(RenderPerceptionPng(vscene, vopts, "/tmp/test_sparse4d_track.png").ok(),
+                "Sparse4D tracking PNG render failed");
+    return true;
+}
+
 }  // namespace
 
 int main() {
     cudaSetDevice(0);
-    std::printf("================ TRT_BEV_OCC v2.1 Unit, Parity & SDK Test Suite ================\n");
+    std::printf("================ TRT_BEV_OCC v2.2 Unit, Parity & SDK Test Suite ================\n");
     std::printf("Runtime: TensorRT %d.%d.%d | CUDA %d | GPU sm_%d | SDK v%s\n",
                 NV_TENSORRT_MAJOR, NV_TENSORRT_MINOR, NV_TENSORRT_PATCH,
                 CUDART_VERSION, trt_bev_occ::EngineManifest::CurrentGpuSmArch(0),
@@ -1284,6 +1715,10 @@ int main() {
     RunTest("TestCustomPluginRegistry", TestCustomPluginRegistry);
     RunTest("TestPureCppVisualizer", TestPureCppVisualizer);
     RunTest("TestLivePerceptionEngineSdk", TestLivePerceptionEngineSdk);
+    RunTest("TestPreprocessToRgbParity", TestPreprocessToRgbParity);
+    RunTest("TestDfaPluginParityFp32AndFp16", TestDfaPluginParityFp32AndFp16);
+    RunTest("TestSparseInstanceBankAndTracking", TestSparseInstanceBankAndTracking);
+    RunTest("TestLiveSparse4DTrackingEngineAndVis", TestLiveSparse4DTrackingEngineAndVis);
 
     std::printf("================================================================================\n");
     std::printf("Result: %d passed, %d failed\n", g_passed, g_failed);

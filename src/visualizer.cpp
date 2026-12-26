@@ -537,7 +537,11 @@ static void ProjectBoxesOntoCameraTile(Canvas& cv, const VisCameraImage& cam,
         }
         if (in_front == 0) continue;
 
-        RGB col = kDetPalette[std::max(0, box.label) % 10];
+        RGB col = (box.track_id >= 0)
+                      ? InstanceColor(box.track_id + 1)
+                      : kDetPalette[std::max(0, box.label) % 10];
+        float top_u = 0.0f, top_v = 1e9f;
+        bool has_top = false;
         for (int e = 0; e < 12; ++e) {
             Point3f a = cam_pts[kEdges[e][0]];
             Point3f b = cam_pts[kEdges[e][1]];
@@ -563,9 +567,20 @@ static void ProjectBoxesOntoCameraTile(Canvas& cv, const VisCameraImage& cam,
             float py0 = static_cast<float>(tile_y) + va * sy;
             float px1 = static_cast<float>(tile_x) + ub * sx;
             float py1 = static_cast<float>(tile_y) + vb * sy;
+            if (px0 >= tile_x && px0 < tile_x + tile_w && py0 >= tile_y && py0 < tile_y + tile_h && py0 < top_v) {
+                top_u = px0; top_v = py0; has_top = true;
+            }
+            if (px1 >= tile_x && px1 < tile_x + tile_w && py1 >= tile_y && py1 < tile_y + tile_h && py1 < top_v) {
+                top_u = px1; top_v = py1; has_top = true;
+            }
             int thick = (e == 1 || e == 5 || e == 9 || e == 10) ? 2 : 1;
             cv.DrawLineClipped(px0, py0, px1, py1, col, thick,
                                tile_x, tile_y, tile_x + tile_w, tile_y + tile_h);
+        }
+        if (box.track_id >= 0 && has_top) {
+            int tx = std::max(tile_x + 4, std::min(tile_x + tile_w - 36, static_cast<int>(top_u)));
+            int ty = std::max(tile_y + 18, std::min(tile_y + tile_h - 12, static_cast<int>(top_v) - 10));
+            cv.DrawText(tx, ty, "#" + std::to_string(box.track_id), col, 1, true);
         }
     }
 }
@@ -707,12 +722,16 @@ static void DrawBevDet3DPanel(Canvas& cv, const VisSceneInput& scene, const Visu
     }
 
     int drawn_pred = 0;
+    int tracked_pred = 0;
     for (const auto& box : scene.pred_boxes) {
         if (box.score < opts.score_thresh) continue;
         if (std::fabs(box.x) > range_m + 4.0f || std::fabs(box.y) > range_m + 4.0f) continue;
         drawn_pred++;
+        if (box.track_id >= 0) tracked_pred++;
 
-        RGB col = kDetPalette[std::max(0, box.label) % 10];
+        RGB col = (box.track_id >= 0)
+                      ? InstanceColor(box.track_id + 1)
+                      : kDetPalette[std::max(0, box.label) % 10];
         auto c3 = BoxCorners3D(box);
         std::vector<std::pair<float, float>> poly(4);
         for (int i = 0; i < 4; ++i) poly[i] = ego_to_px(c3[i].x, c3[i].y);
@@ -736,12 +755,25 @@ static void DrawBevDet3DPanel(Canvas& cv, const VisSceneInput& scene, const Visu
             cv.DrawLineClipped(center_px.first, center_px.second, vel_px.first, vel_px.second,
                                {255, 235, 90}, 2, x0, y0 + 28, x1, y1);
         }
+        if (box.track_id >= 0) {
+            int lx = static_cast<int>(center_px.first) + 5;
+            int ly = static_cast<int>(center_px.second) - 8;
+            if (lx > x0 + 4 && lx < x1 - 36 && ly > y0 + 30 && ly < y1 - 10) {
+                cv.DrawText(lx, ly, "#" + std::to_string(box.track_id), col, 1, true);
+            }
+        }
     }
 
     DrawEgoVehicleBev(cv, cx, cy, px_per_m, x0, y0 + 28, x1, y1);
 
     char hdr[160];
-    if (!scene.gt_boxes.empty()) {
+    if (tracked_pred > 0 && !scene.gt_boxes.empty()) {
+        std::snprintf(hdr, sizeof(hdr), "BEV DET3D+TRACK (+/-%.0fM) | TRACKS: %d (S>=%.2f) | GT: %zu",
+                      range_m, tracked_pred, opts.score_thresh, scene.gt_boxes.size());
+    } else if (tracked_pred > 0) {
+        std::snprintf(hdr, sizeof(hdr), "BEV DET3D+TRACK (+/-%.0fM) | ACTIVE TRACKS: %d (SCORE>=%.2f)",
+                      range_m, tracked_pred, opts.score_thresh);
+    } else if (!scene.gt_boxes.empty()) {
         std::snprintf(hdr, sizeof(hdr), "BEV DET3D (+/-%.0fM) | PRED: %d (S>=%.2f) | GT(DASHED): %zu",
                       range_m, drawn_pred, opts.score_thresh, scene.gt_boxes.size());
     } else {
@@ -1096,24 +1128,41 @@ Status RenderPerceptionRgb(const VisSceneInput& scene,
             cv.DrawText(px + 16, py + 2, cb, cls_counts[c] > 0 ? RGB{235, 245, 255} : RGB{100, 118, 136}, 1);
         }
 
+        bool has_tracks = false;
+        for (const auto& b : filtered) {
+            if (b.track_id >= 0) { has_tracks = true; break; }
+        }
         cv.FillRect(tx0 + 10, ty0 + 92, tw - 20, 20, {22, 33, 46});
         cv.DrawText(tx0 + 18, ty0 + 98,
-                    "RANK  CLASS     SCORE     X(M)     Y(M)     Z(M)    L X W X H (M)     YAW(DEG)   SPEED(M/S)",
+                    has_tracks
+                        ? "TID    CLASS     SCORE     X(M)     Y(M)     Z(M)    L X W X H (M)     YAW(DEG)  SPEED(M/S)"
+                        : "RANK   CLASS     SCORE     X(M)     Y(M)     Z(M)    L X W X H (M)     YAW(DEG)  SPEED(M/S)",
                     {145, 200, 235}, 1);
         const int max_rows = std::min<int>(14, static_cast<int>(filtered.size()));
         for (int i = 0; i < max_rows; ++i) {
             const auto& b = filtered[i];
             int ry = ty0 + 118 + i * 24;
             if (i % 2 == 1) cv.FillRect(tx0 + 10, ry - 3, tw - 20, 22, {16, 24, 34});
-            RGB col = kDetPalette[std::max(0, b.label) % 10];
+            RGB col = (b.track_id >= 0) ? InstanceColor(b.track_id + 1)
+                                        : kDetPalette[std::max(0, b.label) % 10];
             cv.FillRect(tx0 + 14, ry, 6, 12, col);
             char row_buf[160];
             float speed = std::hypot(b.vx, b.vy);
             float yaw_deg = b.yaw * 57.2957795f;
-            std::snprintf(row_buf, sizeof(row_buf),
-                          "#%-2d   %-8s  %.3f   %+6.2f   %+6.2f   %+5.2f   %4.2f X %4.2f X %4.2f   %+6.1f      %4.1f",
-                          i + 1, kDetNames[std::max(0, b.label) % 10], b.score,
-                          b.x, b.y, b.z, b.l, b.w, b.h, yaw_deg, speed);
+            if (has_tracks) {
+                char tid_buf[16];
+                if (b.track_id >= 0) std::snprintf(tid_buf, sizeof(tid_buf), "#%-4d", b.track_id);
+                else std::snprintf(tid_buf, sizeof(tid_buf), "-    ");
+                std::snprintf(row_buf, sizeof(row_buf),
+                              "%-5s  %-8s  %.3f   %+6.2f   %+6.2f   %+5.2f   %4.2f X %4.2f X %4.2f   %+6.1f     %4.1f",
+                              tid_buf, kDetNames[std::max(0, b.label) % 10], b.score,
+                              b.x, b.y, b.z, b.l, b.w, b.h, yaw_deg, speed);
+            } else {
+                std::snprintf(row_buf, sizeof(row_buf),
+                              "#%-2d    %-8s  %.3f   %+6.2f   %+6.2f   %+5.2f   %4.2f X %4.2f X %4.2f   %+6.1f     %4.1f",
+                              i + 1, kDetNames[std::max(0, b.label) % 10], b.score,
+                              b.x, b.y, b.z, b.l, b.w, b.h, yaw_deg, speed);
+            }
             cv.DrawText(tx0 + 26, ry + 2, row_buf, {220, 232, 244}, 1);
         }
 
@@ -1241,7 +1290,11 @@ Status LoadBoxesTxt(const std::string& txt_path, std::vector<Detection3D>& out_b
         d.x = vals[0]; d.y = vals[1]; d.z = vals[2];
         d.l = vals[3]; d.w = vals[4]; d.h = vals[5];
         d.yaw = vals[6];
-        if (vals.size() >= 11) {
+        if (vals.size() >= 12) {
+            d.vx = vals[7]; d.vy = vals[8];
+            d.score = vals[9]; d.label = static_cast<int32_t>(std::lround(vals[10]));
+            d.track_id = static_cast<int32_t>(std::lround(vals[11]));
+        } else if (vals.size() >= 11) {
             d.vx = vals[7]; d.vy = vals[8];
             d.score = vals[9]; d.label = static_cast<int32_t>(std::lround(vals[10]));
         } else {

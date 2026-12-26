@@ -1,0 +1,38 @@
+# Sparse4D v3 (ResNet50, 256x704, Temporal + Quality Estimation + End-to-End 3D MOT Tracking)
+paradigm: sparse4d
+use_sparse4d: true
+to_rgb: true
+sampling: bilinear
+mean: [123.675, 116.28, 103.53]
+std: [58.395, 57.12, 57.375]
+pred_det3d: true
+pred_occ: false
+pred_panoptic: false
+
+data_config:
+    Ncams: 6
+    cams: [CAM_FRONT, CAM_FRONT_RIGHT, CAM_FRONT_LEFT, CAM_BACK, CAM_BACK_LEFT, CAM_BACK_RIGHT]
+    src_size: [900, 1600]
+    input_size: [256, 704]
+    crop: [140, 0]
+    resize_test: 0.0
+
+model:
+    down_sample: 4
+
+sparse4d:
+    num_anchor: 900
+    num_temp_instances: 600
+    embed_dims: 256
+    anchor_dims: 11
+    num_classes: 10
+    max_output_boxes: 300
+    confidence_decay: 0.6
+    max_time_interval: 2.0
+    default_time_interval: 0.5
+    score_threshold: 0.0
+    track_threshold: -1.0
+    enable_tracking: true
+    legacy_yaw_projection: true
+    convert_lidar_to_ego: true
+    max_det_radius: 0.0

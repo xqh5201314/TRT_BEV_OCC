@@ -21,6 +21,7 @@ struct Box {
     float vy = 0.0f;
     float score = 0.0f;
     int label = 0;
+    int32_t track_id = -1;
 };
 
 class Iou3dNmsCuda {

@@ -74,6 +74,8 @@ struct FrameInput {
     // Optional dynamic camera calibrations (must be empty or size == num_cams)
     std::vector<CameraCalib> cam_calibs;
     EgoPose ego_pose;
+    // Optional LiDAR-to-Ego extrinsic (identity if working directly in ego frame; used by Sparse4D)
+    EgoPose lidar2ego_pose;
     std::string scene_token;
     uint64_t timestamp_us = 0;
     uint64_t cam_timestamps_us[kMaxCams] = {0};
@@ -91,6 +93,7 @@ struct Detection3D {
     float vy = 0.0f;     // m/s in ego frame
     float score = 0.0f;
     int32_t label = 0;
+    int32_t track_id = -1;  // Persistent 3D MOT track ID (>= 0 for Sparse4D tracking, -1 if unavailable)
 };
 
 struct InferenceMetrics {
@@ -183,6 +186,7 @@ public:
     RuntimeHealthStats GetHealthStats() const;
 
     bool HasDet3D() const noexcept;
+    bool HasTracking() const noexcept;
     bool HasOcc() const noexcept;
     bool HasPanoptic() const noexcept;
     int32_t NumCams() const noexcept;
