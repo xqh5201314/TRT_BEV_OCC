@@ -26,25 +26,29 @@ public:
                     const std::vector<float>& _nms_rescale_factor,
                     const std::vector<float>& _nms_thr_per_task = {});
 
-    void DoPostprocess(void ** const bev_buffer, std::vector<Box>& out_detections, bool is_fp16 = false);
+    void DoPostprocess(void ** const bev_buffer, std::vector<Box>& out_detections,
+                       bool is_fp16 = false, cudaStream_t stream = 0);
     ~PostprocessGPU();
+
+    PostprocessGPU(const PostprocessGPU&) = delete;
+    PostprocessGPU& operator=(const PostprocessGPU&) = delete;
 
 
 private:
-    int class_num;
-    float score_thresh;
-    float nms_thresh;
-    int nms_pre_maxnum;
-    int nms_post_maxnum;
-    int down_sample;
-    int output_h;
-    int output_w;
-    float x_step;
-    float y_step;
-    float x_start;
-    float y_start;
-    int map_size;
-    int task_num;
+    int class_num = 0;
+    float score_thresh = 0.1f;
+    float nms_thresh = 0.2f;
+    int nms_pre_maxnum = 1000;
+    int nms_post_maxnum = 500;
+    int down_sample = 16;
+    int output_h = 0;
+    int output_w = 0;
+    float x_step = 0.0f;
+    float y_step = 0.0f;
+    float x_start = 0.0f;
+    float y_start = 0.0f;
+    int map_size = 0;
+    int task_num = 0;
 
     std::vector<int> class_num_pre_task;
     std::vector<float> nms_rescale_factor;
@@ -56,6 +60,7 @@ private:
     float* score_dev = nullptr;
     int* cls_dev = nullptr;
     int* valid_box_num = nullptr;
+    int* valid_box_num_host = nullptr;
     int* sorted_indices_dev = nullptr;
     long* keep_data_host = nullptr;
     int* sorted_indices_host = nullptr;

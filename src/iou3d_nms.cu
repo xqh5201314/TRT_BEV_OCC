@@ -551,53 +551,69 @@ void nms_normal_launcher(const float* boxes, unsigned long long* mask,
 }
 
 
-Iou3dNmsCuda::Iou3dNmsCuda(const int head_x_size, 
-                           const int head_y_size, 
+Iou3dNmsCuda::Iou3dNmsCuda(const int head_x_size,
+                           const int head_y_size,
                            const float nms_overlap_thresh)
     : head_x_size_(head_x_size),
       head_y_size_(head_y_size),
-      nms_overlap_thresh_(nms_overlap_thresh) {}
+      nms_overlap_thresh_(nms_overlap_thresh) {
+  // Pre-allocate mask buffers for typical pre-NMS max (1024 boxes) to avoid per-frame cudaMalloc/Free
+  EnsureMaskCapacity(static_cast<size_t>(1024) * DIVUP(1024, THREADS_PER_BLOCK_NMS));
+}
+
+Iou3dNmsCuda::~Iou3dNmsCuda() {
+  if (dev_mask_) cudaFree(dev_mask_);
+  if (host_mask_) cudaFreeHost(host_mask_);
+}
+
+void Iou3dNmsCuda::EnsureMaskCapacity(size_t elements) {
+  if (elements <= mask_cap_) return;
+  if (dev_mask_) { cudaFree(dev_mask_); dev_mask_ = nullptr; }
+  if (host_mask_) { cudaFreeHost(host_mask_); host_mask_ = nullptr; }
+  size_t bytes = elements * sizeof(unsigned long long);
+  CHECK_CUDA(cudaMalloc((void**)&dev_mask_, bytes));
+  CHECK_CUDA(cudaMallocHost((void**)&host_mask_, bytes));
+  mask_cap_ = elements;
+}
 
 int Iou3dNmsCuda::DoIou3dNms(const int box_num_pre,
                              const float* res_box,
                              const int* res_sorted_indices,
                              long* host_keep_data,
-                             float nms_thresh_override) {
+                             float nms_thresh_override,
+                             cudaStream_t stream) {
   if (box_num_pre <= 0) return 0;
   const float thresh = (nms_thresh_override > 0.0f) ? nms_thresh_override : nms_overlap_thresh_;
-  const int col_blocks = DIVUP(box_num_pre, THREADS_PER_BLOCK_NMS);      // 划分多少块
-  // printf("box_num_pre=%d, col_blocks=%d\n", box_num_pre, col_blocks);
-  unsigned long long* dev_mask = NULL;
-  CHECK_CUDA(cudaMalloc((void**)&dev_mask, static_cast<size_t>(box_num_pre) * col_blocks * sizeof(unsigned long long)));
-  // THREADS_PER_BLOCK_NMS 掩码的长度
+  const int col_blocks = DIVUP(box_num_pre, THREADS_PER_BLOCK_NMS);
+  const size_t mask_elems = static_cast<size_t>(box_num_pre) * col_blocks;
+  EnsureMaskCapacity(mask_elems);
+
   dim3 blocks(DIVUP(box_num_pre, THREADS_PER_BLOCK_NMS),
               DIVUP(box_num_pre, THREADS_PER_BLOCK_NMS));
   dim3 threads(THREADS_PER_BLOCK_NMS);
-  RotatedNmsWithIndicesKernel<<<blocks, threads>>>(box_num_pre,
-                                                   thresh,
-                                                   res_box,
-                                                   res_sorted_indices,
-                                                   dev_mask);
+  RotatedNmsWithIndicesKernel<<<blocks, threads, 0, stream>>>(box_num_pre,
+                                                              thresh,
+                                                              res_box,
+                                                              res_sorted_indices,
+                                                              dev_mask_);
 
-  std::vector<unsigned long long> host_mask(static_cast<size_t>(box_num_pre) * col_blocks, 0ULL);
-  CHECK_CUDA(cudaMemcpy(host_mask.data(), dev_mask,
-                        static_cast<size_t>(box_num_pre) * col_blocks * sizeof(unsigned long long),
-                        cudaMemcpyDeviceToHost));
-  CHECK_CUDA(cudaFree(dev_mask));
+  CHECK_CUDA(cudaMemcpyAsync(host_mask_, dev_mask_,
+                             mask_elems * sizeof(unsigned long long),
+                             cudaMemcpyDeviceToHost, stream));
+  CHECK_CUDA(cudaStreamSynchronize(stream));
 
   std::vector<unsigned long long> host_remv(col_blocks, 0ULL);
   int num_to_keep = 0;
   for (int i = 0; i < box_num_pre; i++) {
     int nblock = i / THREADS_PER_BLOCK_NMS;
     int inblock = i % THREADS_PER_BLOCK_NMS;
-    if (!(host_remv[nblock] & (1ULL << inblock))) { // 满足此要求说明和前面选中的所有box都不冲突
-      host_keep_data[num_to_keep++] = i;           // 把满足的box加入
-      for (int j = nblock; j < col_blocks; j++) { // 把和序号i的box，overlap超过阈值的都考虑上
-        host_remv[j] |= host_mask[static_cast<size_t>(i) * col_blocks + j];
+    if (!(host_remv[nblock] & (1ULL << inblock))) {
+      host_keep_data[num_to_keep++] = i;
+      for (int j = nblock; j < col_blocks; j++) {
+        host_remv[j] |= host_mask_[static_cast<size_t>(i) * col_blocks + j];
       }
     }
   }
 
-  if (cudaSuccess != cudaGetLastError()) printf("Error!\n");
   return num_to_keep;
 }

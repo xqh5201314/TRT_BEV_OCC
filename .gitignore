@@ -3,6 +3,7 @@ build/
 
 # Model weights & TensorRT engines
 *.engine
+*.manifest.json
 *.plan
 *.onnx
 *.calib

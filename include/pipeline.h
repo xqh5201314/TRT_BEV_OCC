@@ -27,7 +27,7 @@ struct PipelineStats {
 
 // Ping-Pong Double-Buffered Decode || GPU Inference Pipeline.
 // Overlaps multi-threaded JPEG decode (CPU / NVJPEG) of frame t+1 with
-// CUDA Graph GPU inference (Preprocess + TRT + Pack + Pinned D2H) of frame t.
+// CUDA Graph GPU inference (1f / 4D / Stereo / Det3D / OCC / Panoptic) of frame t.
 class DoubleBufferPipeline {
 public:
     DoubleBufferPipeline(BEVDet &bevdet,
@@ -38,20 +38,24 @@ public:
     ~DoubleBufferPipeline();
 
     using FrameProvider = std::function<const std::vector<std::vector<char>>& (int frame_idx)>;
+    using PoseProvider = std::function<TemporalPoseInfo (int frame_idx)>;
     using ResultHandler = std::function<void(int frame_idx, const uint8_t* occ_u8_host, size_t voxel_num)>;
+    using Det3DHandler = std::function<void(int frame_idx, const std::vector<Box>& boxes)>;
 
-    // Execute N frames serially (Decode -> GPU Graph) as an apples-to-apples baseline
     PipelineStats RunSerial(int num_frames,
                             const FrameProvider &provider,
-                            const ResultHandler &handler = nullptr);
+                            const ResultHandler &handler = nullptr,
+                            const PoseProvider &pose_provider = nullptr,
+                            const Det3DHandler &det_handler = nullptr);
 
-    // Execute N frames in double-buffered producer/consumer parallel mode
     PipelineStats RunPipelined(int num_frames,
                                const FrameProvider &provider,
-                               const ResultHandler &handler = nullptr);
+                               const ResultHandler &handler = nullptr,
+                               const PoseProvider &pose_provider = nullptr,
+                               const Det3DHandler &det_handler = nullptr);
 
-    // Access the last completed slot's pinned output buffer
     const uint8_t* GetLastOutput() const { return slots_[last_slot_].occ_u8_host; }
+    const std::vector<Box>& GetLastBoxes() const { return last_boxes_; }
 
 private:
     void DecodeIntoSlot(int slot, const std::vector<std::vector<char>> &imgs_data);
@@ -67,6 +71,7 @@ private:
     };
 
     BEVDet &bevdet_;
+    int device_id_ = 0;
     size_t img_n_;
     size_t img_w_;
     size_t img_h_;
@@ -76,6 +81,7 @@ private:
     DecodeBackend backend_;
     Slot slots_[2];
     int last_slot_ = 0;
+    std::vector<Box> last_boxes_;
 
 #ifdef __HAVE_NVJPEG__
     std::unique_ptr<nvjpegDecoder> nvdec_;

@@ -11,7 +11,7 @@
 // Lightweight persistent fixed-size parallel-for pool (zero per-frame thread creation)
 class FixedThreadPool {
 public:
-    explicit FixedThreadPool(size_t num_threads) : stop_(false), active_tasks_(0), gen_(0) {
+    explicit FixedThreadPool(size_t num_threads) : active_tasks_(0), gen_(0), stop_(false) {
         workers_.reserve(num_threads);
         for (size_t i = 0; i < num_threads; ++i) {
             workers_.emplace_back([this, i]() { worker_loop(i); });

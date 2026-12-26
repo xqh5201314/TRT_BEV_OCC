@@ -262,6 +262,11 @@ def fuse_occhead(in_path: str,
     graph.initializer.extend(kept_inits)
     graph.initializer.extend(new_inits)
 
+    # TensorRT 10+ strictly checks graph output dtype against plugin getOutputDataType() (INT32)
+    for out in graph.output:
+        if out.name == occ_out and out.type.HasField("tensor_type"):
+            out.type.tensor_type.elem_type = onnx.TensorProto.INT32
+
     onnx.save(model, out_path)
     act_names = {0: "Softplus", 1: "ReLU", 2: "SiLU", 3: "GELU"}
     print(f"Fused {len(removed_indices)} OccHead nodes -> TRT_FusedOccHead_0")

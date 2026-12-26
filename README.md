@@ -1,282 +1,169 @@
-# TRT_BEV_OCC — BEVDet & FlashOCC 统一 TensorRT C++/CUDA 高性能推理框架
+# TRT_BEV_OCC (v2.0) — BEVDet & FlashOCC 统一纯 C++17 / TensorRT 10.9 高性能推理框架
 
-> 由 `TRT_FlashOcc` 演进重构而成的统一 BEV 3D 检测 + 3D 语义/全景占据 TensorRT C++/CUDA 推理引擎（单套代码与插件同时支持 BEVDet / BEVDet4D / FlashOCC / BEVDetOCC / Panoptic-FlashOCC / Joint Det3D+OCC）。
-
-基于 TensorRT C++ / CUDA 构建的 **BEVDet（3D 目标检测）+ FlashOCC（3D 语义 / 全景占据网格）+ Joint Det3D+OCC（单引擎多任务）** 统一低延迟推理框架，涵盖：合并访存 FP16 零拷贝预处理、原生 FP16 `half2` 向量化 `TRTBEVPoolV2`（同时支持 2D BEV 4D 输出、3D Voxel 5D 输出与 SID/Linear 深度离散）、原生 FP16 任意帧数 `AlignBEV` / `GatherBEV`（支持 `[curr,adj]` 与 BEVStereo4D `[adj,curr]` 顺序）、**单引擎全融合双目代价体 `StereoCostVolume` CUDA 插件（零额外显存）**、**手写 Ampere PTX `m16n8k16` 全融合尾部 `TRT_FusedOccHead` 插件**、**INT8 混合精度量化（C++ PTQ Entropy2/MinMax + 敏感层自动 FP16 保护 & NVIDIA ModelOpt Explicit Q/DQ）**、原生 FP16/FP32 3D 检测头解码 + 旋转 3D IoU NMS、GPU 全景实例聚类 `PanopticPostprocessGPU`、2-Deep Event-Pipelined CUDA Graph 异步执行、GPU 端 `INT32→UINT8` 输出压缩与 Pinned Memory 异步 D2H、常驻线程池 + 16-MCU 对齐 ROI 裁剪 JPEG 解码、`BlockingSync` 零主机自旋，以及**乒乓双缓冲解码/推理并行流水线**。
+> 由 `TRT_FlashOcc` 全面演进重构的生产级 **纯 C++17 / CUDA 12.8 / TensorRT 10.9** 统一感知推理框架与共享库 SDK（`libtrt_bev_occ.so`）——单套运行时同时覆盖 **BEVDet / BEVDet4D / FlashOCC (M0–M3) / BEVDetOCC / Panoptic-FlashOCC / Joint Det3D+OCC**，内置**零 Python 纯 C++ 可视化渲染器**（仅依赖 `zlib`）与 **CTest 单元/算子数值对齐测试套件**。
 
 ---
 
-## 实测性能（RTX 3070 Laptop GPU，WSL2）
+## v2.0 生产级框架核心能力
+
+1. **原生 TensorRT 10.9 + CUDA 12.8 + 现代 CMake 工程化（`CMakeLists.txt`）**
+   - 全面迁移至 TensorRT 10.9 原生张量名 API（`enqueueV3`、`setTensorAddress`、`getNbIOTensors`、`getTensorIOMode`、`setInputShape`、`getProfileShape`）与 `TrtUniquePtr<T>` RAII 零泄漏管理。
+   - 现代 CMake ≥ 3.18 + C++17 / CUDA17，默认同时构建 **`sm_86;sm_87`**（RTX 30 系列 + Jetson Orin），可移植自动发现 `TENSORRT_ROOT`，导出共享库 **`libtrt_bev_occ.so`** 及 `install()` / `find_package(TRT_BEV_OCC)` 包配置。
+   - 构建期自动生成版本化引擎清单 **`<model>.engine.manifest.json`**（[include/engine_manifest.h](include/engine_manifest.h)），加载时校验 TensorRT 主次版本、CUDA 版本、GPU SM 架构及插件 ABI 版本，彻底杜绝跨环境静默错配。
+2. **干净 ABI 边界的 C++17 PIMPL SDK（[include/trt_bev_occ_sdk.h](include/trt_bev_occ_sdk.h) / [src/sdk_runtime.cpp](src/sdk_runtime.cpp)）**
+   - 公开头文件**零 `yaml-cpp`、零 `NvInfer.h`、零 `DataLoader` 泄露**；无 `exit()` 强退，全面采用 `Status` / `StatusOr<T>`（[include/status.h](include/status.h)）结构化错误返回与线程安全 `FrameworkLogger`。
+3. **实车传感器零拷贝 GPU 预处理（[include/preprocess.h](include/preprocess.h) / [src/preprocess.cu](src/preprocess.cu)）**
+   - 单核融合支持 **`NV12`**（GMSL / Orin `NvBufSurface` / V4L2）、**`UYVY`**（YUV422）、**`RGB/BGR/RGBA`**、`BGRPlanar`、每相机独立 `pitch` 步长对齐、相机掉线 **`valid_mask`** 安全清零、以及融合镜头去畸变重映射 **`undistort_lut_xy`**（1 个 kernel 完成去畸变 + 3-FMA `2×2 Bilinear` 缩放裁剪 + 归一化 + FP16 输出，快路径仅 **`0.055 ms`**）。
+4. **全异步流后处理 + 全架构 CUDA Graph + NVTX3（[src/postprocess.cu](src/postprocess.cu)、[src/iou3d_nms.cu](src/iou3d_nms.cu)、[src/bevdet.cpp](src/bevdet.cpp)、[src/pipeline.cpp](src/pipeline.cpp)）**
+   - 彻底消除 `Iou3dNmsCuda` 每帧 `cudaMalloc`/`cudaFree`/Pageable 拷贝，改用预分配显存 + Pinned 掩码缓冲 + `thrust::cuda::par.on(infer_stream)` 异步执行。
+   - **1f / 4D / 4D-Stereo / Det3D / OCC / Panoptic 全系列支持 CUDA Graph 与双缓冲流水线**，支持每帧真实 `PoseProvider`、跨车标定动态重算（`UpdateSceneCalibration`）与 `Det3DHandler`，并内置头文件级 **NVTX3**（[include/nvtx_utils.h](include/nvtx_utils.h)）供 Nsight Systems / `xprobe` 零开销剖析。
+5. **零 Python 纯 C++ 高清可视化引擎（[include/visualizer.h](include/visualizer.h) / [src/visualizer.cpp](src/visualizer.cpp)）**
+   - **不依赖 Python / OpenCV / matplotlib / Open3D**，仅用系统 `zlib` 无损编码 PNG，单帧渲染仅需 **~95–110 ms**：
+     - **Det3D 看板**：16:9 六路环视相机 + 精确 3D 框投影（含近平面裁剪）+ Top-14 检测统计表 + BEV 雷达视图（支持 LiDAR 点云着色、GT 虚线框、预测框朝向与速度矢量叠加）。
+     - **OCC / Panoptic 看板**：六路环视相机 + 2D BEV 语义/全景实例俯视图 + **带遮挡剔除与三面光照着色的 3D 等轴测体素场景**。
+6. **核心高性能 CUDA 插件与量化能力**
+   - 原生 FP16 `half2` 向量化 **`TRTBEVPoolV2`**（2D BEV 4D / 3D Voxel 5D / SID 与 Linear 深度）、任意帧数 **`AlignBEV` / `GatherBEV`**（兼容 `[curr,adj]` 与 `[adj,curr]`）、单引擎零额外显存 **`StereoCostVolume`**（`half2` SIMD + 位掩码压缩）、手写 Ampere PTX `m16n8k16` 全融合尾部 **`TRT_FusedOccHead`**、GPU 全景聚类 **`PanopticPostprocessGPU`**，以及 INT8 C++ PTQ（修复 `time_sequence.yaml` 多帧校准 + 敏感层自动 FP16 保护）与 NVIDIA ModelOpt Explicit Q/DQ。
+7. **离线自包含 CTest 单元与数值对齐测试套件（[tests/test_framework.cpp](tests/test_framework.cpp)）**
+   - 覆盖 `Status/Manifest`、`PreprocessGPU` 全格式（含 pitched NV12 / UYVY / `valid_mask` / `undistort_lut_xy` 与 CPU FP32 参考误差 `< 1e-4`）、`PostprocessGPU` 异步旋转 NMS、`PanopticPostprocessGPU`、TRT 10.9 插件注册表与纯 C++ 可视化；`ctest` **6/6 通过**且 `compute-sanitizer --tool memcheck` **0 errors**。
+
+---
+
+## 实测性能与精度（CUDA 12.8 + TensorRT 10.9.0.34，RTX 3070 Laptop 8 GB）
 
 ### 测试环境
-- **GPU**：NVIDIA GeForce RTX 3070 Laptop GPU（8 GB 显存，GA104 `sm_86`，40 SMs，满频 1455–1560 MHz，FP16-acc TensorCore 理论峰值 ~59.6 TFLOPS）
-- **软件环境**：WSL2 Ubuntu、CUDA 11.8、TensorRT 8.5.1.7、cuDNN 8、`yaml-cpp`、`Eigen3`、`libjpeg-turbo`、`nvjpeg`
-- **测试模型**：`flashocc-r50`（`M1: FO(BEVDetOCC)-R50`），6 路环视相机 `1600×900` → ROI 裁剪解码 `1600×596` → 模型输入 `6×3×256×704`（`FP16`），输出 `1×200×200×16`（18 类语义占据标签）
-- **精度与正确性校验**：
-  - 优化前后 `640,000` 个体素精确一致率：**99.8637%**（`639,128 / 640,000`，非空体素一致率 **99.7767%**；ROI 裁剪前后 **0 个体素差异**，100% 比特级无损）
-  - `compute-sanitizer --tool memcheck`（全链路并发流水线）：**0 errors**
-  - `compute-sanitizer --tool racecheck`（`fused_occhead_mma_v2_kernel` 共享内存竞态检查）：**0 hazards（0 errors, 0 warnings）**
+- **GPU**：NVIDIA GeForce RTX 3070 Laptop GPU（8 GB，GA104 `sm_86`，40 SMs）
+- **软件栈**：WSL2 Ubuntu、**CUDA 12.8.61**、**TensorRT 10.9.0.34**、`g++ 9.4.0`（C++17）、`CMake 3.27.9`、`yaml-cpp`、`Eigen3`、`libjpeg-turbo`、`nvJPEG`、`zlib`
+- **显存与并发安全**：`ctest` + `BEVDet-1f` + `BEVDet4D` + `FlashOCC-M2-4D-Stereo` + `Panoptic-FlashOCC-Tiny` 全部通过 `compute-sanitizer --tool memcheck`（**0 errors**）
 
-> **关于笔记本功耗降频与统计口径说明**：
-> 笔记本 RTX 3070 Laptop 在满血插电时可稳定在 **`P0 / 1410–1560 MHz / 95–115 W`**；持续高负载或限功耗模式下可能回落至 `P3 / 780 MHz / 50 W`。与原仓库表（仅测引擎执行，不含解码、预处理与 D2H 拷贝）不同，下表全部计入**解码、预处理与将预测结果拷回主机内存（D2H）的真实可用耗时**。
+### 1. 全模型家族 TensorRT 10.9.0.34 实测总表（均启用 2×2 Bilinear GPU 预处理）
 
-### 1. 端到端视频流吞吐对比（6× `1600×900` JPEG 解码 + GPU 预处理 + TRT 推理 + Pinned D2H）
+| 模型 / 精度 | 启动配置 | 输入分辨率 / 特性 | TRT10 引擎 | GPU `enqueueV3` | GPU `CUDA Graph` | 双缓冲端到端（含 6×1600×900 解码） |
+|---|---|---|---:|---:|---:|---:|
+| **BEVDet-R50 (1f, FP16)** | [bevdet.yaml](bevdet.yaml) | `256×704`, 1f, D=59, 10 类 3D 检测 | 89 MB | 9.09 ms (110.0 FPS) | **8.40 ms (119.1 FPS)** | **9.84 ms (101.7 FPS)**（1.51× 加速） |
+| **BEVDet4D-R50 (2f, FP16)** | [bevdet_4d.yaml](bevdet_4d.yaml) | `256×704`, 2f 时序 (`AlignBEV`+`GatherBEV`) | 105 MB | 9.62 ms (104.0 FPS) | **9.43 ms (106.1 FPS)** | **10.83 ms (92.3 FPS)**（1.40× 加速） |
+| **M0: FlashOCC-R50-M0 (FP16)** | [flashocc_m0.yaml](flashocc_m0.yaml) | `256×704`, 1f, D=44, `TRT_FusedOccHead` | 81 MB | 8.97 ms (111.5 FPS) | **8.78 ms (113.9 FPS)** | **9.63 ms (103.9 FPS)**（81f 均值 **120.5 FPS**） |
+| **M0: FlashOCC-R50-M0 (INT8 Q/DQ)** | `engine/ckpt_m0_qdq_int8.engine` | ModelOpt Explicit Q/DQ + ConvBN Fold | 49 MB | 7.64 ms (130.9 FPS) | **7.45 ms (134.3 FPS)** | **7.71 ms (129.8 FPS)**（1.65×，85.5% 重叠） |
+| **M1: FlashOCC-R50 (FP16)** | [flashocc.yaml](flashocc.yaml) | `256×704`, 1f, D=88, `TRT_FusedOccHead` | 90 MB | 12.63 ms (79.2 FPS) | **12.56 ms (79.6 FPS)** | **14.62 ms (68.4 FPS)**（1.25× 加速） |
+| **Panoptic-FlashOCC-Tiny (FP16)** | [panoptic_flashocc_tiny.yaml](panoptic_flashocc_tiny.yaml) | `256×704`, BEVDepth ASPP+SE + 全景聚类 (20 实例) | 94 MB | 12.37 ms (80.8 FPS) | **10.27 ms (97.3 FPS)** | **10.86 ms (92.1 FPS)**（1.52×，82.0% 重叠） |
+| **M2: FlashOCC-R50-4D-Stereo (FP16)** | [flashocc_m2_4d_stereo.yaml](flashocc_m2_4d_stereo.yaml) | `256×704`, 2f + `StereoCostVolume`, D=88 SID | 118 MB | 22.25 ms (45.0 FPS) | **20.54 ms (48.7 FPS)** | **20.34 ms (49.2 FPS)**（81f 均值 **54.8 FPS**） |
+| **M3: FlashOCC-SwinB-4D-Stereo (FP16)** | [flashocc_m3_4d_stereo.yaml](flashocc_m3_4d_stereo.yaml) | `512×1408`, Swin-B 145M, 2f + Stereo | **320 MB** | 231.4 ms (min 176.4 ms) | — | 8 GB 显存单引擎稳定运行（较 TRT8 体积 -35%） |
 
-| 演进阶段 / 运行模式 | 平均单帧耗时 | 端到端吞吐 | 解码 / GPU 拆解 | 相对初始基线 |
-|---|---:|---:|---|---:|
-| **原始未优化项目（串行 `decode_cpu` + 原 FP32 输入 TRT + Pageable D2H）** | ~93 – 109 ms | ~9.2 – 10.8 FPS | `~39–55 ms + ~54 ms` | 1.00× |
-| **一轮优化 + 串行（`CPU Decode` → `CUDA Graph`）**（P0 满频） | 22.18 ms | 45.09 FPS | `7.49 ms + 14.68 ms` | ~4.2× |
-| **一轮优化 + 双缓冲初版（`CPU Decode` ∥ `CUDA Graph`）**（P0 满频） | 14.97 – 17.15 ms | 58.30 – 66.79 FPS | 解码完全隐藏 | ~6.0× |
-| **最终版串行（ROI 304 + `BlockingSync` + `CPU Decode`）**（P0 满频） | 19.65 ms | 50.88 FPS | `5.85 ms + 13.80 ms` | ~4.8× |
-| **最终版串行（ROI 304 + `BlockingSync` + `NVJPEG`）**（P0 满频） | 18.58 ms | 53.83 FPS | `4.81 ms + 13.76 ms` | ~5.1× |
-| **二轮优化双缓冲（ROI 304 + 2-Deep Lookahead Graph + `NVJPEG`）**（P0 满频） | 14.39 ms | 69.48 FPS | 解码完全隐藏 | ~6.5× |
-| **二轮优化双缓冲（ROI 304 + 2-Deep Lookahead Graph + `CPU Decode`）**（P0 满频） | 14.24 ms | 70.21 FPS | 逼近 13.75 ms 纯 GPU 下限 | ~6.6× |
-| **最终版串行（+ `TRT_FusedOccHead` + `CPU Decode`）**（P0 满频） | 17.75 ms | 56.34 FPS | `5.74 ms + 12.01 ms` | ~5.3× |
-| **最终版串行（+ `TRT_FusedOccHead` + `NVJPEG`）**（P0 满频） | 17.21 ms | 58.11 FPS | `5.18 ms + 12.03 ms` | ~5.4× |
-| **最终版双缓冲（M1 + `TRT_FusedOccHead` + `NVJPEG`）**（P0 满频） | 12.47 ms | 80.17 FPS | 解码完全隐藏 | ~7.5× |
-| **最终版双缓冲（M1 + `TRT_FusedOccHead` + `CPU Decode`）**（P0 满频） | **12.40 ms** | **80.64 FPS** | **逼近 12.12 ms（82.5 FPS）纯 GPU Graph 下限** | **~7.5×** |
-| **M0 双缓冲（`flashocc-r50-M0`, 44 深度层 + `TRT_FusedOccHead` + `CPU Decode`）**（P0 满频） | **9.86 ms** | **101.46 FPS** | **纯 GPU Graph 9.54 ms（104.9 FPS），`OccHead` 仅 0.237 ms** | **~9.5×** |
+> 注：TensorRT 10.9 + 4D/Stereo CUDA Graph + 异步流后处理相比早期 TRT 8.5 带来显著提升：`FlashOCC-M2-4D-Stereo` 81 帧真实驾驶序列均值从 `23.02 ms (43.4 FPS)` 提升至 **`18.23 ms (54.8 FPS, +26.3%)`**，`M0 Q/DQ INT8` 双缓冲吞吐从 `111.4 FPS` 提升至 **`129.8 FPS (+16.5%)`**，`M3 Swin-B` 引擎体积从 `490 MB` 降至 **`320 MB`**。
 
-### 2. `xprobe` 深度剖析指标（CUPTI Per-Kernel / Memcpy / Whole-Graph / `--triage`）
+### 2. 官方 nuScenes `v1.0-mini / mini_val`（81 帧未见真实运动序列）Ground-Truth 精度验证
 
-| 维度 / 指标 | 优化前（基线 / 双缓冲初版） | 优化后（最终版） | 变化说明 |
-|---|---:|---:|---|
-| **纯 GPU CUDA Graph 回放（`--bench`, P0 满频）** | `13.71 – 13.75 ms`（融合前） | **`12.119 ms`**（`min 11.958 ms` / **82.5 FPS**） | 融合 OccHead 再降 ~1.6 – 1.9 ms |
-| **OccHead 尾部 21 节点（`Transpose→MLP1→Softplus→MLP2→ArgMax`）** | `3,693.8 µs` @ P3 / `~1.95 ms` @ P0（6 算子, 14.7%） | **`1,129.5 µs` @ P3 / `0.572 ms` @ P0**（单插件, **4.7%**） | **3.27× 提速（-69.4%）**，~38.95 TFLOPS，2 blk/SM，`STACK=0` |
-| **GPU 预处理（`preprocess_kernel_coalesced<__half>`）** | `min 0.167 ms`（含 12.97 MB D2D） | **`~28 µs` @ P0** (`51.9 µs` @ P3, Occ **1.00**) | 零 D2D 拷贝，2.26×+ 提速 |
-| **`TRTBEVPoolV2` 自定义插件（`half2` 向量化）** | `0.362 ms`（FP32, `-O0`） | **`~55 µs` @ P0** (`101.0 µs` @ P3, Occ **1.00**) | 原生 FP16，3.0× 提速 |
-| **TRT `Conv_0 + Relu_1` / 全网 Reformat 合计** | `3.302 ms` / `0.801 ms` | **`0.324 ms` / `0.086 ms`**（占全网 0.7%） | 零 Reformat 直连 `TRT_FusedOccHead`（`kHWC8`） |
-| **后处理 D2H（`200×200×16` 拷回 CPU）** | `2.648 ms`（2.56 MB Pageable） | **`0.088 ms` + `9.6 µs` Pack**（0.64 MB Pinned） | 数据量 -75%，实测 `7.27 GB/s` |
-| **单帧 `HtoD` 拷贝量 / 耗时（ROI 304 裁剪前后）** | `25.92 MB` / `3.644 ms` | **`17.16 MB` / `2.232 ms`** | 数据量 **-33.8%**，总传输耗时 **-44.5%** |
-| **`stream 48` 帧间同步气泡（`DtoH → preprocess`）** | `1.035 / 0.778 / 0.777 ms` | **`0.523 / 0.488 / 0.473 ms`** | 气泡减半（**-49.5%**），稳态 GPU Busy **97.74%** |
-| **`xprobe --triage` 主机 CPU 状态** | Rank 1 告警：`CPU_HOTSPOT`（主线程 100% 自旋） | **告警彻底消除**（仅 `GPU_KERNEL_DOMINANT 98%`） | 释放 1 个完整满载 CPU 核心 |
-| **前 6 大热点卷积硬件屋顶占比** | 占总算力 47% | **49.3 – 53.9 TFLOPS（83% – 90% 理论峰值）** | 全网 `local_memory = 0`，已逼近 FP16 物理极限 |
+使用官方 `nuscenes-devkit`（`detection_cvpr_2019`）与物理 LiDAR + 2,320 个可见 GT 3D 框（`lidar_pts ≥ 5`）评测：
 
-### 3. 真实 Checkpoint 单引擎实测总表（RTX 3070 Laptop 8 GB，FP16 & INT8，对比 PyTorch FP32 真值）
-
-所有已下载 `.pth` 权重均通过零 MMCV 独立导出脚本 [`tools/export_ckpt_standalone.py`](tools/export_ckpt_standalone.py)（`strict=True` 0 缺失/0 多余权重）导出为**单引擎** ONNX + `TRT_FusedOccHead`，并在 `sample0` 上与 PyTorch FP32 逐体素（640,000 体素）对齐验证，全链路 `compute-sanitizer --tool memcheck` 均为 **0 errors**：
-
-| 模型 / 精度 | 启动配置 | 输入分辨率 / 特性 | 引擎大小 | 对比 PyTorch FP32 精度（一致率 / mIoU） | GPU 稳态延迟 / 吞吐 |
-|---|---|---|---:|---|---:|
-| **M0: FlashOCC-R50-M0 (FP16)** | [flashocc_m0.yaml](flashocc_m0.yaml) | `256×704`, 1f, D=44 Linear | 78 MB | **98.57%**（非空 97.54% / mIoU **93.36%**） | **8.60 ms (116.3 FPS)**（双缓冲 101.5 FPS） |
-| **M0: FlashOCC-R50-M0 (INT8 PTQ)** | `engine/ckpt_m0_int8.engine` | Entropy2 + 敏感层 FP16（单帧校准） | 46 MB | **87.23%**（非空 78.10% / mIoU 52.17%） | **6.00 ms (166.8 FPS, 1.43×)**（双缓冲 137.5 FPS） |
-| **M0: FlashOCC-R50-M0 (INT8 Q/DQ)** | `engine/ckpt_m0_qdq_int8.engine` | ModelOpt Explicit Q/DQ + ConvBN Fold | 47 MB | **81.86%**（12/12 类全检出 / mIoU 55.25%） | **7.51 ms (133.3 FPS)**（双缓冲 111.4 FPS） |
-| **M1: FlashOCC-R50 (FP16)** | [flashocc.yaml](flashocc.yaml) | `256×704`, 1f, D=88 Linear | 87 MB | **99.86%**（vs 未融合 TRT FP16） | **12.12 ms (82.5 FPS)**（双缓冲 80.6 FPS） |
-| **Panoptic-FlashOCC-R50-Tiny (FP16)** | [panoptic_flashocc_tiny.yaml](panoptic_flashocc_tiny.yaml) | `256×704`, BEVDepth ASPP+SE + 全景聚类 | 90 MB | **99.84%**（非空 96.09% / mIoU **93.63%**，20 实例） | **11.01 ms (90.8 FPS)** |
-| **Panoptic-FlashOCC-R50-Tiny (INT8 PTQ)** | `engine/panoptic_r50_tiny_int8.engine` | Entropy2 + 敏感层 FP16 | 57 MB | **98.26%**（mIoU 63.69%，16 实例） | **7.65 ms (min 7.29 ms, ~1.45×)** |
-| **M2: FlashOCC-R50-4D-Stereo (FP16)** | [flashocc_m2_4d_stereo.yaml](flashocc_m2_4d_stereo.yaml) | `256×704`, 2f + Stereo, D=88 **SID** | 115 MB | Frame0 **98.46%** / Frame1 **98.44%**（mIoU **93.76%**） | **19.74 ms (50.7 FPS)**（CUDA Graph，优化前 27.33 ms / 36.6 FPS） |
-| **M3: FlashOCC-SwinB-4D-Stereo (FP16)** | [flashocc_m3_4d_stereo.yaml](flashocc_m3_4d_stereo.yaml) | `512×1408`, Swin-B 145M, 2f + Stereo, D=88 Linear | 490 MB | Frame0 **98.24%** / Frame1 **98.23%**（mIoU **91.91%**） | **370.6 ms**（冷态单帧） / **429.6 ms min**（1.49 TFLOPs） |
-| **BEVDet-R50 (1f, FP16)** | [bevdet.yaml](bevdet.yaml) | `256×704`, 1f, D=59, `128×128` 10 类 3D 检测 (`bilinear`) | 87 MB | `mini_val` 官方 **mAP 0.2990 / NDS 0.3553**（超 PyTorch PIL 0.2957） | **8.57 ms (116.7 FPS)**（Graph；双缓冲 **103.2 FPS**） |
-| **BEVDet4D-R50 (2f, FP16)** | [bevdet_4d.yaml](bevdet_4d.yaml) | `256×704`, 2f 时序 (`AlignBEV`+`GatherBEV`), D=59 (`bilinear`) | 102 MB | `mini_val` 官方 **mAP 0.2978 / NDS 0.3768**（超 PyTorch PIL 0.2968） | **9.57 ms (104.5 FPS)**（Graph；81 帧均值 **94.9 FPS**） |
-
-### 4. 官方 nuScenes `v1.0-mini / mini_val`（81 帧未见真实运动场景）Ground-Truth 评测
-
-通过 [tools/prepare_nuscenes_infos.py](tools/prepare_nuscenes_infos.py) + `./build/bevdemo --eval-dataset`（支持跨车标定自动重算）+ 官方 `nuscenes-devkit`（[tools/eval_nuscenes_official.py](tools/eval_nuscenes_official.py)，`detection_cvpr_2019`）在 `mini_val`（`scene-0103` `n008` + `scene-0916` `n015`，共 81 帧真实运动序列）上实测：
-
-| 模型 | 推理后端 / 预处理 | 官方 mAP ↑ | 官方 NDS ↑ | mATE ↓ | mAOE ↓ | mAVE ↓ | Car AP | Cone AP | 81 帧平均推理 |
+| 模型 | 后端 / 预处理 | 官方 mAP ↑ | 官方 NDS ↑ | mATE ↓ | mAOE ↓ | mAVE ↓ | Car AP | Cone AP | 81 帧平均推理 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **BEVDet-R50 (1f)** | TRT FP16 (Nearest) | 0.2844 | 0.3456 | 0.7511 m | 0.7334 | 0.7269 | 0.567 | 0.584 | 13.55 ms (73.8 FPS) |
-| **BEVDet-R50 (1f)** | **TRT FP16 (2×2 Bilinear)** | **0.2990 (+1.46)** | **0.3553 (+0.97)** | **0.7309 m** | 0.7327 | 0.7257 | **0.578** | **0.611** | **9.07 ms (110.3 FPS)** |
+| **BEVDet-R50 (1f)** | **TRT 10.9 FP16 (2×2 Bilinear)** | **0.2992** | **0.3552** | **0.7308 m** | 0.7326 | 0.7280 | **0.578** | **0.611** | **10.35 ms (96.6 FPS)** |
 | **BEVDet-R50 (1f)** | *PyTorch FP32 (官方 PIL)* | *0.2957* | *0.3548* | *0.7433 m* | *0.7323* | *0.6907* | *0.580* | *0.578* | — |
-| **BEVDet4D-R50 (2f)** | TRT FP16 (Nearest) | 0.2855 | 0.3685 | 0.7934 m | 0.6794 | 0.5108 | 0.588 | 0.557 | 10.52 ms (95.1 FPS) |
-| **BEVDet4D-R50 (2f)** | **TRT FP16 (2×2 Bilinear)** | **0.2978 (+1.23)** | **0.3768 (+0.83)** | **0.7768 m** | **0.6749** | **0.5094** | **0.597** | **0.635** | **10.53 ms (94.9 FPS)** |
+| **BEVDet4D-R50 (2f)** | **TRT 10.9 FP16 (2×2 Bilinear)** | **0.2976** | **0.3765** | 0.7787 m | **0.6754** | **0.5095** | **0.597** | **0.633** | **11.59 ms (86.3 FPS)** |
 | **BEVDet4D-R50 (2f)** | *PyTorch FP32 (官方 PIL)* | *0.2968* | *0.3785* | *0.7655 m* | *0.6640* | *0.5150* | *0.592* | *0.608* | — |
 
-- 同 81 帧真实 LiDAR 点云与 2,320 个可见 GT 3D 框（`lidar_pts ≥ 5`）上的 FlashOCC 双线性评测：**M0** 语义命中 **90.5%**（`8.58 ms / 116.6 FPS`）、**M1** **85.5%**（`12.03 ms / 83.2 FPS`）、**Panoptic-Tiny** **86.3%**（`11.10 ms / 90.1 FPS`）、**M2 4D-Stereo** LiDAR ±1 体素召回 **92.9%** / 语义命中 **89.8%**（`23.02 ms / 43.4 FPS`）、**M3 SwinB 4D-Stereo** LiDAR ±1 体素召回 **95.5%** / 语义命中 **89.9%**。
-
-> **关键对齐细节说明**：
-> - `M2 (flashocc-r50-4d-stereo-256x704.pth)` 训练使用 **`sid: true`**（对数深度间隔），而 `M3 (flashocc-stbase-4d-stereo-512x1408.pth)` 训练使用 **`sid: false`**（均匀深度间隔），且两者均遵循 BEVStereo4D 的 **`[adj, curr]`** 时序拼接顺序（通过 `GatherBEV` 插件属性 `curr_first=0` 自动适配，同时保持原有 BEVDet4D `curr_first=1` 向后兼容）。
-> - `StereoCostVolume` 自定义 CUDA 插件（[src/stereo_cost_volume_plugin.cu](src/stereo_cost_volume_plugin.cu)）采用 **32×32 无 bank conflict 双路 `NCHW→NHWC` 转置 + 32-lane 并行有理极线投影 + `__ballot_sync/__ffs/__clz` 位掩码压缩 + 四角 `__half2` 寄存器缓存与 1 像素邻域移位复用 + 原生 Ampere `HFMA2/HSUB2/HABS2` SIMD + 8 像素合并写回**（0 寄存器溢出，`memcheck` 0 errors，`racecheck` 0 hazards）：
->   - 实测独立算子在 M2 上提速 **2.61×–2.70×（真实城市/高速运动 `10.76→4.13 ms` / `10.29→3.81 ms`）**、静止/低速提速 **11.07×（`10.31→0.93 ms`）**，M3 高速运动提速 **2.16×（`26.69→12.38 ms`）**；端到端 M2 稳态 GPU 流水线由 **27.33 ms（36.6 FPS）→ 19.74 ms（50.7 FPS）**，且使 145M 参数的 `M3 (512×1408)` 也能在 **8 GB 显存**笔记本 GPU 上以**单引擎**稳定构建与运行。
-> - INT8 PTQ 当前示例仅使用 `sample0` 单帧校准；接入 nuScenes `data_infos` 64–256 帧（`--calib-data data/nuscenes/data_infos --calib-samples 128`）可进一步显著提升 INT8 精度。
+- **81 帧 FlashOCC 物理 LiDAR 与 GT 3D 框召回（TRT 10.9 FP16）**：
+  - **FlashOCC-M0**：LiDAR 精确命中 **74.1%**（±1 体素 **83.9%**），GT 框几何命中 **98.6%** / 语义命中 **90.5%**（`8.30 ms / 120.5 FPS`）
+  - **FlashOCC-M2-4D-Stereo**：LiDAR 精确命中 **83.2%**（±1 体素 **92.9%**，地上目标 ±1 体素 **88.1%**），GT 框几何命中 **99.1%** / 语义命中 **89.8%**（`18.23 ms / 54.8 FPS`）
 
 ---
 
-## 核心优化内容
+## 编译、测试与快速上手（CUDA 12.8 + TensorRT 10.9）
 
-1. **编译目标修复与优化（`CMakeLists.txt`）**
-   - 将 NVCC 编译架构从写死的 `sm_70` 修正为 `sm_86`（同时生成 `compute_86` PTX），解决 Ampere 显卡上自定义 CUDA kernel 静默报 `cudaErrorNoKernelImageForDevice` 的问题；编译选项改为 `-O3 --use_fast_math -Xptxas -O3`。
-2. **合并访存零拷贝 FP16 双线性预处理（`src/preprocess.cu`、`src/bevdet.cpp`）**
-   - 重写线程映射实现 100% 合并写与 L1/L2 局部性，新增 **3-FMA 融合 `2×2 Bilinear`（`align_corners=False`）** CUDA 内核（默认开启，支持 YAML `sampling: bilinear | nearest` 切换），实测仅 **`0.055 ms`**（较最近邻仅增 `17 µs`），在 nuScenes `mini_val` 上为 BEVDet / BEVDet4D 直接挽回 **`+1.46 / +1.23 mAP`** 与 **`+0.97 / +0.83 NDS`**；直接输出 `FP16` 写入 TensorRT 输入显存并支持 `src_y_offset` ROI 裁剪解码与跨场景相机标定动态更新。
-3. **原生 FP16 向量化 `TRTBEVPoolV2` 插件（`src/bevpoolv2_plugin.cu`、`src/bevpoolv2_plugin.cpp`）**
-   - 新增 `DataType::kHALF` 支持与 `half2` 向量化（`c=64` 时 1 个 warp 处理 1 个完整 BEV pillar，128B 合并读写 + FP32 累加），并用 `cudaMemsetAsync(..., stream)` 替代原缺流清零 kernel。
-4. **TensorRT 引擎重构（`tools/export_engine.cpp`）**
-   - 将输入 `img` 直接设为 `DataType::kHALF`、开启 `BuilderFlag::kDIRECT_IO` 并校准 `opt_shapes`（`ranks=305000`、`intervals=22000`），升级 `Conv_0` 至 Ampere TensorCore 并消除 `MaxPool_2` Reformat。
-5. **后处理压缩与 Pinned D2H（`src/preprocess.cu`、`src/bevdet.cpp`、`src/debug.cpp`）**
-   - 新增向量化 `int4 → uchar4` 打包 kernel（`2.56 MB → 0.64 MB`）+ `cudaMallocHost` 锁页异步 D2H；修复 `SavePtrTxt`/`ReadPtrTxt` 空指针崩溃与内存泄漏并加 1 MB 写缓冲。
-6. **常驻线程池 + 16-MCU 对齐 ROI 裁剪解码（`include/thread_pool.h`、`src/cpu_jpegdecoder.cpp`、`src/nvjpegdecoder.cpp`）**
-   - `FixedThreadPool` 消除每帧线程创建开销；`nvjpegDecoder` 零拷贝直写 `imgs_dev`（删 18 次 `cudaMemcpy2D`）。
-   - `BEVDet::GetSafeCropTop()` 自动对齐 `floor(offset_h)` 至 16 行 JPEG MCU 边界（`304` 行），分别通过 `jpeg_skip_scanlines(304)` 与 `nvjpegDecodeParamsSetROI(0, 304, 1600, 596)` 跳过上方 33.8% 无效像素，大幅削减解码耗时、PCIe 拷贝量与显存占用。
-7. **2-Deep Event-Pipelined 双缓冲流水线 + `BlockingSync` + WDDM Flush（`include/pipeline.h`、`src/pipeline.cpp`、`demo_bevdet.cpp`）**
-   - 启用 `cudaDeviceScheduleBlockingSync` 消除 `cuStreamSynchronize` 占满 1 核 CPU 自旋。
-   - 双槽位独立输入显存、双预捕获 CUDA Graph 与双 Pinned 输出缓冲，采用 2-Deep Lookahead 提前发射下一帧 Graph 并配合 `cudaStreamQuery(infer_stream)` 强制 WSL2 WDDM 立即刷新命令缓冲，将稳态 GPU Busy 推升至 **97.74%**。
-8. **Ampere PTX `m16n8k16` 全融合尾部插件 `TRT_FusedOccHead`（`tools/fuse_occhead_onnx.py`、`include/occhead_plugin.h`、`src/occhead_plugin.cpp`、`src/occhead_plugin.cu`）**
-   - 通过 ONNX 图手术将尾部 `Transpose_196 → MatMul_206 → Add_207 → Softplus_208 → MatMul_209 → Add_210 → Reshape_215 → ArgMax_216` 共 21 个节点合并为单个插件节点，消除 ~276 MB/帧中间 HBM 读写；输入直连 `Conv_194` 的 `kHWC8` 格式（零 Reformat），输出端按 `[0,3,2,1]` 坐标散写直接吸收 `Transpose_196`。
-   - 内核采用 `BM=64`（256 线程）、寄存器持久化累加 `Y_acc[2][9]`（36 寄存器/线程，精确切分 288 列零填充）+ K 分块流式 `H1_p[64,128]`、原生 `mma.sync.aligned.m16n8k16.f16` + `ldmatrix.x4/.x2` + 无 bank conflict 的 XOR Swizzle、寄存器内融合稳定 Softplus（`max(x,0)+__logf(1+__expf(-|x|))`）及 Stage 2 三级 `cp.async.cg` 流水线，仅占 **44 KB SMEM（2 blocks/SM = 16 warps/SM）**、`REG=126 / STACK=0 / LOCAL=0`，同频提速 **3.27×**（P0 单层 **0.572 ms**，全网卷积占比升至 **90.2%**）。
-
----
-
-## 统一多任务与多模型家族支持（BEVDet + FlashOCC 全系列）
-
-本仓库通过统一的 **YAML 配置驱动架构**、**PyTorch→ONNX 统一导出器**、**配置驱动 TRT 引擎构建器** 与 **C++/CUDA 运行时**，同时支持纯视觉 3D 目标检测（BEVDet 系列）、3D 语义/全景占据（Yzichen/FlashOCC 全系列）以及单引擎 Joint Det3D+OCC 多任务推理：
-
-### 1. 3D 目标检测（BEVDet 系列）与多任务联合（Det3D + OCC）
-
-| 模型家族 | 对应配置模板 | 关键特性与已打通能力 | 验证状态 |
-|---|---|---|---|
-| **BEVDet (1f, 6-task)** | [cfgs/bevdet.yaml](cfgs/bevdet.yaml) | 36 路检测头（`reg_0..heatmap_5`）、混合标量/列表 `nms_rescale_factor`、每 task 独立 `nms_thr`、旋转 3D IoU NMS、CUDA Graph + 双缓冲流水线 | 端到端导出/解码/NMS 去重/`--bench`/`--pipeline`/`memcheck 0 errors` |
-| **BEVDet-R50 / OH (1f, 1-task)** | [cfgs/bevdet-oh.yaml](cfgs/bevdet-oh.yaml) / [bevdet.yaml](bevdet.yaml) | 原生 **FP16/FP32** 检测头自动适配、动态检测头步长/分辨率自动推导、单引擎 10 类 CenterHead | **真实权重 (`bevdet-r50-cbgs.pth`) 实测 117.7 FPS (Graph) / 101.9 FPS (双缓冲)，PyTorch 100% 框对齐，`memcheck 0`** |
-| **BEVDet4D-R50 (2f)** | [cfgs/bevdet_4d.yaml](cfgs/bevdet_4d.yaml) / [bevdet_4d.yaml](bevdet_4d.yaml) | `adj_num=1` 原生 FP16 `AlignBEV` + `GatherBEV (curr_first=1)` + `adjFrame` 历史帧 BEV 对齐融合 | **真实权重 (`bevdet-r50-4d-cbgs.pth`) 实测 105.1 FPS (Graph)，PyTorch 100% 框对齐，`memcheck 0`** |
-| **BEVDet4D-Longterm (9f + BEVDepth)** | [cfgs/bevdet_lt_depth.yaml](cfgs/bevdet_lt_depth.yaml) | `adj_num=8` 长期多帧 BEV 融合 + 相机内外参 `cam_params` 深度估计注入 | 3 帧时序推理 + `memcheck 0 errors` |
-| **Joint BEVDet + FlashOCC (单引擎多任务)** | [cfgs/bevdet_occ_joint.yaml](cfgs/bevdet_occ_joint.yaml) | 共享骨干/BEV 编码器，单引擎同时输出 `reg_0..heatmap_0`（3D 框）+ 融合 `TRT_FusedOccHead`（`cls_occ_label` 640k 体素） | 3D 框 + 640k 体素双输出验证 + `--bench`/`--pipeline`/`memcheck 0` + 叠加可视化 |
-
-### 2. 3D 语义 / 全景占据网格（Yzichen/FlashOCC 全系列）
-
-| 模型家族 | 对应配置模板 | 关键特性与已打通插件 | 验证状态 |
-|---|---|---|---|
-| **M0: FlashOCC-R50-M0** (1f) | [cfgs/flashocc_m0.yaml](cfgs/flashocc_m0.yaml) / [flashocc_m0.yaml](flashocc_m0.yaml) | 44 深度层，`TRT_FusedOccHead` `<128,256>` PTX 快速路径（**0.237 ms**） | 真实 ONNX 实测 **101.46 FPS**（Graph **104.9 FPS**），`memcheck 0 errors` |
-| **M1: FlashOCC-R50** (1f) | [cfgs/flashocc.yaml](cfgs/flashocc.yaml) / [flashocc.yaml](flashocc.yaml) | 88 深度层，`TRT_FusedOccHead` `<256,512>` PTX 快速路径（**0.572 ms**） | 真实 ONNX 实测 **80.64 FPS**（匹配率 **99.8637%**），`memcheck/racecheck 0` |
-| **FlashOCC-R50-4D** (2f) | [cfgs/flashocc_4d.yaml](cfgs/flashocc_4d.yaml) | `adj_num=1` 原生 FP16 `AlignBEV` + `GatherBEV` + `adjFrame` 时序缓存 | 3 帧多架构端到端导出/推理 + `memcheck 0 errors` |
-| **FlashOCC-4D-Longterm** (9f) | [cfgs/flashocc_4d_longterm.yaml](cfgs/flashocc_4d_longterm.yaml) | `adj_num=8` 长期多帧 BEV 对齐融合（支持任意 `adj_num`） | 3 帧多架构端到端导出/推理通过 |
-| **M2: FlashOCC-R50-4D-Stereo** (2f) | [cfgs/flashocc_4d_stereo.yaml](cfgs/flashocc_4d_stereo.yaml) / [flashocc_m2_4d_stereo.yaml](flashocc_m2_4d_stereo.yaml) | 4D BEV (`[adj,curr]`) + 优化版 `StereoCostVolume` (`half2` SIMD + 位掩码压缩) + `sid: true` + `TRT_FusedOccHead` | 真实权重实测 **50.7 FPS (19.74 ms)**，PyTorch FP32 对齐 **98.44%**（mIoU 93.76%），`memcheck/racecheck 0` |
-| **M3: FlashOCC-SwinB-4D-Stereo** | [cfgs/flashocc_stbase_4d_stereo_512x1408.yaml](cfgs/flashocc_stbase_4d_stereo_512x1408.yaml) / [flashocc_m3_4d_stereo.yaml](flashocc_m3_4d_stereo.yaml) | 高分 `512×1408` Swin-Base 145M + `StereoCostVolume` + `sid: false` + 8 GB 单引擎构建 | 真实权重实测 PyTorch FP32 对齐 **98.23%**（mIoU 91.91%），`memcheck 0` |
-| **BEVDetOCC (1f)** (R50, `256×704`, mIoU 31.60) | [cfgs/bevdet_occ_3d.yaml](cfgs/bevdet_occ_3d.yaml) | `TRTBEVPoolV2` 5D 输出 `[1, Z, H, W, C]`（`output_z=16`）+ 3D 卷积头 | 端到端导出/推理 + `memcheck 0 errors` |
-| **BEVDetOCC-4D-Stereo (2f)** (R50, `256×704`, mIoU 36.1) | [cfgs/bevdet_occ_r50_4d_stereo.yaml](cfgs/bevdet_occ_r50_4d_stereo.yaml) | 5D `TRTBEVPoolV2` (`output_z=16`) + `C*Z` 展平 `AlignBEV/GatherBEV` + Stereo | 3 帧端到端导出/推理 + `memcheck 0 errors` |
-| **BEVDetOCC-4D-Stereo (2f)** (Swin-B, `512×1408`, mIoU 42.0) | [cfgs/bevdet_occ_stbase_4d_stereo_512x1408.yaml](cfgs/bevdet_occ_stbase_4d_stereo_512x1408.yaml) | 高分 `512×1408` + 5D 3D 体素 + 4D 时序 + Stereo | 配置驱动导出与运行链路打通 |
-| **Panoptic-FlashOCC** | [cfgs/panoptic_flashocc_r50_tiny.yaml](cfgs/panoptic_flashocc_r50_tiny.yaml) / [panoptic_flashocc_tiny.yaml](panoptic_flashocc_tiny.yaml) | BEVDepth ASPP+SE + 语义占据 + `PanopticPostprocessGPU`（中心 NMS + 体素实例聚类） | 真实权重实测 **90.8 FPS (FP16)** / **~130 FPS (INT8)**，PyTorch FP32 对齐 **99.84%**，20 实例，`memcheck 0` |
-| **任意自定义 OccHead 维度** | 任意 YAML | `TRT_FusedOccHead` 通用 FP16 Fallback（任意 `in_dim / hidden_dim / Dz / C / ReLU / SiLU / GELU`） | `96→192→8×17 ReLU` 对比未融合 TRT 匹配率 **99.9991%** |
-
-### 统一模型导出、构建与可视化流程
+### 1. 环境配置与编译
 ```bash
-# 1) 从 BEVDet / FlashOCC 仓库统一导出 ONNX（--task 支持 auto / det / occ / det+occ，--arch 自动识别 1f/3d/4d/stereo/panoptic）
-python3 tools/export_flashocc_onnx.py \
-    --repo /path/to/BEVDet_or_FlashOCC \
-    --config /path/to/config.py \
-    --checkpoint /path/to/ckpt.pth \
-    --task auto --arch auto \
-    --out-onnx onnx_for_c_trt/custom/model.onnx \
-    --out-cfg cfgs/custom.yaml \
-    --fuse-occhead
-
-# 2) （或对已有 OCC ONNX）拓扑自动识别并融合 OccHead 尾部
-python3 tools/fuse_occhead_onnx.py --input model.onnx --output model_fused.onnx
-
-# 3) 配置驱动导出 TensorRT FP16 / INT8 引擎（自动推导分辨率/深度/3D/4D/Stereo Profile）
-./build/export model_fused.onnx engine/custom_fp16.engine cfgs/custom.yaml --fp16
-./build/export model_fused.onnx engine/custom_int8.engine cfgs/custom.yaml --int8 --calib-data ./flashocc_m0.yaml
-
-# （或使用无需 MMCV 的独立导出脚本直接导出 .pth 权重：支持 flashocc_m0 / bevdepth_pano / flashocc_m2_stereo / flashocc_m3_swin_stereo / bevdet_r50 / bevdet_r50_4d）
-python3 tools/export_ckpt_standalone.py --arch bevdet_r50 \
-    --checkpoint checkpoints/bevdet-r50-cbgs.pth \
-    --out-onnx onnx/bevdet_r50/bevdet_r50.onnx
-./build/export onnx/bevdet_r50/bevdet_r50.onnx engine/bevdet_r50_fp16.engine cfgs/bevdet-oh.yaml --fp16
-
-python3 tools/export_ckpt_standalone.py --arch bevdet_r50_4d \
-    --checkpoint checkpoints/bevdet-r50-4d-cbgs.pth \
-    --out-onnx onnx/bevdet_r50_4d/bevdet_r50_4d.onnx
-./build/export onnx/bevdet_r50_4d/bevdet_r50_4d.onnx engine/bevdet_r50_4d_fp16.engine cfgs/bevdet_4d.yaml --fp16
-
-python3 tools/export_ckpt_standalone.py --arch flashocc_m2_stereo \
-    --checkpoint checkpoints/flashocc-r50-4d-stereo-256x704.pth \
-    --out-onnx onnx/m2_r50_4d_stereo/flashocc_m2.onnx --fuse-occhead
-./build/export onnx/m2_r50_4d_stereo/flashocc_m2_fused_occhead.onnx engine/flashocc_m2_4d_stereo_fp16.engine cfgs/flashocc_4d_stereo.yaml --fp16
-
-python3 tools/export_ckpt_standalone.py --arch flashocc_m3_swin_stereo \
-    --checkpoint checkpoints/flashocc-stbase-4d-stereo-512x1408.pth \
-    --out-onnx onnx/m3_swinb_4d_stereo/flashocc_m3.onnx --fuse-occhead
-./build/export onnx/m3_swinb_4d_stereo/flashocc_m3_fused_occhead.onnx engine/flashocc_m3_4d_stereo_fp16.engine cfgs/flashocc_stbase_4d_stereo_512x1408.yaml --fp16 --workspace-gb 2
-
-# （或使用 NVIDIA ModelOpt 导出 Explicit Q/DQ INT8 ONNX）
-/path/to/modelopt_env/bin/python tools/export_qdq_modelopt.py --arch flashocc_m0 \
-    --checkpoint checkpoints/flashocc-r50-M0-256x704.pth --cfg cfgs/flashocc_m0.yaml \
-    --out-onnx onnx/ckpt_m0/flashocc_m0_qdq.onnx --fuse-occhead
-./build/export onnx/ckpt_m0/flashocc_m0_qdq_fused_occhead.onnx engine/ckpt_m0_qdq_int8.engine cfgs/flashocc_m0.yaml --int8
-
-# 4) 统一推理（支持 BEVDet / BEVDet4D / FlashOCC / Panoptic / M2 / M3，支持 --frames N / --pipeline N / --bench）
-./build/bevdemo ./bevdet.yaml                            # BEVDet-R50 (1f FP16, Graph 117.7 FPS / 双缓冲 101.9 FPS)
-./build/bevdemo ./bevdet_4d.yaml --frames 2              # BEVDet4D-R50 (2f FP16, Graph 105.1 FPS)
-./build/bevdemo ./flashocc.yaml                          # M1 FlashOCC-R50 (FP16)
-./build/bevdemo ./flashocc_m0.yaml --pipeline 50         # M0 FlashOCC-R50-M0 双缓冲（101.5 FPS）
-./build/bevdemo ./panoptic_flashocc_tiny.yaml            # Panoptic-FlashOCC-R50-Tiny（语义 + 20 实例）
-./build/bevdemo ./flashocc_m2_4d_stereo.yaml --frames 3  # M2 FlashOCC-R50-4D-Stereo 连续帧推理（50.7 FPS）
-./build/bevdemo ./flashocc_m3_4d_stereo.yaml --frames 2  # M3 FlashOCC-SwinB-4D-Stereo 512x1408 连续帧推理
-
-# 5) 统一可视化（纯 BEVDet 3D 框 / 纯 OCC / Panoptic 实例 / Joint OCC+Det3D 叠加）
-python3 tools/vis_occ.py --det-only --boxes c++_output/bevdet_egobox.txt --out c++_output/bevdet_vis.png
-python3 tools/vis_occ.py --input c++_output/bevdet_occ_label_result_cpu.txt --boxes c++_output/bevdet_egobox.txt --out c++_output/joint_vis.png
-python3 tools/vis_occ.py --shape 200 200 16 --inst-input c++_output/bevdet_occ_inst_result_cpu.txt
-```
-
----
-
-## 数据与模型准备
-
-请按如下目录结构放置下载的模型与数据文件（均已通过 `.gitignore` 排除，不纳入代码仓库）：
-
-```text
-├── data/nuscenes/data_infos/       # [Download1] nuScenes 元数据（全量评测时需要）
-├── debug_file_from_torch/          # [Download2] 可选：PyTorch 精度对齐调试输入
-├── onnx_for_c_trt/                 # [Download3] ONNX 模型
-│   └── flashocc-r50/bevdet_fp16_fuse_for_c_and_trt.onnx
-└── model/
-    └── bevdet_fp16.engine          # 通过 ./build/export 在本机导出生成
-```
-
-- [Download1 (Google Drive)](https://drive.google.com/file/d/1RkjzvDJH4ZapYpeGZerQ6YZyervgE1UK/view?usp=drive_link) | [百度网盘（提取码：pa1v）](https://pan.baidu.com/s/1TyPoP6OPbkvD9xDRE36qxw?pwd=pa1v)
-- [Download2 (Google Drive)](https://drive.google.com/file/d/1MxcApSI-CZMinuSOriJZ8JPIM_r-rmoX/view?usp=sharing)
-- [Download3 (Google Drive)](https://drive.google.com/file/d/1dlN27GDuTB-RcnLS87s-EEmcLpNz2dDS/view?usp=sharing)
-
----
-
-## 编译与运行
-
-### 1. 环境配置（WSL2 注意事项）
-```bash
-source /home/xqh/linus/envs/cuda11.8_trt8.5.1.7.sh
-# WSL2 下需将 /usr/lib/wsl/lib 加入 LD_LIBRARY_PATH，避免 libcudnn_cnn_infer.so.8 找不到 libcuda.so：
+source /home/xqh/linus/envs/cuda12.8_trt10.9.0.34.sh
+# WSL2 下需将 /usr/lib/wsl/lib 加入 LD_LIBRARY_PATH
 export LD_LIBRARY_PATH=/usr/lib/wsl/lib:$LD_LIBRARY_PATH
+
+# 配置并编译（默认同时构建 sm_86;sm_87；可按需指定 -DCMAKE_CUDA_ARCHITECTURES=86 或 -DTENSORRT_ROOT=...）
+cmake -B build -S . -DCMAKE_CUDA_ARCHITECTURES="86;87"
+cmake --build build -j2
+
+# 运行 CTest 单元与算子数值对齐测试（可选加 compute-sanitizer --tool memcheck）
+ctest --test-dir build --output-on-failure
 ```
 
-### 2. 编译项目
-按本机路径检查 `CMakeLists.txt` 中的 `TENSORRT_INCLUDE_DIRS` / `TENSORRT_LIBRARY_DIRS` 以及显卡算力架构（默认 `sm_86`），然后执行：
+### 2. 构建 TensorRT 10.9 引擎（自动写入 `.manifest.json`）
 ```bash
-mkdir -p build && cd build
-cmake .. && make -j1
-cd ..
+# BEVDet 1f / 4D
+./build/export onnx/bevdet_r50/bevdet_r50.onnx engine/bevdet_r50_fp16.engine cfgs/bevdet-oh.yaml --fp16 --force
+./build/export onnx/bevdet_r50_4d/bevdet_r50_4d.onnx engine/bevdet_r50_4d_fp16.engine cfgs/bevdet_4d.yaml --fp16 --force
+
+# FlashOCC M0 / M1 / M2-4D-Stereo / M3-SwinB / Panoptic / INT8 Q/DQ
+./build/export onnx/ckpt_m0/flashocc_m0_ckpt_fused_occhead.onnx engine/ckpt_m0_fp16.engine cfgs/flashocc_m0.yaml --fp16 --force
+./build/export onnx/flashocc-r50/bevdet_fp16_fused_occhead.onnx engine/bevdet_fp16.engine cfgs/flashocc.yaml --fp16 --force
+./build/export onnx/panoptic_r50_tiny/panoptic_flashocc_fused_occhead.onnx engine/panoptic_r50_tiny_fp16.engine cfgs/panoptic_flashocc_r50_tiny.yaml --fp16 --force
+./build/export onnx/m2_r50_4d_stereo/flashocc_m2_fused_occhead.onnx engine/flashocc_m2_4d_stereo_fp16.engine cfgs/flashocc_4d_stereo.yaml --fp16 --force
+./build/export onnx/m3_swinb_4d_stereo/flashocc_m3_fused_occhead.onnx engine/flashocc_m3_4d_stereo_fp16.engine cfgs/flashocc_stbase_4d_stereo_512x1408.yaml --fp16 --force --workspace-gb 4
+./build/export onnx/ckpt_m0/flashocc_m0_qdq_fused_occhead.onnx engine/ckpt_m0_qdq_int8.engine cfgs/flashocc_m0.yaml --int8 --force
 ```
 
-### 3. ONNX 尾部融合与导出 TensorRT FP16 引擎
-使用与 `cfgs/flashocc.yaml`（88 层深度）匹配的已训练 `flashocc-r50` ONNX，先执行 OccHead 融合再导出引擎：
+### 3. 推理、基准测试与零 Python 纯 C++ 可视化
 ```bash
-mkdir -p model
-# 将 Transpose_196 .. ArgMax_216 共 21 个节点融合为 TRT_FusedOccHead_196
-python3 tools/fuse_occhead_onnx.py
-# 导出融合版 TensorRT FP16 引擎（传入对应 YAML 自动推导全部输入 Profile）
-./build/export ./onnx_for_c_trt/flashocc-r50/bevdet_fp16_fused_occhead.onnx ./model/bevdet_fp16.engine ./cfgs/flashocc.yaml
+# 纯 C++ 零 Python 高清可视化（自动渲染 6 路相机 3D 框投影 + BEV/LiDAR/GT + 3D 等轴测体素）
+./build/bevdemo bevdet_4d.yaml --frames 5 --vis c++_output/cpp_vis_bevdet4d.png \
+    --gt sample0/sample0000.yaml --lidar sample0/0.bin
+./build/bevdemo flashocc_m2_4d_stereo.yaml --frames 5 --vis c++_output/cpp_vis_occ_m2.png
+./build/bevdemo panoptic_flashocc_tiny.yaml --frames 5 --vis c++_output/cpp_vis_panoptic.png
 
-# 或导出 M0 引擎（101.46 FPS 端到端）
-python3 tools/fuse_occhead_onnx.py \
-    --input onnx_for_c_trt/flashocc-r50-M0/bevdet_fp16_fuse_for_c_and_trt.onnx \
-    --output onnx_for_c_trt/flashocc-r50-M0/bevdet_fp16_fused_occhead.onnx
-./build/export ./onnx_for_c_trt/flashocc-r50-M0/bevdet_fp16_fused_occhead.onnx ./model/flashocc_m0_fp16.engine ./cfgs/flashocc_m0.yaml
+# 全阶段基准测试（含逐层 Profiler + CUDA Graph + 50 帧双缓冲流水线）
+./build/bevdemo bevdet.yaml --bench 50
+./build/bevdemo flashocc_m0.yaml --bench 50
+./build/bevdemo flashocc_m2_4d_stereo.yaml --bench 50
+
+# 多帧数据集评测（自动触发跨场景标定重算）
+./build/bevdemo bevdet_4d.yaml --eval-dataset data/nuscenes_mini_val c++_output/eval_trt10_bevdet4d
 ```
 
-### 4. 推理、性能测试与可视化
-```bash
-mkdir -p c++_output
+### 4. 在外部 C++17 项目中嵌入 `libtrt_bev_occ.so` SDK（零 YAML/TRT 头文件依赖）
+```cpp
+#include "trt_bev_occ_sdk.h"
+#include "visualizer.h"
 
-# 单帧推理（flashocc.yaml 中 is_result_save: true 时保存 c++_output/bevdet_occ_label_result_cpu.txt）
-./build/bevdemo ./flashocc.yaml
+trt_bev_occ::EngineConfig cfg;
+cfg.engine_path = "engine/bevdet_r50_4d_fp16.engine";
+cfg.model_config_path = "cfgs/bevdet_4d.yaml";
+cfg.initial_calibs = my_6cam_calibs;  // 相机内参与 sensor2ego 外参
 
-# 双缓冲流水线吞吐测试（50 帧持续流，分别对比 CPU / NVJPEG 的串行与双缓冲并行）
-./build/bevdemo ./flashocc.yaml --pipeline 50
+auto engine_or = trt_bev_occ::PerceptionEngine::Create(cfg);
+if (!engine_or.ok()) {
+    fprintf(stderr, "Init failed: %s\n", engine_or.status().ToString().c_str());
+    return 1;
+}
+auto engine = engine_or.take();
 
-# 全阶段耗时剖析 + TensorRT 逐层 Profile + 双缓冲流水线综合基准测试
-./build/bevdemo ./flashocc.yaml --bench
+// 直接接入实车 GMSL/Orin ISP NV12 显存指针（支持 pitch 对齐、valid_mask 掉线保护与去畸变 LUT）
+trt_bev_occ::FrameInput frame;
+frame.format = trt_bev_occ::SdkPixelFormat::kNV12;
+frame.num_cams = 6; frame.src_w = 1600; frame.src_h = 900;
+for (int c = 0; c < 6; ++c) {
+    frame.plane0[c] = d_y_planes[c];  frame.pitch0[c] = y_stride_bytes;
+    frame.plane1[c] = d_uv_planes[c]; frame.pitch1[c] = uv_stride_bytes;
+    frame.valid_mask[c] = cam_online[c];
+}
+frame.undistort_lut_xy = d_undistort_lut;  // 可选
+frame.ego_pose = current_ego_pose;
 
-# 生成 6 路相机 + BEV 俯视占据图 + 3D 语义体素可视化（输出到 c++_output/occ_vis.png）
-python3 tools/vis_occ.py
+trt_bev_occ::PerceptionOutput out;
+auto st = engine->Infer(frame, out);
 ```
+
+---
+
+## 支持的模型家族与统一导出脚本
+
+| 模型家族 | 对应配置模板 | 关键特性 |
+|---|---|---|
+| **BEVDet / BEVDet-OH (1f)** | [cfgs/bevdet.yaml](cfgs/bevdet.yaml) / [cfgs/bevdet-oh.yaml](cfgs/bevdet-oh.yaml) | 1-task / 6-task CenterHead、原生 FP16/FP32、异步旋转 3D IoU NMS |
+| **BEVDet4D (2f) / Longterm (9f)** | [cfgs/bevdet_4d.yaml](cfgs/bevdet_4d.yaml) / [cfgs/bevdet_lt_depth.yaml](cfgs/bevdet_lt_depth.yaml) | `AlignBEV` + `GatherBEV` 时序对齐 + 4D CUDA Graph |
+| **Joint BEVDet + FlashOCC** | [cfgs/bevdet_occ_joint.yaml](cfgs/bevdet_occ_joint.yaml) | 单引擎同时输出 3D 检测框 + 640k 语义体素 |
+| **FlashOCC M0 / M1 (1f)** | [cfgs/flashocc_m0.yaml](cfgs/flashocc_m0.yaml) / [cfgs/flashocc.yaml](cfgs/flashocc.yaml) | Ampere PTX `m16n8k16` 全融合 `TRT_FusedOccHead` |
+| **FlashOCC-4D / Longterm (2f/9f)** | [cfgs/flashocc_4d.yaml](cfgs/flashocc_4d.yaml) / [cfgs/flashocc_4d_longterm.yaml](cfgs/flashocc_4d_longterm.yaml) | 任意 `adj_num` 原生 FP16 BEV 时序融合 |
+| **FlashOCC M2 / M3 (4D-Stereo)** | [cfgs/flashocc_4d_stereo.yaml](cfgs/flashocc_4d_stereo.yaml) / [cfgs/flashocc_stbase_4d_stereo_512x1408.yaml](cfgs/flashocc_stbase_4d_stereo_512x1408.yaml) | `StereoCostVolume` 单引擎融合插件 + SID/Linear 深度 |
+| **BEVDetOCC (1f / 4D-Stereo 5D)** | [cfgs/bevdet_occ_3d.yaml](cfgs/bevdet_occ_3d.yaml) / [cfgs/bevdet_occ_r50_4d_stereo.yaml](cfgs/bevdet_occ_r50_4d_stereo.yaml) | `TRTBEVPoolV2` 5D 输出 `[1, Z, H, W, C]` |
+| **Panoptic-FlashOCC** | [cfgs/panoptic_flashocc_r50_tiny.yaml](cfgs/panoptic_flashocc_r50_tiny.yaml) | 语义占据 + GPU 全景实例聚类 `PanopticPostprocessGPU` |
+
+模型导出与转换工具保留在 [`tools/`](tools/)（[export_ckpt_standalone.py](tools/export_ckpt_standalone.py)、[export_flashocc_onnx.py](tools/export_flashocc_onnx.py)、[fuse_occhead_onnx.py](tools/fuse_occhead_onnx.py)、[export_qdq_modelopt.py](tools/export_qdq_modelopt.py)）；**运行时推理与可视化均 100% 纯 C++，无需 Python 环境**。
 
 ---
 

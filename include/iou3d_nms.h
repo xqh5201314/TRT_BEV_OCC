@@ -28,18 +28,27 @@ class Iou3dNmsCuda {
   Iou3dNmsCuda(const int head_x_size,
                const int head_y_size,
                const float nms_overlap_thresh);
-  ~Iou3dNmsCuda() = default;
+  ~Iou3dNmsCuda();
+
+  Iou3dNmsCuda(const Iou3dNmsCuda&) = delete;
+  Iou3dNmsCuda& operator=(const Iou3dNmsCuda&) = delete;
 
   int DoIou3dNms(const int box_num_pre,
                  const float* res_box,
                  const int* res_sorted_indices,
                  long* host_keep_data,
-                 float nms_thresh_override = -1.0f);
+                 float nms_thresh_override = -1.0f,
+                 cudaStream_t stream = 0);
 
  private:
+  void EnsureMaskCapacity(size_t elements);
+
   const int head_x_size_;
   const int head_y_size_;
   const float nms_overlap_thresh_;
+  unsigned long long* dev_mask_ = nullptr;
+  unsigned long long* host_mask_ = nullptr;
+  size_t mask_cap_ = 0;
 };
 
 

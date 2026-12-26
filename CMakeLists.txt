@@ -1,136 +1,92 @@
-# SPDX-FileCopyrightText: Copyright (c) 2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+cmake_minimum_required(VERSION 3.18)
 
-cmake_minimum_required(VERSION 3.1.0)
-project(TRT_BEV_OCC LANGUAGES CXX CUDA)
+# Default GPU architectures: RTX 30 series (sm_86) + Jetson Orin (sm_87).
+# Override via -DCMAKE_CUDA_ARCHITECTURES=86 or "86;87;89"
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  set(CMAKE_CUDA_ARCHITECTURES "86;87" CACHE STRING "Target CUDA SM architectures")
+endif()
 
-find_package(CUDA REQUIRED)
+project(TRT_BEV_OCC VERSION 2.0.0 LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+find_package(CUDAToolkit REQUIRED)
+find_package(Threads REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(Eigen3 REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(JPEG REQUIRED)
 
-if(${CMAKE_HOST_SYSTEM_PROCESSOR} STREQUAL  "aarch64")
-  set(CMAKE_C_COMPILER /usr/bin/aarch64-linux-gnu-gcc)
-  set(CMAKE_CXX_COMPILER /usr/bin/aarch64-linux-gnu-g++)
-  set(CUDA_INSTALL_TARGET_DIR targets/aarch64-linux)
-elseif(${CMAKE_HOST_SYSTEM_PROCESSOR} STREQUAL "x86_64")
-  set(CMAKE_C_COMPILER /usr/bin/gcc)
-  set(CMAKE_CXX_COMPILER /usr/bin/g++)
-  set(CUDA_INSTALL_TARGET_DIR targets/x86_64-linux)
+# Portable TensorRT discovery: CMake var -> env TENSORRT_ROOT / TRT_ROOT -> standard system paths
+set(TENSORRT_ROOT "" CACHE PATH "Path to TensorRT root directory")
+set(_TRT_HINTS "")
+if(TENSORRT_ROOT)
+  list(APPEND _TRT_HINTS "${TENSORRT_ROOT}")
+endif()
+if(DEFINED ENV{TENSORRT_ROOT})
+  list(APPEND _TRT_HINTS "$ENV{TENSORRT_ROOT}")
+endif()
+if(DEFINED ENV{TRT_ROOT})
+  list(APPEND _TRT_HINTS "$ENV{TRT_ROOT}")
 endif()
 
-set(CUDA_TOOLKIT_ROOT_DIR /usr/local/cuda-11.8)
-set(CUDA_INCLUDE_DIRS ${CUDA_TOOLKIT_ROOT_DIR}/${CUDA_INSTALL_TARGET_DIR}/include)
-
-set(CMAKE_BUILD_TYPE "RELEASE")
-# set(CMAKE_BUILD_TYPE "DEBUG")
-
-set(CMAKE_CXX_FLAGS_RELEASE "-Wno-deprecated-declarations -O3")
-
-add_compile_options(-W)
-add_compile_options(-std=c++11)
-
-set( SMS 30 32 35 37 50 52 53 60 61 62 70 72 75 86 87)
-foreach(sm ${SMS})
-	set(GENCODE ${GENCODE} -gencode arch=compute_${sm},code=sm_${sm})
-endforeach()
-set(HIGHEST_SM 87)
-set(GENCODE ${GENCODE} -gencode arch=compute_${HIGHEST_SM},code=compute_${HIGHEST_SM})
-
-set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS}
-  -ccbin ${CMAKE_CXX_COMPILER}"
+find_path(TENSORRT_INCLUDE_DIR NvInfer.h
+  HINTS ${_TRT_HINTS}
+  PATH_SUFFIXES include include/x86_64-linux-gnu include/aarch64-linux-gnu
+  PATHS /usr/include /usr/local/include
 )
-set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS} -std=c++11 -O3 --use_fast_math -Xptxas -O3 -Xcompiler -fPIC -w -gencode=arch=compute_86,code=sm_86 -gencode=arch=compute_86,code=compute_86")
-# set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS} -std=c++11 -O0 -Xcompiler -fPIC -g -w -gencode=arch=compute_75,code=sm_75")
-# set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS} -std=c++11 -O0 -Xcompiler -fPIC -g -w -gencode=arch=compute_70,code=sm_70")
+find_library(TENSORRT_LIB nvinfer
+  HINTS ${_TRT_HINTS}
+  PATH_SUFFIXES lib lib64 lib/x86_64-linux-gnu lib/aarch64-linux-gnu
+  PATHS /usr/lib /usr/local/lib
+)
+find_library(TENSORRT_ONNXPARSER_LIB nvonnxparser
+  HINTS ${_TRT_HINTS}
+  PATH_SUFFIXES lib lib64 lib/x86_64-linux-gnu lib/aarch64-linux-gnu
+  PATHS /usr/lib /usr/local/lib
+)
+find_library(TENSORRT_PLUGIN_LIB nvinfer_plugin
+  HINTS ${_TRT_HINTS}
+  PATH_SUFFIXES lib lib64 lib/x86_64-linux-gnu lib/aarch64-linux-gnu
+  PATHS /usr/lib /usr/local/lib
+)
 
-if(${CMAKE_BUILD_TYPE} STREQUAL "DEBUG")
-  message("Using Debug Mode")
-  set(CUDA_NVCC_FLAGS ${CUDA_NVCC_FLAGS} -g -G --ptxas-options=-v)
+if(NOT TENSORRT_INCLUDE_DIR OR NOT TENSORRT_LIB OR NOT TENSORRT_ONNXPARSER_LIB)
+  message(FATAL_ERROR
+    "TensorRT not found. Set -DTENSORRT_ROOT=/path/to/TensorRT or source your TRT env script.\n"
+    "  TENSORRT_INCLUDE_DIR=${TENSORRT_INCLUDE_DIR}\n"
+    "  TENSORRT_LIB=${TENSORRT_LIB}\n"
+    "  TENSORRT_ONNXPARSER_LIB=${TENSORRT_ONNXPARSER_LIB}")
 endif()
 
-if(${CMAKE_HOST_SYSTEM_PROCESSOR} STREQUAL  "aarch64")       # orin
-  set(TENSORRT_INCLUDE_DIRS /usr/include/aarch64-linux-gnu/)
-  set(TENSORRT_LIBRARY_DIRS /usr/lib/aarch64-linux-gnu/)
-elseif(${CMAKE_HOST_SYSTEM_PROCESSOR} STREQUAL "x86_64")
-  set(TENSORRT_INCLUDE_DIRS /home/xqh/share/tensorrt/TensorRT-8.5.1.7/include)  # your tensorrt path
-  set(TENSORRT_LIBRARY_DIRS /home/xqh/share/tensorrt/TensorRT-8.5.1.7/lib)
+message(STATUS "CUDA Toolkit : ${CUDAToolkit_VERSION} (${CUDAToolkit_INCLUDE_DIRS})")
+message(STATUS "CUDA Archs   : ${CMAKE_CUDA_ARCHITECTURES}")
+message(STATUS "TensorRT Inc : ${TENSORRT_INCLUDE_DIR}")
+message(STATUS "TensorRT Lib : ${TENSORRT_LIB}")
+
+# Optional nvJPEG (included in CUDAToolkit)
+set(_NVJPEG_LIBS "")
+if(TARGET CUDA::nvjpeg)
+  list(APPEND _NVJPEG_LIBS CUDA::nvjpeg)
+  add_compile_definitions(__HAVE_NVJPEG__)
+  message(STATUS "nvJPEG       : enabled (CUDA::nvjpeg)")
+else()
+  message(STATUS "nvJPEG       : disabled (CPU libjpeg-turbo fallback)")
 endif()
 
-set(CUDA_LIB_DIRS ${CUDA_TOOLKIT_ROOT_DIR}/${CUDA_INSTALL_TARGET_DIR}/lib)
-find_library(NVJPEG_LIBRARY nvjpeg ${CUDA_LIB_DIRS})
-if(NVJPEG_LIBRARY)
-  add_definitions(-D__HAVE_NVJPEG__)
-  link_libraries(${NVJPEG_LIBRARY})
-  message(STATUS ${NVJPEG_LIBRARY})
-endif()
-
-include_directories(
-  ${CUDA_INCLUDE_DIRS}
-  ${TENSORRT_INCLUDE_DIRS}
-  ${YAML_CPP_INCLUDE_DIRS}
-  ${PROJECT_SOURCE_DIR}/include
-  ${EIGEN3_INCLUDE_DIRS}
-)
-
-link_directories(
-	${TENSORRT_LIBRARY_DIRS}
-)
-
-cuda_add_executable(bevdemo 
-    demo_bevdet.cpp 
-    src/bevdet.cpp 
-    src/preprocess.cu 
-    src/iou3d_nms.cu
-    src/postprocess.cu
-    src/panoptic_postprocess.cu
-    src/data.cpp
-    src/cpu_jpegdecoder.cpp
-    src/nvjpegdecoder.cpp
-    src/pipeline.cpp
-
-    src/preprocess_plugin.cpp
-    src/preprocess_plugin.cu
-    src/bevpool_plugin.cpp
-    src/bevpool_plugin.cu
-    src/bevpoolv2_plugin.cpp
-    src/bevpoolv2_plugin.cu
-    src/alignbev_plugin.cpp
-    src/alignbev_plugin.cu
-    src/gatherbev_plugin.cpp
-    src/gatherbev_plugin.cu
-    src/occhead_plugin.cpp
-    src/occhead_plugin.cu
-    src/stereo_cost_volume_plugin.cpp
-    src/stereo_cost_volume_plugin.cu
-
-    src/debug.cpp
-)
-
-target_link_libraries(bevdemo 
-    yaml-cpp 
-    libnvinfer.so
-    libjpeg.so
-    pthread
-)
-
-cuda_add_executable(export 
-  tools/export_engine.cpp
-  src/preprocess.cu
-  src/cpu_jpegdecoder.cpp
-  src/nvjpegdecoder.cpp
-  src/data.cpp
+# ============================================================================
+# Shared Production SDK Library: libtrt_bev_occ.so
+# ============================================================================
+set(TRT_BEV_OCC_PLUGIN_SRCS
   src/preprocess_plugin.cpp
   src/preprocess_plugin.cu
   src/bevpool_plugin.cpp
@@ -147,16 +103,116 @@ cuda_add_executable(export
   src/stereo_cost_volume_plugin.cu
 )
 
-target_link_libraries(export 
-  yaml-cpp
-  libnvinfer.so
-  libnvonnxparser.so
-  libjpeg.so
-  libz.so
-  pthread
+set(TRT_BEV_OCC_CORE_SRCS
+  src/bevdet.cpp
+  src/sdk_runtime.cpp
+  src/preprocess.cu
+  src/iou3d_nms.cu
+  src/postprocess.cu
+  src/panoptic_postprocess.cu
+  src/pipeline.cpp
+  src/data.cpp
+  src/cpu_jpegdecoder.cpp
+  src/nvjpegdecoder.cpp
+  src/visualizer.cpp
+  src/debug.cpp
+  ${TRT_BEV_OCC_PLUGIN_SRCS}
 )
 
-# cuda_add_library(preprocess_plugin SHARED src/preprocess_plugin.cu)
-# cuda_add_library(bevpool_plugin SHARED src/bevpool_plugin.cu)
-# cuda_add_library(alignbev_plugin SHARED src/alignbev_plugin.cu)
-# cuda_add_library(gatherbev_plugin SHARED src/gatherbev_plugin.cu)
+add_library(trt_bev_occ SHARED ${TRT_BEV_OCC_CORE_SRCS})
+add_library(TRT_BEV_OCC::trt_bev_occ ALIAS trt_bev_occ)
+
+target_include_directories(trt_bev_occ
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+    ${TENSORRT_INCLUDE_DIR}
+    ${CUDAToolkit_INCLUDE_DIRS}
+    ${EIGEN3_INCLUDE_DIRS}
+)
+
+target_compile_options(trt_bev_occ PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wno-deprecated-declarations -Wno-unused-parameter>
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math -Xptxas=-O3 -Wno-deprecated-gpu-targets -Xcompiler=-Wno-deprecated-declarations>
+)
+
+target_link_libraries(trt_bev_occ
+  PUBLIC
+    CUDA::cudart
+    ${TENSORRT_LIB}
+    yaml-cpp
+    JPEG::JPEG
+    ZLIB::ZLIB
+    Threads::Threads
+    ${_NVJPEG_LIBS}
+)
+if(TENSORRT_PLUGIN_LIB)
+  target_link_libraries(trt_bev_occ PUBLIC ${TENSORRT_PLUGIN_LIB})
+endif()
+
+set_target_properties(trt_bev_occ PROPERTIES
+  VERSION ${PROJECT_VERSION}
+  SOVERSION 2
+  CUDA_SEPARABLE_COMPILATION OFF
+)
+
+# ============================================================================
+# Executables: bevdemo (Inference/Bench/Eval/C++ Vis) & export (TRT10 Builder)
+# ============================================================================
+add_executable(bevdemo demo_bevdet.cpp)
+target_link_libraries(bevdemo PRIVATE trt_bev_occ)
+target_compile_options(bevdemo PRIVATE -O3 -Wno-deprecated-declarations)
+
+add_executable(export tools/export_engine.cpp)
+target_link_libraries(export PRIVATE trt_bev_occ ${TENSORRT_ONNXPARSER_LIB})
+target_compile_options(export PRIVATE -O3 -Wno-deprecated-declarations)
+
+# ============================================================================
+# Unit & Numerical Parity Tests (CTest)
+# ============================================================================
+option(BUILD_TESTING "Build CTest unit and plugin numerical parity tests" ON)
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(test_trt_bev_occ tests/test_framework.cpp)
+  target_link_libraries(test_trt_bev_occ PRIVATE trt_bev_occ)
+  target_compile_options(test_trt_bev_occ PRIVATE -O3 -Wno-deprecated-declarations)
+  add_test(NAME trt_bev_occ_unit_tests COMMAND test_trt_bev_occ)
+endif()
+
+# ============================================================================
+# CMake Install & Package Export
+# ============================================================================
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+install(TARGETS trt_bev_occ bevdemo export
+  EXPORT TRT_BEV_OCCTargets
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/trt_bev_occ)
+
+install(EXPORT TRT_BEV_OCCTargets
+  FILE TRT_BEV_OCCTargets.cmake
+  NAMESPACE TRT_BEV_OCC::
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/TRT_BEV_OCC
+)
+
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/TRT_BEV_OCCConfigVersion.cmake"
+  VERSION ${PROJECT_VERSION}
+  COMPATIBILITY SameMajorVersion
+)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/TRT_BEV_OCCConfig.cmake"
+  "include(CMakeFindDependencyMacro)\n"
+  "find_dependency(CUDAToolkit)\n"
+  "find_dependency(yaml-cpp)\n"
+  "find_dependency(ZLIB)\n"
+  "include(\"\${CMAKE_CURRENT_LIST_DIR}/TRT_BEV_OCCTargets.cmake\")\n"
+)
+install(FILES
+  "${CMAKE_CURRENT_BINARY_DIR}/TRT_BEV_OCCConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/TRT_BEV_OCCConfigVersion.cmake"
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/TRT_BEV_OCC
+)

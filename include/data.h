@@ -99,10 +99,9 @@ private:
 #ifdef __HAVE_NVJPEG__
     nvjpegDecoder nvdecoder;
 #endif
-    uchar *imgs_dev;
-    // float *imgs_dev_processed;
+    uchar *imgs_dev = nullptr;
     std::vector<std::vector<char>> imgs_data;
-    bool separate;
+    bool separate = true;
 
 };
 

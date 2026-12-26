@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <iostream>
 #include <fstream>
@@ -12,6 +13,7 @@
 #include "bevdet.h"
 #include "cpu_jpegdecoder.h"
 #include "pipeline.h"
+#include "visualizer.h"
 #ifdef __HAVE_NVJPEG__
 #include "nvjpegdecoder.h"
 #endif
@@ -29,7 +31,7 @@ void Getinfo(void) {
         cudaGetDeviceProperties(&prop, i);
         printf("----device id: %d info----\n", i);
         printf("  GPU : %s \n", prop.name);
-        printf("  Capbility: %d.%d\n", prop.major, prop.minor);
+        printf("  Capability: %d.%d\n", prop.major, prop.minor);
         printf("  Global memory: %luMB\n", prop.totalGlobalMem >> 20);
         printf("  Const memory: %luKB\n", prop.totalConstMem >> 10);
         printf("  Shared memory in a block: %luKB\n", prop.sharedMemPerBlock >> 10);
@@ -43,37 +45,26 @@ void Getinfo(void) {
     printf("\n");
 }
 
-
-void Boxes2Txt(const std::vector<Box> &boxes, std::string file_name, bool with_vel=false) {
-  std::ofstream out_file;
-  out_file.open(file_name, std::ios::out);
-  if (out_file.is_open()) {
-    for (const auto &box : boxes) {
-      out_file << box.x << " ";
-      out_file << box.y << " ";
-      out_file << box.z << " ";
-      out_file << box.l << " ";
-      out_file << box.w << " ";
-      out_file << box.h << " ";
-      out_file << box.r << " ";
-      if(with_vel){
-        out_file << box.vx << " ";
-        out_file << box.vy << " ";
-      }
-      out_file << box.score << " ";
-      out_file << box.label << "\n";
+void Boxes2Txt(const std::vector<Box> &boxes, std::string file_name, bool with_vel = false) {
+    std::ofstream out_file(file_name, std::ios::out);
+    if (out_file.is_open()) {
+        for (const auto &box : boxes) {
+            out_file << box.x << " " << box.y << " " << box.z << " "
+                     << box.l << " " << box.w << " " << box.h << " "
+                     << box.r << " ";
+            if (with_vel) {
+                out_file << box.vx << " " << box.vy << " ";
+            }
+            out_file << box.score << " " << box.label << "\n";
+        }
     }
-  }
-  out_file.close();
-  return;
-};
+}
 
-
-void Egobox2Lidarbox(const std::vector<Box>& ego_boxes, 
-                                        std::vector<Box> &lidar_boxes,
-                                        const Eigen::Quaternion<float> &lidar2ego_rot,
-                                        const Eigen::Translation3f &lidar2ego_trans){
-    for(size_t i = 0; i < ego_boxes.size(); i++){
+void Egobox2Lidarbox(const std::vector<Box>& ego_boxes,
+                     std::vector<Box> &lidar_boxes,
+                     const Eigen::Quaternion<float> &lidar2ego_rot,
+                     const Eigen::Translation3f &lidar2ego_trans) {
+    for (size_t i = 0; i < ego_boxes.size(); i++) {
         Box b = ego_boxes[i];
         Eigen::Vector3f center(b.x, b.y, b.z);
         center -= lidar2ego_trans.translation();
@@ -85,7 +76,6 @@ void Egobox2Lidarbox(const std::vector<Box>& ego_boxes,
         lidar_boxes.push_back(b);
     }
 }
-
 
 static void MakeDirs(const std::string &dir) {
     if (dir.empty()) return;
@@ -100,8 +90,61 @@ static void MakeDirs(const std::string &dir) {
     }
 }
 
-void TestNuscenes(YAML::Node &config, const std::string &override_dataset = "",
-                  const std::string &override_outdir = ""){
+static void MakeParentDir(const std::string &filepath) {
+    size_t pos = filepath.find_last_of('/');
+    if (pos != std::string::npos) {
+        MakeDirs(filepath.substr(0, pos));
+    }
+}
+
+static void LoadGtBoxesFromYaml(const std::string &yaml_path,
+                                std::vector<trt_bev_occ::Detection3D> &gt_boxes) {
+    try {
+        YAML::Node root = YAML::LoadFile(yaml_path);
+        if (!root["ann_infos"] || root["ann_infos"].size() < 2) return;
+        YAML::Node raw_boxes = root["ann_infos"][0];
+        YAML::Node raw_labels = root["ann_infos"][1];
+        size_t n = std::min(raw_boxes.size(), raw_labels.size());
+        for (size_t i = 0; i < n; ++i) {
+            YAML::Node b = raw_boxes[i];
+            if (b.size() < 7) continue;
+            trt_bev_occ::Detection3D d;
+            d.x = b[0].as<float>();
+            d.y = b[1].as<float>();
+            float z_center = b[2].as<float>();
+            d.l = b[3].as<float>();
+            d.w = b[4].as<float>();
+            d.h = b[5].as<float>();
+            d.z = z_center - 0.5f * d.h;
+            d.yaw = b[6].as<float>();
+            if (b.size() >= 9) {
+                d.vx = b[7].as<float>();
+                d.vy = b[8].as<float>();
+            }
+            d.score = 1.0f;
+            d.label = raw_labels[i].as<int32_t>();
+            gt_boxes.push_back(d);
+        }
+    } catch (const std::exception &e) {
+        fprintf(stderr, "[Vis] Warning: failed parsing GT YAML %s: %s\n", yaml_path.c_str(), e.what());
+    }
+}
+
+struct CliOptions {
+    std::string config_file;
+    std::string mode;
+    int pipe_frames = 50;
+    int num_frames = 1;
+    std::string eval_ds_dir;
+    std::string eval_out_dir;
+    std::string vis_out_path;
+    std::string lidar_bin_path;
+    std::string gt_path;
+    float vis_score_thresh = 0.25f;
+};
+
+int TestNuscenes(YAML::Node &config, const std::string &override_dataset = "",
+                 const std::string &override_outdir = "") {
     size_t img_N = config["N"].as<size_t>();
     int img_w = config["W"].as<int>();
     int img_h = config["H"].as<int>();
@@ -116,13 +159,17 @@ void TestNuscenes(YAML::Node &config, const std::string &override_dataset = "",
     std::vector<std::string> cams_name = config["cams"].as<std::vector<std::string>>();
 
     MakeDirs(output_dir);
-    // Avoid overwriting c++_output txt on every frame during dataset batch eval
     YAML::Node eval_cfg = YAML::Clone(config);
     eval_cfg["is_result_save"] = false;
 
     DataLoader nuscenes(img_N, img_h, img_w, data_info_path, cams_name);
-    BEVDet bevdet(model_config, img_N, nuscenes.get_cams_intrin(), 
-            nuscenes.get_cams2ego_rot(), nuscenes.get_cams2ego_trans(), engine_file, eval_cfg);
+    BEVDet bevdet(model_config, img_N, nuscenes.get_cams_intrin(),
+                  nuscenes.get_cams2ego_rot(), nuscenes.get_cams2ego_trans(), engine_file, eval_cfg);
+    if (!bevdet.IsReady()) {
+        fprintf(stderr, "[ERROR] BEVDet init failed: %s\n", bevdet.InitStatus().ToString().c_str());
+        return 1;
+    }
+
     std::vector<Box> ego_boxes;
     double sum_time = 0;
     int cnt = 0;
@@ -144,7 +191,7 @@ void TestNuscenes(YAML::Node &config, const std::string &override_dataset = "",
             std::ofstream occ_out(output_dir + "/occ_label_" + std::to_string(i) + ".bin",
                                   std::ios::out | std::ios::binary);
             occ_out.write(reinterpret_cast<const char*>(bevdet.GetOccLabelHost()),
-                          bevdet.GetOccVoxelNum() * sizeof(uint8_t));
+                          static_cast<std::streamsize>(bevdet.GetOccVoxelNum() * sizeof(uint8_t)));
         }
     }
     if (cnt > 0) {
@@ -152,6 +199,7 @@ void TestNuscenes(YAML::Node &config, const std::string &override_dataset = "",
         printf("[EvalDataset] Finished %d frames | mean infer=%.3f ms (%.1f FPS)\n",
                total_frames, mean_ms, 1000.0 / mean_ms);
     }
+    return 0;
 }
 
 static void RunPipelineBenchmark(BEVDet &bevdet,
@@ -163,13 +211,11 @@ static void RunPipelineBenchmark(BEVDet &bevdet,
     };
 
     printf("\n================ Double-Buffer Pipeline Benchmark (%d frames) ================\n", num_frames);
-
-    // 1) CPU JPEG Decode backend (pure CPU decode + async H2D overlapped with GPU TRT)
     {
         DoubleBufferPipeline pipe(bevdet, img_N, img_w, img_h, DecodeBackend::CPU);
-        pipe.RunSerial(5, provider); // warmup
+        pipe.RunSerial(5, provider);
         PipelineStats ser = pipe.RunSerial(num_frames, provider);
-        pipe.RunPipelined(5, provider); // warmup
+        pipe.RunPipelined(5, provider);
         PipelineStats pip = pipe.RunPipelined(num_frames, provider);
 
         double speedup = ser.avg_frame_ms / pip.avg_frame_ms;
@@ -178,18 +224,17 @@ static void RunPipelineBenchmark(BEVDet &bevdet,
                ser.avg_frame_ms, ser.fps, ser.avg_decode_ms, ser.avg_infer_ms);
         printf("[PIPE-CPU]    Pipelined : %.3f ms/frame (%.2f FPS) [speedup=%.2fx, overlap_eff=%.1f%%]\n",
                pip.avg_frame_ms, pip.fps, speedup, hidden_pct);
-        if (bevdet.GetOccVoxelNum() > 0) {
+        if (bevdet.GetOccVoxelNum() > 0 && pipe.GetLastOutput()) {
             bevdet.SaveOccLabel(pipe.GetLastOutput());
         }
     }
 
 #ifdef __HAVE_NVJPEG__
-    // 2) NVJPEG Decode backend (CPU Huffman + GPU IDCT/CSC overlapped with GPU TRT)
     {
         DoubleBufferPipeline pipe(bevdet, img_N, img_w, img_h, DecodeBackend::NVJPEG);
-        pipe.RunSerial(5, provider); // warmup
+        pipe.RunSerial(5, provider);
         PipelineStats ser = pipe.RunSerial(num_frames, provider);
-        pipe.RunPipelined(5, provider); // warmup
+        pipe.RunPipelined(5, provider);
         PipelineStats pip = pipe.RunPipelined(num_frames, provider);
 
         double speedup = ser.avg_frame_ms / pip.avg_frame_ms;
@@ -203,13 +248,14 @@ static void RunPipelineBenchmark(BEVDet &bevdet,
     printf("===============================================================================\n\n");
 }
 
-void TestSample(YAML::Node &config, const std::string &mode = "", int pipe_frames = 50){
+int TestSample(YAML::Node &config, const CliOptions &cli) {
     size_t img_N = config["N"].as<size_t>();
     int img_w = config["W"].as<int>();
     int img_h = config["H"].as<int>();
     std::string model_config = config["ModelConfig"].as<std::string>();
     std::string engine_file = config["EngineFile"].as<std::string>();
-    YAML::Node camconfig = YAML::LoadFile(config["CamConfig"].as<std::string>()); 
+    std::string cam_cfg_path = config["CamConfig"].as<std::string>();
+    YAML::Node camconfig = YAML::LoadFile(cam_cfg_path);
     std::string output_lidarbox = config["OutputLidarBox"]
                                       ? config["OutputLidarBox"].as<std::string>()
                                       : "c++_output/bevdet_lidarbox.txt";
@@ -217,55 +263,61 @@ void TestSample(YAML::Node &config, const std::string &mode = "", int pipe_frame
 
     std::vector<std::string> imgs_file;
     std::vector<std::string> imgs_name;
-    for(auto file : sample){
+    for (auto file : sample) {
         imgs_file.push_back(file.second.as<std::string>());
-        imgs_name.push_back(file.first.as<std::string>()); 
+        imgs_name.push_back(file.first.as<std::string>());
     }
 
     camsData sampleData;
     sampleData.param = camParams(camconfig, img_N, imgs_name);
 
-    BEVDet bevdet(model_config, img_N, sampleData.param.cams_intrin, 
-                sampleData.param.cams2ego_rot, sampleData.param.cams2ego_trans, 
-                                                    engine_file, config);
+    BEVDet bevdet(model_config, img_N, sampleData.param.cams_intrin,
+                  sampleData.param.cams2ego_rot, sampleData.param.cams2ego_trans,
+                  engine_file, config);
+    if (!bevdet.IsReady()) {
+        fprintf(stderr, "[ERROR] BEVDet init failed: %s\n", bevdet.InitStatus().ToString().c_str());
+        return 1;
+    }
+
     std::vector<std::vector<char>> imgs_data;
     read_sample(imgs_file, imgs_data);
 
-    if (mode == "--pipeline") {
-        RunPipelineBenchmark(bevdet, imgs_data, img_N, img_w, img_h, pipe_frames);
-        return;
+    if (cli.mode == "--pipeline") {
+        RunPipelineBenchmark(bevdet, imgs_data, img_N, img_w, img_h, cli.pipe_frames);
+        return 0;
     }
 
     uchar* imgs_dev = nullptr;
-    CHECK_CUDA(cudaMalloc((void**)&imgs_dev, img_N * 3 * img_w * img_h * sizeof(uchar)));
-    if (mode == "--bench") {
-        // Benchmark CPU JPEG decode
-        decode_cpu(imgs_data, imgs_dev, img_w, img_h); // warmup
+    size_t raw_bytes = img_N * 3 * static_cast<size_t>(img_w) * static_cast<size_t>(img_h) * sizeof(uchar);
+    CHECK_CUDA(cudaMalloc((void**)&imgs_dev, raw_bytes));
+
+    if (cli.mode == "--bench") {
+        decode_cpu(imgs_data, imgs_dev, img_w, img_h);
         auto t0 = high_resolution_clock::now();
         const int dec_iters = 10;
         for (int i = 0; i < dec_iters; ++i) {
             decode_cpu(imgs_data, imgs_dev, img_w, img_h);
         }
         auto t1 = high_resolution_clock::now();
-        printf("[BENCH] decode_cpu (6x 1600x900)  : %.3f ms (avg over %d)\n",
-               duration<double, std::milli>(t1 - t0).count() / dec_iters, dec_iters);
+        printf("[BENCH] decode_cpu (6x %dx%d)  : %.3f ms (avg over %d)\n",
+               img_w, img_h, duration<double, std::milli>(t1 - t0).count() / dec_iters, dec_iters);
 #ifdef __HAVE_NVJPEG__
         nvjpegDecoder nvdec(img_N, DECODE_BGR);
-        nvdec.decode(imgs_data, imgs_dev); // warmup
+        nvdec.decode(imgs_data, imgs_dev);
         auto t2 = high_resolution_clock::now();
         for (int i = 0; i < dec_iters; ++i) {
             nvdec.decode(imgs_data, imgs_dev);
         }
         auto t3 = high_resolution_clock::now();
-        printf("[BENCH] nvjpegDecoder (6x 1600x900): %.3f ms (avg over %d)\n",
-               duration<double, std::milli>(t3 - t2).count() / dec_iters, dec_iters);
+        printf("[BENCH] nvjpegDecoder (6x %dx%d): %.3f ms (avg over %d)\n",
+               img_w, img_h, duration<double, std::milli>(t3 - t2).count() / dec_iters, dec_iters);
 #endif
         decode_cpu(imgs_data, imgs_dev, img_w, img_h);
         sampleData.imgs_dev = imgs_dev;
         bevdet.Benchmark(sampleData, 20, 100, true);
         CHECK_CUDA(cudaFree(imgs_dev));
-        RunPipelineBenchmark(bevdet, imgs_data, img_N, img_w, img_h, pipe_frames);
-        return;
+        RunPipelineBenchmark(bevdet, imgs_data, img_N, img_w, img_h, cli.pipe_frames);
+        return 0;
     }
 
 #ifdef __HAVE_NVJPEG__
@@ -276,55 +328,177 @@ void TestSample(YAML::Node &config, const std::string &mode = "", int pipe_frame
 #endif
     sampleData.imgs_dev = imgs_dev;
 
-    int num_runs = (mode == "--frames" && pipe_frames > 0) ? pipe_frames : 1;
     std::vector<Box> ego_boxes;
-    for (int f = 0; f < num_runs; ++f) {
+    float last_infer_ms = 0.0f;
+    for (int f = 0; f < std::max(1, cli.num_frames); ++f) {
         ego_boxes.clear();
-        float time = 0.f;
-        bevdet.DoInfer(sampleData, ego_boxes, time, f);
+        bevdet.DoInfer(sampleData, ego_boxes, last_infer_ms, f);
     }
+
     if (bevdet.IsPredDet3D()) {
         std::vector<Box> lidar_boxes;
         Egobox2Lidarbox(ego_boxes, lidar_boxes, sampleData.param.lidar2ego_rot,
                         sampleData.param.lidar2ego_trans);
+        MakeParentDir(output_lidarbox);
         Boxes2Txt(lidar_boxes, output_lidarbox, true);
         if (config["is_result_save"] && config["is_result_save"].as<bool>() && config["debug_file_save_path"]) {
             std::string ego_box_path = config["debug_file_save_path"].as<std::string>() + "bevdet_egobox.txt";
+            MakeParentDir(ego_box_path);
             Boxes2Txt(ego_boxes, ego_box_path, true);
         }
         printf("Det3D detected boxes: %zu (saved to %s)\n", lidar_boxes.size(), output_lidarbox.c_str());
     }
-    ego_boxes.clear();
+
+    // Zero-Python Pure-C++ Visualization!
+    if (!cli.vis_out_path.empty()) {
+        auto vt0 = high_resolution_clock::now();
+        MakeParentDir(cli.vis_out_path);
+
+        std::vector<uint8_t> host_imgs(raw_bytes);
+        CHECK_CUDA(cudaMemcpy(host_imgs.data(), imgs_dev, raw_bytes, cudaMemcpyDeviceToHost));
+
+        trt_bev_occ::VisSceneInput scene;
+        size_t cam_stride = static_cast<size_t>(3) * img_w * img_h;
+        scene.cameras.resize(img_N);
+        for (size_t i = 0; i < img_N; ++i) {
+            auto &cam = scene.cameras[i];
+            cam.name = (i < imgs_name.size()) ? imgs_name[i] : ("CAM_" + std::to_string(i));
+            cam.width = img_w;
+            cam.height = img_h;
+            cam.data = host_imgs.data() + i * cam_stride;
+            cam.planar_bgr = true;
+            cam.is_bgr = true;
+            if (i < sampleData.param.cams_intrin.size()) {
+                cam.has_calib = true;
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 3; ++c) {
+                        cam.calib.intrin[r * 3 + c] = sampleData.param.cams_intrin[i](r, c);
+                    }
+                }
+                const auto &q = sampleData.param.cams2ego_rot[i];
+                cam.calib.sensor2ego_quat[0] = q.w();
+                cam.calib.sensor2ego_quat[1] = q.x();
+                cam.calib.sensor2ego_quat[2] = q.y();
+                cam.calib.sensor2ego_quat[3] = q.z();
+                const auto &t = sampleData.param.cams2ego_trans[i].translation();
+                cam.calib.sensor2ego_trans[0] = t.x();
+                cam.calib.sensor2ego_trans[1] = t.y();
+                cam.calib.sensor2ego_trans[2] = t.z();
+            }
+        }
+
+        for (const auto &b : ego_boxes) {
+            trt_bev_occ::Detection3D d;
+            d.x = b.x; d.y = b.y; d.z = b.z;
+            d.l = b.l; d.w = b.w; d.h = b.h;
+            d.yaw = b.r; d.vx = b.vx; d.vy = b.vy;
+            d.score = b.score; d.label = b.label;
+            scene.pred_boxes.push_back(d);
+        }
+
+        if (bevdet.IsPredOcc() && bevdet.GetOccLabelHost() && bevdet.GetOccVoxelNum() > 0) {
+            scene.occ_labels = bevdet.GetOccLabelHost();
+            scene.occ_w = bevdet.GetBevW();
+            scene.occ_h = bevdet.GetBevH();
+            scene.occ_z = bevdet.GetOccZ();
+            if (bevdet.IsPredPanoptic() && bevdet.GetPanopticInstHost()) {
+                scene.panoptic_ids = bevdet.GetPanopticInstHost();
+                scene.panoptic_instances = bevdet.GetLastPanopticInstances();
+            }
+        }
+
+        if (!cli.lidar_bin_path.empty()) {
+            const auto &lq = sampleData.param.lidar2ego_rot;
+            const auto &lt = sampleData.param.lidar2ego_trans.translation();
+            float q_arr[4] = {lq.w(), lq.x(), lq.y(), lq.z()};
+            float t_arr[3] = {lt.x(), lt.y(), lt.z()};
+            auto lst = trt_bev_occ::LoadLidarBin(cli.lidar_bin_path, scene.lidar_points, q_arr, t_arr, 5);
+            if (!lst.ok()) {
+                fprintf(stderr, "[Vis] Warning: %s\n", lst.ToString().c_str());
+            }
+        }
+
+        if (!cli.gt_path.empty()) {
+            if (cli.gt_path.size() >= 5 &&
+                (cli.gt_path.substr(cli.gt_path.size() - 5) == ".yaml" ||
+                 cli.gt_path.substr(cli.gt_path.size() - 4) == ".yml")) {
+                LoadGtBoxesFromYaml(cli.gt_path, scene.gt_boxes);
+            } else {
+                auto gst = trt_bev_occ::LoadBoxesTxt(cli.gt_path, scene.gt_boxes);
+                if (!gst.ok()) fprintf(stderr, "[Vis] Warning: %s\n", gst.ToString().c_str());
+            }
+        }
+
+        trt_bev_occ::VisualizerOptions vopts;
+        vopts.title = "TRT_BEV_OCC Pure-C++ | " + cli.config_file;
+        vopts.score_thresh = cli.vis_score_thresh;
+        vopts.infer_ms = last_infer_ms;
+
+        auto vst = trt_bev_occ::RenderPerceptionPng(scene, vopts, cli.vis_out_path);
+        auto vt1 = high_resolution_clock::now();
+        if (!vst.ok()) {
+            fprintf(stderr, "[Vis] ERROR: %s\n", vst.ToString().c_str());
+            CHECK_CUDA(cudaFree(imgs_dev));
+            return 1;
+        }
+        printf("[Vis] Pure-C++ PNG rendered -> %s (%.1f ms, zero Python!)\n",
+               cli.vis_out_path.c_str(), duration<double, std::milli>(vt1 - vt0).count());
+    }
+
     CHECK_CUDA(cudaFree(imgs_dev));
-    // bevdet.DoInfer(sampleData, ego_boxes, time); // only for inference time
+    return 0;
 }
 
-int main(int argc, char **argv){
-    // Use blocking sync instead of default spin-wait so host threads do not burn 100% CPU
-    // inside cuStreamSynchronize/cudaEventSynchronize while waiting for GPU inference.
+int main(int argc, char **argv) {
     cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
     Getinfo();
-    if(argc < 2){
-        printf("Need a configure yaml! Exit!\n");
+    if (argc < 2) {
+        printf("Usage: ./bevdemo <config.yaml> [options]\n"
+               "  --bench [frames]               Full GPU + Pipeline latency benchmark\n"
+               "  --pipeline [frames]            Double-buffer pipeline benchmark\n"
+               "  --frames <N>                   Run N sequential frames (e.g. 2 for 4D/Stereo)\n"
+               "  --eval-dataset <dir> <out>     Batch dataset evaluation\n"
+               "  --vis <out.png>                Render Pure-C++ dashboard PNG (zero Python!)\n"
+               "  --lidar <0.bin>                Optional LiDAR sweep overlay for --vis\n"
+               "  --gt <sample.yaml|boxes.txt>   Optional GT 3D box overlay for --vis\n"
+               "  --score <thresh>               Det3D visualization score threshold (default 0.25)\n");
         return 0;
     }
-    std::string config_file(argv[1]);
-    std::string mode = (argc >= 3) ? std::string(argv[2]) : "";
-    int pipe_frames = (argc >= 4) ? std::atoi(argv[3]) : 50;
-    YAML::Node config = YAML::LoadFile(config_file);
-    printf("Successful load config : %s!\n", config_file.c_str());
-    bool testNuscenes = config["TestNuscenes"].as<bool>();
-    if (mode == "--eval-dataset") {
-        std::string ds_dir = (argc >= 4) ? std::string(argv[3]) : "";
-        std::string out_dir = (argc >= 5) ? std::string(argv[4]) : "";
-        TestNuscenes(config, ds_dir, out_dir);
-    }
-    else if(testNuscenes){
-        TestNuscenes(config);
-    }
-    else{
-        TestSample(config, mode, pipe_frames);
+
+    CliOptions cli;
+    cli.config_file = argv[1];
+    for (int i = 2; i < argc; ++i) {
+        std::string arg(argv[i]);
+        if (arg == "--bench" || arg == "--pipeline") {
+            cli.mode = arg;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                cli.pipe_frames = std::max(1, std::atoi(argv[++i]));
+            }
+        } else if (arg == "--frames" && i + 1 < argc) {
+            cli.num_frames = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--eval-dataset") {
+            cli.mode = arg;
+            if (i + 1 < argc && argv[i + 1][0] != '-') cli.eval_ds_dir = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] != '-') cli.eval_out_dir = argv[++i];
+        } else if (arg == "--vis" && i + 1 < argc) {
+            cli.vis_out_path = argv[++i];
+        } else if (arg == "--lidar" && i + 1 < argc) {
+            cli.lidar_bin_path = argv[++i];
+        } else if (arg == "--gt" && i + 1 < argc) {
+            cli.gt_path = argv[++i];
+        } else if (arg == "--score" && i + 1 < argc) {
+            cli.vis_score_thresh = static_cast<float>(std::atof(argv[++i]));
+        }
     }
 
-    return 0;
+    YAML::Node config = YAML::LoadFile(cli.config_file);
+    printf("Successful load config : %s!\n", cli.config_file.c_str());
+    bool testNuscenes = config["TestNuscenes"] ? config["TestNuscenes"].as<bool>() : false;
+    if (cli.mode == "--eval-dataset") {
+        return TestNuscenes(config, cli.eval_ds_dir, cli.eval_out_dir);
+    } else if (testNuscenes && cli.vis_out_path.empty() && cli.mode.empty()) {
+        return TestNuscenes(config);
+    } else {
+        return TestSample(config, cli);
+    }
 }

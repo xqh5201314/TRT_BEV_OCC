@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "common.h"
+#include "status.h"
+#include "engine_manifest.h"
 #include "cpu_jpegdecoder.h"
 #include "data.h"
 #include "preprocess.h"
@@ -32,6 +34,9 @@
 #include "stereo_cost_volume_plugin.h"
 
 using namespace nvinfer1;
+using trt_bev_occ::TrtUniquePtr;
+using trt_bev_occ::EngineManifest;
+using trt_bev_occ::TensorSpecMeta;
 
 static Logger gLogger(ILogger::Severity::kERROR);
 
@@ -72,7 +77,6 @@ struct ExportProfileCfg {
     int stereo_channels = 64;
     int stereo_downsample = 4;
 
-    // Optional explicit overrides from YAML `trt_profile:`
     int ranks_min = -1, ranks_opt = -1, ranks_max = -1;
     int intervals_min = -1, intervals_opt = -1, intervals_max = -1;
 };
@@ -90,14 +94,12 @@ static bool isDirectory(const std::string &p) {
 static ExportProfileCfg LoadExportProfile(const std::string &yaml_path) {
     ExportProfileCfg c;
     if (yaml_path.empty()) {
-        // Default M1 calibration (backward-compatible with 2-arg ./export model.onnx model.engine)
         c.ranks_min = 1; c.ranks_opt = 305000; c.ranks_max = 370000;
         c.intervals_min = 1; c.intervals_opt = 22000; c.intervals_max = 30000;
         return c;
     }
 
     YAML::Node cfg = YAML::LoadFile(yaml_path);
-    // Allow passing either a top-level launcher yaml (with ModelConfig) or a direct cfgs/*.yaml
     if (cfg["ModelConfig"]) {
         cfg = YAML::LoadFile(cfg["ModelConfig"].as<std::string>());
     }
@@ -180,7 +182,6 @@ static ExportProfileCfg LoadExportProfile(const std::string &yaml_path) {
         if (tp["intervals_max"]) c.intervals_max = tp["intervals_max"].as<int>();
     }
 
-    // Derive dynamic frustum/cell bounds automatically when not explicitly overridden
     const int feat_h = std::max(1, c.img_h / c.down_sample);
     const int feat_w = std::max(1, c.img_w / c.down_sample);
     const int total_frustum = std::max(16, c.ncams * c.depth_num * feat_h * feat_w);
@@ -210,7 +211,10 @@ static bool hasDynamicDim(const Dims &d) {
 
 static size_t dimsVolume(const Dims &d) {
     size_t v = 1;
-    for (int i = 0; i < d.nbDims; ++i) v *= static_cast<size_t>(std::max(1, d.d[i]));
+    for (int i = 0; i < d.nbDims; ++i) {
+        int64_t dim = static_cast<int64_t>(d.d[i]);
+        v *= static_cast<size_t>(dim > 0 ? dim : 1);
+    }
     return v;
 }
 
@@ -234,7 +238,7 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
         if (hasDynamicDim(orig)) {
             int adj = std::max(1, cfg.adj_num);
             int temporal_c = cfg.bevpool_channels * std::max(1, cfg.bev_z);
-            Dims d;
+            Dims d{};
             d.nbDims = 5;
             d.d[0] = (orig.d[0] > 0) ? orig.d[0] : 1;
             d.d[1] = (orig.d[1] > 0) ? orig.d[1] : adj;
@@ -246,7 +250,7 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
     } else if (name == "transforms") {
         if (hasDynamicDim(orig)) {
             int adj = std::max(1, cfg.adj_num);
-            Dims d;
+            Dims d{};
             d.nbDims = orig.nbDims;
             if (orig.nbDims == 3) {
                 d.d[0] = (orig.d[0] > 0) ? orig.d[0] : 1;
@@ -312,11 +316,6 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
     }
 }
 
-// ============================================================================
-// INT8 Quantization Support: Explicit Q/DQ detection, Sensitive-layer FP16
-// preservation, and Real-Data LSS PTQ Calibrator (Entropy2 / MinMax)
-// ============================================================================
-
 static bool HasExplicitQDQ(const INetworkDefinition *network) {
     for (int i = 0; i < network->getNbLayers(); ++i) {
         LayerType t = network->getLayer(i)->getType();
@@ -340,7 +339,6 @@ static bool IsSensitiveName(const std::string &name) {
     for (const char *p : kPatterns) {
         if (name.find(p) != std::string::npos) return true;
     }
-    // CustomResNet BEV downsample convs have no BatchNorm and 3-4x wider activation scale than main branch
     if (name.find("img_bev_encoder_backbone") != std::string::npos &&
         name.find("downsample") != std::string::npos) {
         return true;
@@ -368,7 +366,6 @@ static void ProtectSensitiveLayersFP16(INetworkDefinition *network) {
             }
         }
     }
-    // Forward 1 hop through Transpose/Shuffle from bev_pool_v2 so the first sparse BEV layer stays FP16
     for (int i = 0; i < network->getNbLayers(); ++i) {
         ILayer *l = network->getLayer(i);
         if (l->getType() == LayerType::kSHUFFLE) {
@@ -383,8 +380,6 @@ static void ProtectSensitiveLayersFP16(INetworkDefinition *network) {
             }
         }
     }
-    // Propagate backward 3 hops through lightweight routing/elementwise/resize ops so FPN necks,
-    // DepthNet, OccHead tail, and Det3D heads stay FP16 even on anonymously named ONNX graphs.
     for (int hop = 0; hop < 3; ++hop) {
         std::set<const ITensor *> next_set = sensitive_tensors;
         for (int i = 0; i < network->getNbLayers(); ++i) {
@@ -414,8 +409,10 @@ static void ProtectSensitiveLayersFP16(INetworkDefinition *network) {
         ILayer *l = network->getLayer(i);
         LayerType t = l->getType();
         bool is_compute = (t == LayerType::kCONVOLUTION || t == LayerType::kDECONVOLUTION ||
-                           t == LayerType::kMATRIX_MULTIPLY || t == LayerType::kFULLY_CONNECTED ||
-                           t == LayerType::kSOFTMAX);
+                           t == LayerType::kMATRIX_MULTIPLY || t == LayerType::kSOFTMAX);
+#if NV_TENSORRT_MAJOR < 10
+        is_compute = is_compute || (t == LayerType::kFULLY_CONNECTED);
+#endif
         if (!is_compute) continue;
 
         std::string lname = l->getName() ? l->getName() : "";
@@ -578,6 +575,32 @@ struct CalibDataset {
     std::vector<std::vector<std::string>> sample_img_files;
 };
 
+static void LoadTimeSequenceSamples(const std::string &dir, const ExportProfileCfg &cfg,
+                                    std::vector<std::string> &cams, int max_samples,
+                                    std::string &cam_yaml_path, CalibDataset &ds) {
+    YAML::Node root = YAML::LoadFile(dir + "/time_sequence.yaml");
+    YAML::Node seq = (root.IsMap() && root["time_sequence"]) ? root["time_sequence"] : root;
+    if (!seq.IsSequence()) return;
+
+    for (size_t i = 0; i < seq.size() && static_cast<int>(ds.sample_img_files.size()) < max_samples; ++i) {
+        int idx = seq[i].as<int>();
+        char buf[64];
+        snprintf(buf, sizeof(buf), "/samples_info/sample%04d.yaml", idx);
+        std::string sp = dir + buf;
+        if (!pathExists(sp)) continue;
+        YAML::Node sn = YAML::LoadFile(sp);
+        camParams cp(sn, cfg.ncams, cams);
+        bool all_ok = true;
+        for (const auto &f : cp.imgs_file) {
+            if (!pathExists(f)) { all_ok = false; break; }
+        }
+        if (all_ok) {
+            if (ds.sample_img_files.empty()) cam_yaml_path = sp;
+            ds.sample_img_files.push_back(cp.imgs_file);
+        }
+    }
+}
+
 static CalibDataset LoadCalibDataset(const ExportProfileCfg &cfg, const std::string &calib_data, int max_samples) {
     CalibDataset ds;
     std::vector<std::string> cams = cfg.cams;
@@ -587,7 +610,6 @@ static CalibDataset LoadCalibDataset(const ExportProfileCfg &cfg, const std::str
     for (const auto &c : cams) default_imgs.push_back("sample0/imgs/" + c + ".jpg");
 
     if (!calib_data.empty() && !isDirectory(calib_data) && pathExists(calib_data)) {
-        // Launcher YAML (e.g. flashocc.yaml / bevdet.yaml)
         YAML::Node y = YAML::LoadFile(calib_data);
         if (y["CamConfig"]) cam_yaml_path = y["CamConfig"].as<std::string>();
         if (y["sample"]) {
@@ -604,51 +626,14 @@ static CalibDataset LoadCalibDataset(const ExportProfileCfg &cfg, const std::str
         }
         if (y["dataset_info"] && ds.sample_img_files.empty()) {
             std::string di = y["dataset_info"].as<std::string>();
-            if (isDirectory(di)) {
-                // fall through to nuScenes info dir logic below
-                YAML::Node ts = YAML::LoadFile(di + "/time_sequence.yaml");
-                for (size_t i = 0; i < ts.size() && static_cast<int>(ds.sample_img_files.size()) < max_samples; ++i) {
-                    int idx = ts[i].as<int>();
-                    char buf[64];
-                    snprintf(buf, sizeof(buf), "/samples_info/sample%04d.yaml", idx);
-                    std::string sp = di + buf;
-                    if (!pathExists(sp)) continue;
-                    YAML::Node sn = YAML::LoadFile(sp);
-                    camParams cp(sn, cfg.ncams, cams);
-                    bool all_ok = true;
-                    for (const auto &f : cp.imgs_file) {
-                        if (!pathExists(f)) { all_ok = false; break; }
-                    }
-                    if (all_ok) {
-                        if (ds.sample_img_files.empty()) cam_yaml_path = sp;
-                        ds.sample_img_files.push_back(cp.imgs_file);
-                    }
-                }
+            if (isDirectory(di) && pathExists(di + "/time_sequence.yaml")) {
+                LoadTimeSequenceSamples(di, cfg, cams, max_samples, cam_yaml_path, ds);
             }
         }
     } else if (!calib_data.empty() && isDirectory(calib_data)) {
-        // Check if nuScenes data_infos dir
         if (pathExists(calib_data + "/time_sequence.yaml")) {
-            YAML::Node ts = YAML::LoadFile(calib_data + "/time_sequence.yaml");
-            for (size_t i = 0; i < ts.size() && static_cast<int>(ds.sample_img_files.size()) < max_samples; ++i) {
-                int idx = ts[i].as<int>();
-                char buf[64];
-                snprintf(buf, sizeof(buf), "/samples_info/sample%04d.yaml", idx);
-                std::string sp = calib_data + buf;
-                if (!pathExists(sp)) continue;
-                YAML::Node sn = YAML::LoadFile(sp);
-                camParams cp(sn, cfg.ncams, cams);
-                bool all_ok = true;
-                for (const auto &f : cp.imgs_file) {
-                    if (!pathExists(f)) { all_ok = false; break; }
-                }
-                if (all_ok) {
-                    if (ds.sample_img_files.empty()) cam_yaml_path = sp;
-                    ds.sample_img_files.push_back(cp.imgs_file);
-                }
-            }
+            LoadTimeSequenceSamples(calib_data, cfg, cams, max_samples, cam_yaml_path, ds);
         } else {
-            // Flat 6-cam image directory (<dir>/<CAM>.jpg)
             std::vector<std::string> imgs;
             bool all_ok = true;
             for (const auto &c : cams) {
@@ -689,7 +674,6 @@ public:
                                       static_cast<float>(cfg_.img_w) / cfg_.src_w) + cfg_.resize_test;
         float offset_h = static_cast<float>(cfg_.crop_h) / resize_radio;
         float offset_w = static_cast<float>(cfg_.crop_w) / resize_radio;
-        // Match the actual declared input binding dtype of `img` (kHALF in FP16/INT8 DIRECT_IO mode, kFLOAT otherwise)
         int img_type_int = 0;
         for (int i = 0; i < network.getNbInputs(); ++i) {
             std::string n(network.getInput(i)->getName());
@@ -745,7 +729,6 @@ public:
                                       std::min(bytes, geom.cam_params.size() * sizeof(float)),
                                       cudaMemcpyHostToDevice));
             } else if (name == "transforms") {
-                // Identity 2x3 affine per adj frame: [1, 0, 0, 0, 1, 0]
                 std::vector<float> id_t(vol, 0.0f);
                 for (size_t k = 0; k + 5 < vol; k += 6) { id_t[k + 0] = 1.0f; id_t[k + 4] = 1.0f; }
                 CHECK_CUDA(cudaMemcpy(dev_ptr, id_t.data(), bytes, cudaMemcpyHostToDevice));
@@ -831,6 +814,44 @@ private:
     std::vector<char> cache_data_;
 };
 
+static void SaveEngineManifest(const std::string &trtFile,
+                               const std::string &onnxFile,
+                               const std::string &cfgFile,
+                               const std::string &precision,
+                               ICudaEngine *engine,
+                               IExecutionContext *context) {
+    EngineManifest manifest;
+    manifest.trt_version = NV_TENSORRT_VERSION;
+    manifest.cuda_version = CUDART_VERSION;
+    manifest.sm_arch = EngineManifest::CurrentGpuSmArch(0);
+    manifest.plugin_abi = trt_bev_occ::kPluginAbiVersion;
+    manifest.precision = precision;
+    manifest.onnx_file = onnxFile;
+    manifest.config_file = cfgFile;
+    manifest.config_digest = cfgFile.empty() ? "" : EngineManifest::ComputeFileFnv1a64(cfgFile);
+
+    int32_t nb = engine->getNbIOTensors();
+    for (int32_t i = 0; i < nb; ++i) {
+        const char *name = engine->getIOTensorName(i);
+        TensorSpecMeta meta;
+        meta.name = name;
+        meta.is_input = (engine->getTensorIOMode(name) == TensorIOMode::kINPUT);
+        meta.dtype = dataTypeToString(engine->getTensorDataType(name));
+        meta.shape = shapeToString(context->getTensorShape(name));
+        manifest.tensors.push_back(std::move(meta));
+    }
+
+    std::string mpath = EngineManifest::ManifestPathForEngine(trtFile);
+    auto st = manifest.Save(mpath);
+    if (st.ok()) {
+        printf("[Export] Wrote versioned manifest: %s (TRT %d, CUDA %d, sm_%d, plugin_abi=v%d)\n",
+               mpath.c_str(), manifest.trt_version, manifest.cuda_version,
+               manifest.sm_arch, manifest.plugin_abi);
+    } else {
+        fprintf(stderr, "[Export] Warning: %s\n", st.ToString().c_str());
+    }
+}
+
 int main(int argc, char *argv[]) {
     if (argc < 3) {
         printf("Usage: ./export model.onnx model.engine [cfgs/model.yaml] [options]\n"
@@ -838,6 +859,7 @@ int main(int argc, char *argv[]) {
                "  --fp16                      Build FP16 engine (default)\n"
                "  --fp32                      Build FP32 engine\n"
                "  --int8                      Build INT8+FP16 mixed-precision engine (auto Q/DQ or C++ PTQ)\n"
+               "  --force                     Overwrite existing .engine file instead of loading it\n"
                "  --calib-algo entropy|minmax PTQ calibration algorithm (default: entropy)\n"
                "  --calib-data <yaml|dir>     Calibration launcher YAML, nuScenes data_infos dir, or 6-cam jpg dir\n"
                "  --calib-cache <file>        PTQ calibration cache path (default: <model.engine>.calib)\n"
@@ -851,6 +873,7 @@ int main(int argc, char *argv[]) {
     std::string cfgFile;
     bool use_fp16 = true;
     bool use_int8 = false;
+    bool force_rebuild = false;
     bool keep_sensitive_fp16 = true;
     std::string calib_algo = "entropy";
     std::string calib_data;
@@ -868,6 +891,8 @@ int main(int argc, char *argv[]) {
         } else if (arg == "--int8") {
             use_int8 = true;
             use_fp16 = true;
+        } else if (arg == "--force") {
+            force_rebuild = true;
         } else if (arg == "--int8-all") {
             keep_sensitive_fp16 = false;
         } else if (arg == "--calib-algo" && i + 1 < argc) {
@@ -888,45 +913,59 @@ int main(int argc, char *argv[]) {
         calib_cache = trtFile + ".calib";
     }
 
+    const std::string precision_str = use_int8 ? "INT8+FP16" : (use_fp16 ? "FP16" : "FP32");
     ExportProfileCfg prof_cfg = LoadExportProfile(cfgFile);
+    printf("[Export] TensorRT %d.%d.%d | CUDA %d | GPU sm_%d\n",
+           NV_TENSORRT_MAJOR, NV_TENSORRT_MINOR, NV_TENSORRT_PATCH,
+           CUDART_VERSION, EngineManifest::CurrentGpuSmArch(0));
     if (!cfgFile.empty()) {
         printf("[Export] Loaded config: %s (img=%dx3x%dx%d, depth=%d, bev=%dx%dx%d, adj=%d, stereo=%d, mode=%s)\n",
                cfgFile.c_str(), prof_cfg.ncams, prof_cfg.img_h, prof_cfg.img_w,
                prof_cfg.depth_num, prof_cfg.bev_h, prof_cfg.bev_w, prof_cfg.bev_z,
                prof_cfg.use_adj ? prof_cfg.adj_num : 0, prof_cfg.use_stereo ? 1 : 0,
-               use_int8 ? "INT8+FP16" : (use_fp16 ? "FP16" : "FP32"));
+               precision_str.c_str());
         printf("[Export] Dynamic profile: ranks=[%d, %d, %d], intervals=[%d, %d, %d]\n",
                prof_cfg.ranks_min, prof_cfg.ranks_opt, prof_cfg.ranks_max,
                prof_cfg.intervals_min, prof_cfg.intervals_opt, prof_cfg.intervals_max);
     }
 
     CHECK_CUDA(cudaSetDevice(0));
-    ICudaEngine *engine = nullptr;
-    std::vector<Dims> opt_shapes;
+    TrtUniquePtr<IRuntime> runtime;
+    TrtUniquePtr<ICudaEngine> engine;
+    std::map<std::string, Dims> opt_shapes_by_name;
 
-    if (access(trtFile.c_str(), F_OK) == 0) {
+    if (!force_rebuild && access(trtFile.c_str(), F_OK) == 0) {
         std::ifstream engineFile(trtFile, std::ios::binary);
         engineFile.seekg(0, engineFile.end);
-        long int fsize = engineFile.tellg();
+        std::streamoff fsize = engineFile.tellg();
         engineFile.seekg(0, engineFile.beg);
-        std::vector<char> engineString(fsize);
+        std::vector<char> engineString(static_cast<size_t>(std::max<std::streamoff>(0, fsize)));
         engineFile.read(engineString.data(), fsize);
         if (engineString.empty()) {
-            std::cout << "Failed getting serialized engine!" << std::endl;
+            std::cerr << "Failed getting serialized engine!" << std::endl;
             return 1;
         }
         std::cout << "Succeeded getting serialized engine!" << std::endl;
-        IRuntime *runtime{createInferRuntime(gLogger)};
-        engine = runtime->deserializeCudaEngine(engineString.data(), fsize);
-        if (engine == nullptr) {
-            std::cout << "Failed loading engine!" << std::endl;
+        runtime.reset(createInferRuntime(gLogger));
+        engine.reset(runtime->deserializeCudaEngine(engineString.data(), engineString.size()));
+        if (!engine) {
+            std::cerr << "Failed loading engine (incompatible TRT version? pass --force to rebuild)!" << std::endl;
             return 1;
         }
         std::cout << "Succeeded loading engine!" << std::endl;
     } else {
-        IBuilder *builder = createInferBuilder(gLogger);
-        INetworkDefinition *network = builder->createNetworkV2(1U << int(NetworkDefinitionCreationFlag::kEXPLICIT_BATCH));
-        IBuilderConfig *config = builder->createBuilderConfig();
+        TrtUniquePtr<IBuilder> builder(createInferBuilder(gLogger));
+        if (!builder) {
+            std::cerr << "Failed creating TensorRT builder!" << std::endl;
+            return 1;
+        }
+#if NV_TENSORRT_MAJOR >= 10
+        uint32_t net_flags = 0U;
+#else
+        uint32_t net_flags = 1U << static_cast<uint32_t>(NetworkDefinitionCreationFlag::kEXPLICIT_BATCH);
+#endif
+        TrtUniquePtr<INetworkDefinition> network(builder->createNetworkV2(net_flags));
+        TrtUniquePtr<IBuilderConfig> config(builder->createBuilderConfig());
         config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, workspace_gb << 30UL);
         if (use_fp16) {
             config->setFlag(BuilderFlag::kFP16);
@@ -934,16 +973,18 @@ int main(int argc, char *argv[]) {
         if (use_int8) {
             config->setFlag(BuilderFlag::kINT8);
         }
+#if NV_TENSORRT_MAJOR < 10
         config->setFlag(BuilderFlag::kDIRECT_IO);
+#endif
         config->setAvgTimingIterations(4);
         config->setProfilingVerbosity(ProfilingVerbosity::kDETAILED);
 
-        nvonnxparser::IParser *parser = nvonnxparser::createParser(*network, gLogger);
-        if (!parser->parseFromFile(onnxFile.c_str(), int(gLogger.reportable_severity))) {
-            std::cout << "Failed parsing .onnx file!" << std::endl;
+        TrtUniquePtr<nvonnxparser::IParser> parser(nvonnxparser::createParser(*network, gLogger));
+        if (!parser->parseFromFile(onnxFile.c_str(), static_cast<int>(gLogger.reportableSeverity))) {
+            std::cerr << "Failed parsing .onnx file: " << onnxFile << std::endl;
             for (int i = 0; i < parser->getNbErrors(); ++i) {
                 auto *error = parser->getError(i);
-                std::cout << int(error->code()) << ":" << error->desc() << std::endl;
+                std::cerr << static_cast<int>(error->code()) << ": " << error->desc() << std::endl;
             }
             return 1;
         }
@@ -952,12 +993,10 @@ int main(int argc, char *argv[]) {
         IOptimizationProfile *profile = builder->createOptimizationProfile();
         bool need_profile = false;
         int nbInputs = network->getNbInputs();
-        opt_shapes.resize(nbInputs);
 
         for (int i = 0; i < nbInputs; ++i) {
             ITensor *it = network->getInput(i);
             std::string name(it->getName());
-            // Zero-copy FP16 input for image & temporal BEV/stereo feature buffers
             if (use_fp16 && (name == "img" || name == "images" ||
                              name == "adj_feats" || name == "prev_stereo_feat" ||
                              name == "adj_stereo_feat")) {
@@ -965,7 +1004,7 @@ int main(int argc, char *argv[]) {
             }
             Dims d_min, d_opt, d_max;
             ResolveInputProfile(it, prof_cfg, d_min, d_opt, d_max);
-            opt_shapes[i] = d_opt;
+            opt_shapes_by_name[name] = d_opt;
             if (hasDynamicDim(it->getDimensions())) {
                 need_profile = true;
             }
@@ -977,7 +1016,6 @@ int main(int argc, char *argv[]) {
                       << " opt=" << shapeToString(d_opt)
                       << " max=" << shapeToString(d_max) << std::endl;
         }
-        // Keep temporal output feature buffers FP16 when FP16 mode is active
         if (use_fp16) {
             for (int i = 0; i < network->getNbOutputs(); ++i) {
                 ITensor *ot = network->getOutput(i);
@@ -991,19 +1029,18 @@ int main(int argc, char *argv[]) {
             config->addOptimizationProfile(profile);
         }
 
-        // INT8 configuration: Explicit Q/DQ vs Implicit PTQ Calibration
         std::unique_ptr<IInt8Calibrator> calibrator;
         if (use_int8) {
-            bool is_explicit_qdq = HasExplicitQDQ(network);
+            bool is_explicit_qdq = HasExplicitQDQ(network.get());
             if (is_explicit_qdq) {
-                printf("[INT8-QDQ] Detected explicit QuantizeLinear/DequantizeLinear nodes -> Explicit Quantization mode (no calibrator needed)\n");
+                printf("[INT8-QDQ] Detected explicit QuantizeLinear/DequantizeLinear nodes -> Explicit Quantization mode\n");
                 config->setInt8Calibrator(nullptr);
             } else {
                 printf("[INT8-PTQ] No Q/DQ nodes found -> Running C++ PTQ calibration (algo=%s, cache=%s)\n",
                        calib_algo.c_str(), calib_cache.c_str());
                 if (keep_sensitive_fp16) {
                     config->setFlag(BuilderFlag::kPREFER_PRECISION_CONSTRAINTS);
-                    ProtectSensitiveLayersFP16(network);
+                    ProtectSensitiveLayersFP16(network.get());
                 }
                 CalibDataset ds = LoadCalibDataset(prof_cfg, calib_data, calib_samples);
                 printf("[INT8-PTQ] Loaded %zu real 6-cam calibration frame(s)\n", ds.sample_img_files.size());
@@ -1018,7 +1055,7 @@ int main(int argc, char *argv[]) {
                 for (int i = 0; i < nbInputs; ++i) {
                     ITensor *it = network->getInput(i);
                     std::string name(it->getName());
-                    Dims d = opt_shapes[i];
+                    Dims d = opt_shapes_by_name[name];
                     if ((name == "ranks_depth" || name == "ranks_feat" || name == "ranks_bev") && !geom.ranks_bev.empty()) {
                         d = Dims{1, {static_cast<int32_t>(geom.ranks_bev.size())}};
                     } else if ((name == "interval_starts" || name == "interval_lengths") && !geom.interval_starts.empty()) {
@@ -1043,87 +1080,96 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        IHostMemory *engineString = builder->buildSerializedNetwork(*network, *config);
-        if (engineString == nullptr || engineString->size() == 0) {
-            std::cout << "Failed building serialized engine!" << std::endl;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        TrtUniquePtr<IHostMemory> engineString(builder->buildSerializedNetwork(*network, *config));
+        auto t1 = std::chrono::high_resolution_clock::now();
+        if (!engineString || engineString->size() == 0) {
+            std::cerr << "Failed building serialized engine!" << std::endl;
             return 1;
         }
-        std::cout << "Succeeded building serialized engine!" << std::endl;
+        double build_sec = std::chrono::duration<double>(t1 - t0).count();
+        printf("Succeeded building serialized engine in %.2f s (%.2f MB)!\n",
+               build_sec, engineString->size() / (1024.0 * 1024.0));
 
-        IRuntime *runtime{createInferRuntime(gLogger)};
-        engine = runtime->deserializeCudaEngine(engineString->data(), engineString->size());
-        if (engine == nullptr) {
-            std::cout << "Failed building engine!" << std::endl;
+        runtime.reset(createInferRuntime(gLogger));
+        engine.reset(runtime->deserializeCudaEngine(engineString->data(), engineString->size()));
+        if (!engine) {
+            std::cerr << "Failed deserializing newly built engine!" << std::endl;
             return 1;
         }
-        std::cout << "Succeeded building engine!" << std::endl;
 
-        std::ofstream engineFile(trtFile, std::ios::binary);
+        std::ofstream engineFile(trtFile, std::ios::binary | std::ios::trunc);
         if (!engineFile) {
-            std::cout << "Failed opening file to write" << std::endl;
+            std::cerr << "Failed opening file to write: " << trtFile << std::endl;
             return 1;
         }
-        engineFile.write(static_cast<char *>(engineString->data()), engineString->size());
+        engineFile.write(static_cast<const char *>(engineString->data()),
+                         static_cast<std::streamsize>(engineString->size()));
         if (engineFile.fail()) {
-            std::cout << "Failed saving .plan file!" << std::endl;
+            std::cerr << "Failed saving .engine file!" << std::endl;
             return 1;
         }
-        std::cout << "Succeeded saving .plan file!" << std::endl;
+        std::cout << "Succeeded saving engine: " << trtFile << std::endl;
     }
 
-    // Sanity-check execution with opt_shapes
-    IExecutionContext *context = engine->createExecutionContext();
-    int nBinding = engine->getNbBindings();
-    int nInput = 0;
-    for (int i = 0; i < nBinding; ++i) {
-        if (engine->bindingIsInput(i)) {
-            if (static_cast<size_t>(nInput) < opt_shapes.size()) {
-                context->setBindingDimensions(i, opt_shapes[nInput]);
-            } else {
-                Dims d = engine->getProfileDimensions(i, 0, OptProfileSelector::kOPT);
-                if (d.nbDims > 0) context->setBindingDimensions(i, d);
+    // Native TensorRT 10.9 Tensor-Name Execution Sanity Check
+    TrtUniquePtr<IExecutionContext> context(engine->createExecutionContext());
+    const int32_t nbTensors = engine->getNbIOTensors();
+    std::vector<std::string> tensorNames(nbTensors);
+
+    for (int32_t i = 0; i < nbTensors; ++i) {
+        const char *name = engine->getIOTensorName(i);
+        tensorNames[i] = name;
+        if (engine->getTensorIOMode(name) == TensorIOMode::kINPUT) {
+            Dims d = engine->getTensorShape(name);
+            if (opt_shapes_by_name.count(name)) {
+                d = opt_shapes_by_name[name];
+            } else if (hasDynamicDim(d)) {
+                d = engine->getProfileShape(name, 0, OptProfileSelector::kOPT);
             }
-            nInput++;
+            if (!context->setInputShape(name, d)) {
+                std::cerr << "Failed setInputShape for " << name << std::endl;
+                return 1;
+            }
         }
     }
 
     std::cout << "Binding all? " << (context->allInputDimensionsSpecified() ? "Yes" : "No") << std::endl;
-    for (int i = 0; i < nBinding; ++i) {
-        bool is_in = engine->bindingIsInput(i);
-        std::cout << "Bind[" << i << (is_in ? "]:i[" : "]:o[") << i << "]->"
-                  << dataTypeToString(engine->getBindingDataType(i)) << " "
-                  << shapeToString(context->getBindingDimensions(i)) << " "
-                  << engine->getBindingName(i) << std::endl;
+    std::vector<size_t> vTensorBytes(nbTensors, 0);
+    for (int32_t i = 0; i < nbTensors; ++i) {
+        const char *name = tensorNames[i].c_str();
+        bool is_in = (engine->getTensorIOMode(name) == TensorIOMode::kINPUT);
+        Dims dim = context->getTensorShape(name);
+        DataType dt = engine->getTensorDataType(name);
+        vTensorBytes[i] = dimsVolume(dim) * dataTypeToSize(dt);
+        std::cout << "Tensor[" << i << (is_in ? "]:IN  " : "]:OUT ")
+                  << dataTypeToString(dt) << " " << shapeToString(dim) << " "
+                  << name << " (" << vTensorBytes[i] << " bytes)" << std::endl;
     }
 
-    std::vector<size_t> vBindingSize(nBinding, 0);
-    for (int i = 0; i < nBinding; ++i) {
-        Dims dim = context->getBindingDimensions(i);
-        size_t sz = dimsVolume(dim);
-        vBindingSize[i] = sz * dataTypeToSize(engine->getBindingDataType(i));
-        printf("id : %d, %zu\n", i, vBindingSize[i]);
-    }
+    // Save versioned EngineManifest alongside the .engine file
+    SaveEngineManifest(trtFile, onnxFile, cfgFile, precision_str, engine.get(), context.get());
 
-    std::vector<void *> vBufferH(static_cast<size_t>(nBinding), nullptr);
-    std::vector<void *> vBufferD(static_cast<size_t>(nBinding), nullptr);
-    for (int i = 0; i < nBinding; ++i) {
-        vBufferH[i] = new char[vBindingSize[i]];
-        memset(vBufferH[i], 0, vBindingSize[i]);
-        CHECK_CUDA(cudaMalloc(&vBufferD[i], vBindingSize[i]));
-        if (engine->bindingIsInput(i)) {
-            CHECK_CUDA(cudaMemcpy(vBufferD[i], vBufferH[i], vBindingSize[i], cudaMemcpyHostToDevice));
+    std::vector<trt_bev_occ::CudaDeviceBuffer> devBufs(nbTensors);
+    for (int32_t i = 0; i < nbTensors; ++i) {
+        auto st = devBufs[i].Allocate(vTensorBytes[i]);
+        if (!st.ok()) {
+            std::cerr << "CUDA alloc failed: " << st.ToString() << std::endl;
+            return 1;
         }
+        CHECK_CUDA(cudaMemset(devBufs[i].get(), 0, vTensorBytes[i]));
+        context->setTensorAddress(tensorNames[i].c_str(), devBufs[i].get());
     }
 
-    context->executeV2(vBufferD.data());
-
-    for (int i = 0; i < nBinding; ++i) {
-        if (!engine->bindingIsInput(i)) {
-            CHECK_CUDA(cudaMemcpy(vBufferH[i], vBufferD[i], vBindingSize[i], cudaMemcpyDeviceToHost));
-        }
-        CHECK_CUDA(cudaFree(vBufferD[i]));
-        delete[] static_cast<char *>(vBufferH[i]);
+    cudaStream_t stream = nullptr;
+    CHECK_CUDA(cudaStreamCreate(&stream));
+    if (!context->enqueueV3(stream)) {
+        std::cerr << "Sanity-check enqueueV3 failed!" << std::endl;
+        cudaStreamDestroy(stream);
+        return 1;
     }
-
+    CHECK_CUDA(cudaStreamSynchronize(stream));
+    CHECK_CUDA(cudaStreamDestroy(stream));
+    std::cout << "[Export] TRT 10 enqueueV3 sanity check PASSED!" << std::endl;
     return 0;
 }

@@ -33,15 +33,10 @@ camParams::camParams(const YAML::Node &config, int n, std::vector<std::string> &
     cams2ego_trans.clear();
     
     for(std::string name : cams_name){
-        printf("%s   \n", config["cams"][name]["data_path"].as<std::string>().c_str());
         imgs_file.push_back(config["cams"][name]["data_path"].as<std::string>());
-
-        //
         cams_intrin.push_back(fromYamlMatrix3f(config["cams"][name]["cam_intrinsic"]));
         cams2ego_rot.push_back(fromYamlQuater(config["cams"][name]["sensor2ego_rotation"]));
         cams2ego_trans.push_back(fromYamlTrans(config["cams"][name]["sensor2ego_translation"]));
-        //
-
     }
 }
 
@@ -136,7 +131,10 @@ const camsData& DataLoader::data(int idx, bool time_order){
 }
 
 DataLoader::~DataLoader(){
-    CHECK_CUDA(cudaFree(imgs_dev));
+    if (imgs_dev) {
+        cudaFree(imgs_dev);
+        imgs_dev = nullptr;
+    }
 }
 
 

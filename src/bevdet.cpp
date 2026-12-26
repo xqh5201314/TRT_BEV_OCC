@@ -4,12 +4,14 @@
 #include <algorithm>
 #include <fstream>
 #include <chrono>
+#include <cmath>
 #include <cuda_fp16.h>
 
 #include <thrust/sort.h>
 #include <thrust/functional.h>
 
 #include "bevdet.h"
+#include "nvtx_utils.h"
 
 #include "alignbev_plugin.h"
 #include "bevpool_plugin.h"
@@ -22,69 +24,133 @@
 
 using std::chrono::duration;
 using std::chrono::high_resolution_clock;
+using trt_bev_occ::EngineManifest;
+using trt_bev_occ::FrameworkLogger;
+using trt_bev_occ::LogLevel;
+using trt_bev_occ::Status;
+using trt_bev_occ::TrtUniquePtr;
 
+namespace {
 
-BEVDet::BEVDet(const std::string &config_file, int n_img,               
-               std::vector<Eigen::Matrix3f> _cams_intrin, 
-               std::vector<Eigen::Quaternion<float>> _cams2ego_rot, 
+size_t DimsVolume(const nvinfer1::Dims& d) {
+    if (d.nbDims <= 0) return 0;
+    size_t v = 1;
+    for (int i = 0; i < d.nbDims; ++i) {
+        if (d.d[i] <= 0) return 0;
+        v *= static_cast<size_t>(d.d[i]);
+    }
+    return v;
+}
+
+bool HasDynamicDim(const nvinfer1::Dims& d) {
+    for (int i = 0; i < d.nbDims; ++i) {
+        if (d.d[i] < 0) return true;
+    }
+    return false;
+}
+
+void PrintDim(const nvinfer1::Dims& dim) {
+    for (int i = 0; i < dim.nbDims; ++i) {
+        printf("%lld%c", static_cast<long long>(dim.d[i]), i == dim.nbDims - 1 ? '\n' : ' ');
+    }
+}
+
+struct DummyProfiler : public nvinfer1::IProfiler {
+    void reportLayerTime(const char*, float) noexcept override {}
+};
+
+struct LayerProfiler : public nvinfer1::IProfiler {
+    struct Entry {
+        float total_ms = 0.0f;
+        int count = 0;
+    };
+    std::map<std::string, Entry> records;
+    std::vector<std::string> order;
+    bool enabled = false;
+
+    void reportLayerTime(const char* layerName, float ms) noexcept override {
+        if (!enabled || !layerName) return;
+        auto it = records.find(layerName);
+        if (it == records.end()) {
+            order.push_back(layerName);
+            records[layerName] = Entry{ms, 1};
+        } else {
+            it->second.total_ms += ms;
+            it->second.count += 1;
+        }
+    }
+};
+
+}  // namespace
+
+BEVDet::BEVDet(const std::string &config_file, int n_img,
+               std::vector<Eigen::Matrix3f> _cams_intrin,
+               std::vector<Eigen::Quaternion<float>> _cams2ego_rot,
                std::vector<Eigen::Translation3f> _cams2ego_trans,
                const std::string &engine_file,
-               YAML::Node &config) : 
-               cams_intrin(_cams_intrin), 
-               cams2ego_rot(_cams2ego_rot), 
-               cams2ego_trans(_cams2ego_trans),
-               cam_params_host(nullptr)
-               {
+               YAML::Node &config,
+               int device_id,
+               bool verify_manifest)
+    : device_id_(device_id),
+      cams_intrin(std::move(_cams_intrin)),
+      cams2ego_rot(std::move(_cams2ego_rot)),
+      cams2ego_trans(std::move(_cams2ego_trans)) {
+    TRT_NVTX_SCOPE("BEVDet::Init");
 
-    is_load_input_from_torch = config["is_load_input_from_torch"].as<bool>();
-    is_result_save = config["is_result_save"].as<bool>();
-    debug_file_save_path = config["debug_file_save_path"].as<std::string>();
-    debug_in_from_torch_path = config["debug_in_from_torch_path"].as<std::string>();
-
-    InitParams(config_file);
-    if(n_img != N_img){
-        printf("BEVDet need %d images, but given %d images!", N_img, n_img);
+    cudaError_t dev_err = cudaSetDevice(device_id_);
+    if (dev_err != cudaSuccess) {
+        init_status_ = Status::CudaError(dev_err, __FILE__, __LINE__);
+        return;
     }
+
+    is_load_input_from_torch = config["is_load_input_from_torch"] ? config["is_load_input_from_torch"].as<bool>() : false;
+    is_result_save = config["is_result_save"] ? config["is_result_save"].as<bool>() : false;
+    debug_file_save_path = config["debug_file_save_path"] ? config["debug_file_save_path"].as<std::string>() : "c++_output/";
+    debug_in_from_torch_path = config["debug_in_from_torch_path"] ? config["debug_in_from_torch_path"].as<std::string>() : "";
+
+    init_status_ = InitParams(config_file);
+    if (!init_status_.ok()) return;
+
+    if (n_img != N_img || static_cast<int>(cams_intrin.size()) != N_img ||
+        static_cast<int>(cams2ego_rot.size()) != N_img ||
+        static_cast<int>(cams2ego_trans.size()) != N_img) {
+        init_status_ = Status::InvalidArgument(
+            "Camera count mismatch: model expects " + std::to_string(N_img) +
+            " cameras, got " + std::to_string(n_img));
+        return;
+    }
+
     auto start = high_resolution_clock::now();
+    std::vector<int> ranks_bev_vec, ranks_depth_vec, ranks_feat_vec;
+    std::vector<int> interval_starts_vec, interval_lengths_vec;
 
-    std::shared_ptr<int> ranks_bev_ptr = nullptr;
-    std::shared_ptr<int> ranks_depth_ptr = nullptr;
-    std::shared_ptr<int> ranks_feat_ptr = nullptr;
-    std::shared_ptr<int> interval_starts_ptr = nullptr;
-    std::shared_ptr<int> interval_lengths_ptr = nullptr;
-
-    
     if (!is_load_input_from_torch) {
-        InitViewTransformer(ranks_bev_ptr, ranks_depth_ptr, ranks_feat_ptr, 
-                                    interval_starts_ptr, interval_lengths_ptr);
-    }
-    else
-    {
+        InitViewTransformer(ranks_bev_vec, ranks_depth_vec, ranks_feat_vec,
+                            interval_starts_vec, interval_lengths_vec);
+    } else {
         valid_feat_num = 302255;
-        int* ranks_depth_host = new int[valid_feat_num];
-        int* ranks_feat_host = new int[valid_feat_num];
-        int* ranks_bev_host = new int[valid_feat_num];
         unique_bev_num = 22092;
-        int* interval_starts_host_ptr = new int[unique_bev_num];
-        int* interval_lengths_host_ptr = new int[unique_bev_num];
-        ranks_bev_ptr.reset(ranks_bev_host);
-        ranks_depth_ptr.reset(ranks_depth_host);
-        ranks_feat_ptr.reset(ranks_feat_host);
-        interval_starts_ptr.reset(interval_starts_host_ptr);
-        interval_lengths_ptr.reset(interval_lengths_host_ptr);
-        ReadPtrTxt(debug_in_from_torch_path+"params_for_lss/ranks_bev.txt", ranks_bev_ptr.get(), valid_feat_num);
-        ReadPtrTxt(debug_in_from_torch_path+"params_for_lss/ranks_depth.txt", ranks_depth_ptr.get(), valid_feat_num);
-        ReadPtrTxt(debug_in_from_torch_path+"params_for_lss/ranks_feat.txt", ranks_feat_ptr.get(), valid_feat_num);
-        ReadPtrTxt(debug_in_from_torch_path+"params_for_lss/interval_starts.txt", interval_starts_ptr.get(), unique_bev_num);
-        ReadPtrTxt(debug_in_from_torch_path+"params_for_lss/interval_lengths.txt", interval_lengths_ptr.get(), unique_bev_num);
+        ranks_bev_vec.resize(valid_feat_num);
+        ranks_depth_vec.resize(valid_feat_num);
+        ranks_feat_vec.resize(valid_feat_num);
+        interval_starts_vec.resize(unique_bev_num);
+        interval_lengths_vec.resize(unique_bev_num);
+        ReadPtrTxt(debug_in_from_torch_path + "params_for_lss/ranks_bev.txt", ranks_bev_vec.data(), valid_feat_num);
+        ReadPtrTxt(debug_in_from_torch_path + "params_for_lss/ranks_depth.txt", ranks_depth_vec.data(), valid_feat_num);
+        ReadPtrTxt(debug_in_from_torch_path + "params_for_lss/ranks_feat.txt", ranks_feat_vec.data(), valid_feat_num);
+        ReadPtrTxt(debug_in_from_torch_path + "params_for_lss/interval_starts.txt", interval_starts_vec.data(), unique_bev_num);
+        ReadPtrTxt(debug_in_from_torch_path + "params_for_lss/interval_lengths.txt", interval_lengths_vec.data(), unique_bev_num);
     }
-    
     auto end = high_resolution_clock::now();
-    duration<float> t = end - start;
-    printf("InitVewTransformer cost time : %.4lf ms\n", t.count() * 1000);
+    printf("InitViewTransformer cost time : %.4lf ms\n", duration<double, std::milli>(end - start).count());
 
-    InitEngine(engine_file); // FIXME
-    MallocDeviceMemory();
+    init_status_ = InitEngine(engine_file, verify_manifest);
+    if (!init_status_.ok()) return;
+
+    init_status_ = MallocDeviceMemory();
+    if (!init_status_.ok()) return;
+
+    BindAllTensorAddresses();
 
     if (pred_det3d) {
         int det_h = bev_h;
@@ -92,10 +158,10 @@ BEVDet::BEVDet(const std::string &config_file, int n_img,
         int reg_idx = buffer_map.count("reg_0") ? buffer_map["reg_0"]
                     : (buffer_map.count("reg") ? buffer_map["reg"] : -1);
         if (reg_idx >= 0) {
-            nvinfer1::Dims rdim = trt_context->getBindingDimensions(reg_idx);
+            nvinfer1::Dims rdim = trt_context->getTensorShape(tensor_names_[reg_idx].c_str());
             if (rdim.nbDims >= 4 && rdim.d[2] > 0 && rdim.d[3] > 0) {
-                det_h = rdim.d[2];
-                det_w = rdim.d[3];
+                det_h = static_cast<int>(rdim.d[2]);
+                det_w = static_cast<int>(rdim.d[3]);
             }
         }
         float det_x_step = (x_end - x_start) / static_cast<float>(det_w);
@@ -103,26 +169,41 @@ BEVDet::BEVDet(const std::string &config_file, int n_img,
         printf("[BEVDet] Det3D Head: %zu tasks, %d classes, grid=%dx%d (step=%.3f,%.3f), dtype=%s\n",
                class_num_pre_task.size(), class_num, det_h, det_w, det_x_step, det_y_step,
                det3d_output_fp16 ? "FP16" : "FP32");
-        postprocess_ptr.reset(new PostprocessGPU(class_num, score_thresh, nms_overlap_thresh,
-                                                 nms_pre_maxnum, nms_post_maxnum, down_sample,
-                                                 det_h, det_w, det_x_step, det_y_step, x_start,
-                                                 y_start, class_num_pre_task, nms_rescale_factor,
-                                                 nms_thr_per_task));
+        postprocess_ptr = std::make_unique<PostprocessGPU>(
+            class_num, score_thresh, nms_overlap_thresh,
+            nms_pre_maxnum, nms_post_maxnum, down_sample,
+            det_h, det_w, det_x_step, det_y_step, x_start,
+            y_start, class_num_pre_task, nms_rescale_factor,
+            nms_thr_per_task);
     }
 
-    img_binding_idx = buffer_map.count("img") ? buffer_map["img"] : buffer_map["images"];
-    preprocess_ptr->type_int = int(trt_engine->getBindingDataType(img_binding_idx));
-    CHECK_CUDA(cudaStreamCreateWithFlags(&infer_stream, cudaStreamNonBlocking));
+    if (buffer_map.count("img")) {
+        img_binding_idx = buffer_map["img"];
+        img_tensor_name_ = "img";
+    } else if (buffer_map.count("images")) {
+        img_binding_idx = buffer_map["images"];
+        img_tensor_name_ = "images";
+    } else {
+        init_status_ = Status::IncompatibleEngine("Engine missing input tensor 'img' or 'images'");
+        return;
+    }
+
+    preprocess_ptr->type_int = static_cast<int>(trt_engine->getTensorDataType(img_tensor_name_.c_str()));
+    cudaError_t serr = cudaStreamCreateWithFlags(&infer_stream, cudaStreamNonBlocking);
+    if (serr != cudaSuccess) {
+        init_status_ = Status::CudaError(serr, __FILE__, __LINE__);
+        return;
+    }
+
     if (pred_occ) {
-        // Dynamically infer Dz & total voxel count from actual cls_occ_label binding
         if (buffer_map.count("cls_occ_label")) {
-            nvinfer1::Dims occ_dim = trt_context->getBindingDimensions(buffer_map["cls_occ_label"]);
+            nvinfer1::Dims occ_dim = trt_context->getTensorShape("cls_occ_label");
             size_t total_vox = 1;
             for (int d = 0; d < occ_dim.nbDims; ++d) {
-                total_vox *= static_cast<size_t>(std::max(1, occ_dim.d[d]));
+                total_vox *= static_cast<size_t>(std::max<int64_t>(1, occ_dim.d[d]));
             }
             if (occ_dim.nbDims >= 4 && occ_dim.d[3] > 0) {
-                occ_z = occ_dim.d[3];
+                occ_z = static_cast<int>(occ_dim.d[3]);
             }
             occ_voxel_num = total_vox;
         } else {
@@ -133,103 +214,95 @@ BEVDet::BEVDet(const std::string &config_file, int n_img,
     }
 
     if (pred_panoptic && pred_occ && buffer_map.count("inst_center") && buffer_map.count("inst_offset")) {
-        panoptic_post_ptr.reset(new PanopticPostprocessGPU(
+        panoptic_post_ptr = std::make_unique<PanopticPostprocessGPU>(
             bev_h, bev_w, occ_z,
             panoptic_thing_classes,
             panoptic_center_thresh,
             panoptic_max_instances,
-            panoptic_max_assign_dist));
+            panoptic_max_assign_dist);
         CHECK_CUDA(cudaMalloc((void**)&occ_inst_id_dev, occ_voxel_num * sizeof(int32_t)));
         CHECK_CUDA(cudaMallocHost((void**)&occ_inst_id_host, occ_voxel_num * sizeof(int32_t)));
     }
 
     if (use_adj && buffer_map.count("curr_bevfeat")) {
-        adj_frame_ptr.reset(new adjFrame(adj_num,
-                                         trt_buffer_sizes[buffer_map["curr_bevfeat"]]));
+        adj_frame_ptr = std::make_unique<adjFrame>(
+            adj_num, trt_buffers_[buffer_map["curr_bevfeat"]].size());
+        transforms_pinned_.Reserve(static_cast<size_t>(std::max(1, adj_num)) * transform_size * sizeof(float));
+        flag_pinned_.Reserve(sizeof(int32_t));
     }
     if (use_stereo && buffer_map.count("curr_stereo_feat")) {
-        stereo_frame_ptr.reset(new adjFrame(1,
-                                            trt_buffer_sizes[buffer_map["curr_stereo_feat"]]));
+        stereo_frame_ptr = std::make_unique<adjFrame>(
+            1, trt_buffers_[buffer_map["curr_stereo_feat"]].size());
+        stereo_trans_pinned_.Reserve(static_cast<size_t>(N_img) * 16 * sizeof(float));
     }
 
-    // Upload camera intrinsics/extrinsics if the engine takes cam_params / mlp_input (BEVDepth / Stereo4D)
     if (buffer_map.count("cam_params") || buffer_map.count("mlp_input")) {
         int cp_idx = buffer_map.count("cam_params") ? buffer_map["cam_params"] : buffer_map["mlp_input"];
-        cam_params_host = new float[N_img * cam_params_size];
+        cam_params_pinned_.Reserve(static_cast<size_t>(N_img * cam_params_size) * sizeof(float));
         InitCamParams(cams2ego_rot, cams2ego_trans, cams_intrin);
-        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[cp_idx], cam_params_host,
-                              std::min(trt_buffer_sizes[cp_idx],
-                                       static_cast<size_t>(N_img * cam_params_size) * sizeof(float)),
+        CHECK_CUDA(cudaMemcpy(trt_buffers_[cp_idx].data(), cam_params_pinned_.data(),
+                              std::min(trt_buffers_[cp_idx].size(), cam_params_pinned_.size()),
                               cudaMemcpyHostToDevice));
     }
 
-    if (buffer_map.count("ranks_bev")) {
-        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["ranks_bev"]], ranks_bev_ptr.get(),
-                              valid_feat_num * sizeof(int), cudaMemcpyHostToDevice));
-    }
-    if (buffer_map.count("ranks_depth")) {
-        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["ranks_depth"]], ranks_depth_ptr.get(),
-                              valid_feat_num * sizeof(int), cudaMemcpyHostToDevice));
-    }
-    if (buffer_map.count("ranks_feat")) {
-        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["ranks_feat"]], ranks_feat_ptr.get(),
-                              valid_feat_num * sizeof(int), cudaMemcpyHostToDevice));
-    }
-    if (buffer_map.count("interval_starts")) {
-        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["interval_starts"]], interval_starts_ptr.get(),
-                              unique_bev_num * sizeof(int), cudaMemcpyHostToDevice));
-    }
-    if (buffer_map.count("interval_lengths")) {
-        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["interval_lengths"]], interval_lengths_ptr.get(),
-                              unique_bev_num * sizeof(int), cudaMemcpyHostToDevice));
-    }
-
+    auto upload_lss = [&](const std::string& name, const std::vector<int>& vec) {
+        if (buffer_map.count(name) && !vec.empty()) {
+            CHECK_CUDA(cudaMemcpy(trt_buffers_[buffer_map[name]].data(), vec.data(),
+                                  vec.size() * sizeof(int), cudaMemcpyHostToDevice));
+        }
+    };
+    upload_lss("ranks_bev", ranks_bev_vec);
+    upload_lss("ranks_depth", ranks_depth_vec);
+    upload_lss("ranks_feat", ranks_feat_vec);
+    upload_lss("interval_starts", interval_starts_vec);
+    upload_lss("interval_lengths", interval_lengths_vec);
 }
-
-
 
 void BEVDet::InitCamParams(const std::vector<Eigen::Quaternion<float>> &curr_cams2ego_rot,
                            const std::vector<Eigen::Translation3f> &curr_cams2ego_trans,
-                           const std::vector<Eigen::Matrix3f> &curr_cams_intrin){
-    for(int i = 0; i < N_img; i++){
-        cam_params_host[i * cam_params_size +  0] = curr_cams_intrin[i](0, 0);
-        cam_params_host[i * cam_params_size +  1] = curr_cams_intrin[i](1, 1);
-        cam_params_host[i * cam_params_size +  2] = curr_cams_intrin[i](0, 2);
-        cam_params_host[i * cam_params_size +  3] = curr_cams_intrin[i](1, 2);
-        cam_params_host[i * cam_params_size +  4] = post_rot(0, 0);
-        cam_params_host[i * cam_params_size +  5] = post_rot(0, 1);
-        cam_params_host[i * cam_params_size +  6] = post_trans.translation()(0);
-        cam_params_host[i * cam_params_size +  7] = post_rot(1, 0);
-        cam_params_host[i * cam_params_size +  8] = post_rot(1, 1);
-        cam_params_host[i * cam_params_size +  9] = post_trans.translation()(1);
-        cam_params_host[i * cam_params_size + 10] = 1.f; // bda 0 0
-        cam_params_host[i * cam_params_size + 11] = 0.f; // bda 0 1
-        cam_params_host[i * cam_params_size + 12] = 0.f; // bda 1 0
-        cam_params_host[i * cam_params_size + 13] = 1.f; // bda 1 1
-        cam_params_host[i * cam_params_size + 14] = 1.f; // bda 2 2 
-        cam_params_host[i * cam_params_size + 15] = curr_cams2ego_rot[i].matrix()(0, 0);
-        cam_params_host[i * cam_params_size + 16] = curr_cams2ego_rot[i].matrix()(0, 1);
-        cam_params_host[i * cam_params_size + 17] = curr_cams2ego_rot[i].matrix()(0, 2);
-        cam_params_host[i * cam_params_size + 18] = curr_cams2ego_trans[i].translation()(0);
-        cam_params_host[i * cam_params_size + 19] = curr_cams2ego_rot[i].matrix()(1, 0);
-        cam_params_host[i * cam_params_size + 20] = curr_cams2ego_rot[i].matrix()(1, 1);
-        cam_params_host[i * cam_params_size + 21] = curr_cams2ego_rot[i].matrix()(1, 2);
-        cam_params_host[i * cam_params_size + 22] = curr_cams2ego_trans[i].translation()(1);
-        cam_params_host[i * cam_params_size + 23] = curr_cams2ego_rot[i].matrix()(2, 0);
-        cam_params_host[i * cam_params_size + 24] = curr_cams2ego_rot[i].matrix()(2, 1);
-        cam_params_host[i * cam_params_size + 25] = curr_cams2ego_rot[i].matrix()(2, 2);
-        cam_params_host[i * cam_params_size + 26] = curr_cams2ego_trans[i].translation()(2);
-        // std::cout << cam_params_host[i * cam_params_size + 0] << " : " << std::endl;
+                           const std::vector<Eigen::Matrix3f> &curr_cams_intrin) {
+    float* dst = cam_params_pinned_.as<float>();
+    if (!dst) return;
+    for (int i = 0; i < N_img; i++) {
+        float* row = dst + i * cam_params_size;
+        row[0] = curr_cams_intrin[i](0, 0);
+        row[1] = curr_cams_intrin[i](1, 1);
+        row[2] = curr_cams_intrin[i](0, 2);
+        row[3] = curr_cams_intrin[i](1, 2);
+        row[4] = post_rot(0, 0);
+        row[5] = post_rot(0, 1);
+        row[6] = post_trans.translation()(0);
+        row[7] = post_rot(1, 0);
+        row[8] = post_rot(1, 1);
+        row[9] = post_trans.translation()(1);
+        row[10] = 1.f;
+        row[11] = 0.f;
+        row[12] = 0.f;
+        row[13] = 1.f;
+        row[14] = 1.f;
+        Eigen::Matrix3f R = curr_cams2ego_rot[i].matrix();
+        Eigen::Vector3f T = curr_cams2ego_trans[i].translation();
+        row[15] = R(0, 0); row[16] = R(0, 1); row[17] = R(0, 2); row[18] = T(0);
+        row[19] = R(1, 0); row[20] = R(1, 1); row[21] = R(1, 2); row[22] = T(1);
+        row[23] = R(2, 0); row[24] = R(2, 1); row[25] = R(2, 2); row[26] = T(2);
     }
-
 }
 
+Status BEVDet::InitParams(const std::string &config_file) {
+    YAML::Node model_config;
+    try {
+        model_config = YAML::LoadFile(config_file);
+    } catch (const std::exception& e) {
+        return Status::IoError("Failed loading model config YAML '" + config_file + "': " + e.what());
+    }
 
-void BEVDet::InitParams(const std::string &config_file){
-    mean = std::vector<float>(3);
-    std = std::vector<float>(3);
+    if (!model_config["data_config"] || !model_config["grid_config"] || !model_config["model"]) {
+        return Status::InvalidArgument("Model config YAML missing required sections (data_config/grid_config/model)");
+    }
 
-    YAML::Node model_config = YAML::LoadFile(config_file);
+    mean.assign(3, 0.0f);
+    std.assign(3, 1.0f);
+
     N_img = model_config["data_config"]["Ncams"].as<int>();
     src_img_h = model_config["data_config"]["src_size"][0].as<int>();
     src_img_w = model_config["data_config"]["src_size"][1].as<int>();
@@ -237,12 +310,10 @@ void BEVDet::InitParams(const std::string &config_file){
     input_img_w = model_config["data_config"]["input_size"][1].as<int>();
     crop_h = model_config["data_config"]["crop"][0].as<int>();
     crop_w = model_config["data_config"]["crop"][1].as<int>();
-    mean[0] = model_config["mean"][0].as<float>();
-    mean[1] = model_config["mean"][1].as<float>();
-    mean[2] = model_config["mean"][2].as<float>();
-    std[0] = model_config["std"][0].as<float>();
-    std[1] = model_config["std"][1].as<float>();
-    std[2] = model_config["std"][2].as<float>();
+    for (int i = 0; i < 3; ++i) {
+        mean[i] = model_config["mean"][i].as<float>();
+        std[i] = model_config["std"][i].as<float>();
+    }
     down_sample = model_config["model"]["down_sample"].as<int>();
     depth_start = model_config["grid_config"]["depth"][0].as<float>();
     depth_end = model_config["grid_config"]["depth"][1].as<float>();
@@ -256,15 +327,15 @@ void BEVDet::InitParams(const std::string &config_file){
     z_start = model_config["grid_config"]["z"][0].as<float>();
     z_end = model_config["grid_config"]["z"][1].as<float>();
     z_step = model_config["grid_config"]["z"][2].as<float>();
+
     use_adj = model_config["use_adj"] ? model_config["use_adj"].as<bool>() : false;
     use_stereo = model_config["use_stereo"] ? model_config["use_stereo"].as<bool>() : false;
     use_sid = model_config["sid"] ? model_config["sid"].as<bool>() : false;
     if (model_config["pred_det3d"] || model_config["pred_occ"]) {
         pred_det3d = model_config["pred_det3d"] ? model_config["pred_det3d"].as<bool>() : false;
-        pred_occ   = model_config["pred_occ"]   ? model_config["pred_occ"].as<bool>()   : false;
+        pred_occ = model_config["pred_occ"] ? model_config["pred_occ"].as<bool>() : false;
     } else {
-        // Auto-infer task for legacy YAMLs without explicit pred_det3d / pred_occ flags
-        pred_occ   = (model_config["model"] && model_config["model"]["occ_task"]) ? true : false;
+        pred_occ = (model_config["model"] && model_config["model"]["occ_task"]) ? true : false;
         pred_det3d = (model_config["model"] && model_config["model"]["tasks"]) ? !pred_occ : false;
     }
     pred_panoptic = model_config["pred_panoptic"] ? model_config["pred_panoptic"].as<bool>() : false;
@@ -274,7 +345,8 @@ void BEVDet::InitParams(const std::string &config_file){
     bevpool_channel = (model_config["model"] && model_config["model"]["bevpool_channels"])
                           ? model_config["model"]["bevpool_channels"].as<int>()
                           : 64;
-    if (pred_det3d){
+
+    if (pred_det3d) {
         nms_pre_maxnum = model_config["test_cfg"]["pre_max_size"]
                              ? model_config["test_cfg"]["pre_max_size"].as<int>()
                              : model_config["test_cfg"]["max_per_img"].as<int>();
@@ -294,7 +366,6 @@ void BEVDet::InitParams(const std::string &config_file){
             nms_overlap_thresh = 0.2f;
         }
 
-        // Handle both scalar items (e.g. 1.0 in bevdet.yaml) and nested lists (e.g. [0.7, 0.7])
         YAML::Node nms_factor_node = model_config["test_cfg"]["nms_rescale_factor"];
         nms_rescale_factor.clear();
         for (size_t idx = 0; idx < nms_factor_node.size(); ++idx) {
@@ -307,40 +378,31 @@ void BEVDet::InitParams(const std::string &config_file){
                 nms_rescale_factor.push_back(item.as<float>());
             }
         }
-        
-        std::vector<std::vector<std::string>> class_name_pre_task;
+
         class_num = 0;
-        YAML::Node tasks = model_config["model"]["tasks"];
-        class_num_pre_task = std::vector<int>();
-        for(auto it : tasks){
+        class_num_pre_task.clear();
+        for (auto it : model_config["model"]["tasks"]) {
             int num = it["num_class"].as<int>();
             class_num_pre_task.push_back(num);
             class_num += num;
-            class_name_pre_task.push_back(it["class_names"].as<std::vector<std::string>>());
         }
 
-        YAML::Node common_head_channel = model_config["model"]["common_head"]["channels"];
-        YAML::Node common_head_name = model_config["model"]["common_head"]["names"];
-        for(size_t i = 0; i< common_head_channel.size(); i++){
-            out_num_task_head[common_head_name[i].as<std::string>()] = 
-                                                            common_head_channel[i].as<int>();
+        YAML::Node ch_ch = model_config["model"]["common_head"]["channels"];
+        YAML::Node ch_nm = model_config["model"]["common_head"]["names"];
+        for (size_t i = 0; i < ch_ch.size(); i++) {
+            out_num_task_head[ch_nm[i].as<std::string>()] = ch_ch[i].as<int>();
         }
     }
-        
-    if (pred_occ){
-        std::vector<std::vector<std::string>> occ_class_name_pre_task;
+
+    if (pred_occ) {
         YAML::Node occ_task = model_config["model"]["occ_task"];
-        occ_class_num_pre_task = std::vector<int>();
-        int num = occ_task["occ_num_class"] ? occ_task["occ_num_class"].as<int>() : 18;
+        occ_class_num_pre_task.clear();
+        int num = (occ_task && occ_task["occ_num_class"]) ? occ_task["occ_num_class"].as<int>() : 18;
         occ_class_num_pre_task.push_back(num);
         occ_class_num = num;
-        occ_z = occ_task["occ_z"] ? occ_task["occ_z"].as<int>() : 16;
-        if (occ_task["occ_class_names"]) {
-            occ_class_name_pre_task.push_back(occ_task["occ_class_names"].as<std::vector<std::string>>());
-        }
+        occ_z = (occ_task && occ_task["occ_z"]) ? occ_task["occ_z"].as<int>() : 16;
     }
 
-    // Default Occ3D-nuScenes thing classes (1..10: barrier..truck)
     panoptic_thing_classes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     if (model_config["panoptic"]) {
         auto pn = model_config["panoptic"];
@@ -353,7 +415,8 @@ void BEVDet::InitParams(const std::string &config_file){
     float resize_test = model_config["data_config"]["resize_test"]
                             ? model_config["data_config"]["resize_test"].as<float>()
                             : 0.0f;
-    resize_radio = std::max((float)input_img_h / src_img_h, (float)input_img_w / src_img_w) + resize_test;
+    resize_radio = std::max(static_cast<float>(input_img_h) / src_img_h,
+                            static_cast<float>(input_img_w) / src_img_w) + resize_test;
     feat_h = input_img_h / down_sample;
     feat_w = input_img_w / down_sample;
     depth_num = static_cast<int>(std::round((depth_end - depth_start) / depth_step));
@@ -366,298 +429,278 @@ void BEVDet::InitParams(const std::string &config_file){
     bev_h = ygrid_num;
     bev_w = xgrid_num;
 
-
     post_rot << resize_radio, 0, 0,
                 0, resize_radio, 0,
                 0, 0, 1;
-    post_trans.translation() << -crop_w, -crop_h, 0;
+    post_trans.translation() << -static_cast<float>(crop_w), -static_cast<float>(crop_h), 0.0f;
 
-    adj_num = 0;
-    if(use_adj){
-        adj_num = model_config["adj_num"].as<int>();
-    }
+    adj_num = use_adj ? model_config["adj_num"].as<int>() : 0;
 
-    // for image preprocess(resize and crop)
-    float offset_h = model_config["data_config"]["crop"][0].as<float>() / resize_radio; //mParams.crop_h / mParams.resize_radio;
-    float offset_w = model_config["data_config"]["crop"][1].as<float>() / resize_radio; //mParams.crop_w / mParams.resize_radio;
-    int n_img = model_config["data_config"]["Ncams"].as<int>();
-    int src_img_h = model_config["data_config"]["src_size"][0].as<int>();
-    int src_img_w = model_config["data_config"]["src_size"][1].as<int>();
-    int dst_img_h = model_config["data_config"]["input_size"][0].as<int>();
-    int dst_img_w = model_config["data_config"]["input_size"][1].as<int>();
-    int type_int = 0;
-    float mean_cpu[3] = {model_config["mean"][0].as<float>(), model_config["mean"][1].as<float>(), model_config["mean"][2].as<float>()};
-    float std_cpu[3] = {model_config["std"][0].as<float>(), model_config["std"][1].as<float>(), model_config["std"][2].as<float>()};
+    float offset_h = static_cast<float>(crop_h) / resize_radio;
+    float offset_w = static_cast<float>(crop_w) / resize_radio;
     SamplingMode sampling_mode = SamplingMode::kBilinear;
-    if (model_config["sampling"]) {
-        std::string sm = model_config["sampling"].as<std::string>();
-        if (sm == "nearest") sampling_mode = SamplingMode::kNearest;
+    if (model_config["sampling"] && model_config["sampling"].as<std::string>() == "nearest") {
+        sampling_mode = SamplingMode::kNearest;
     }
     printf("[BEVDet] Preprocess sampling: %s\n",
            sampling_mode == SamplingMode::kBilinear ? "bilinear" : "nearest");
-    preprocess_ptr.reset(new PreprocessGPU(\
-        n_img, src_img_h, src_img_w, \
-        dst_img_h, dst_img_w, type_int, \
-        mean_cpu, std_cpu, \
-        offset_h, offset_w, resize_radio, \
-        sampling_mode \
-    ));
-
-    // PostprocessGPU is constructed after InitEngine()/MallocDeviceMemory() so it can
-    // inspect the actual Det3D head spatial dimensions (det_h, det_w) directly from the engine.
+    preprocess_ptr = std::make_unique<PreprocessGPU>(
+        N_img, src_img_h, src_img_w,
+        input_img_h, input_img_w, 0,
+        mean.data(), std.data(),
+        offset_h, offset_w, resize_radio,
+        sampling_mode);
+    return Status::Ok();
 }
 
-void BEVDet::MallocDeviceMemory(){
+Status BEVDet::MallocDeviceMemory() {
+    const int nb_io = trt_engine->getNbIOTensors();
+    trt_buffers_.clear();
+    trt_buffers_.resize(nb_io);
 
-    trt_buffer_sizes.resize(trt_engine->getNbBindings());
-    trt_buffer_capacities.resize(trt_engine->getNbBindings());
-    trt_buffer_dev = (void**)new void*[trt_engine->getNbBindings()];
-    for(int i = 0; i < trt_engine->getNbBindings(); i++){
-        nvinfer1::Dims32 dim = trt_context->getBindingDimensions(i);
-        size_t size = 1;
-        for(int j = 0; j < dim.nbDims; j++){
-            size *= dim.d[j];
+    for (int i = 0; i < nb_io; ++i) {
+        const char* tname = tensor_names_[i].c_str();
+        nvinfer1::Dims dim = trt_context->getTensorShape(tname);
+        size_t vol = DimsVolume(dim);
+        if (vol == 0) {
+            return Status::IncompatibleEngine(
+                "Unresolved dynamic tensor shape for '" + tensor_names_[i] + "': " + shapeToString(dim));
         }
-        size_t elem_sz = dataTypeToSize(trt_engine->getBindingDataType(i));
-        size *= elem_sz;
+        size_t elem_sz = dataTypeToSize(trt_engine->getTensorDataType(tname));
+        size_t size = vol * elem_sz;
         size_t cap = size;
-        if (trt_engine->bindingIsInput(i) && trt_engine->getNbOptimizationProfiles() > 0) {
-            nvinfer1::Dims max_dim = trt_engine->getProfileDimensions(i, 0, nvinfer1::OptProfileSelector::kMAX);
-            if (max_dim.nbDims > 0) {
-                size_t max_vol = 1;
-                for (int j = 0; j < max_dim.nbDims; ++j) {
-                    if (max_dim.d[j] > 0) max_vol *= static_cast<size_t>(max_dim.d[j]);
-                }
+
+        if (trt_engine->getTensorIOMode(tname) == nvinfer1::TensorIOMode::kINPUT &&
+            trt_engine->getNbOptimizationProfiles() > 0) {
+            nvinfer1::Dims max_dim = trt_engine->getProfileShape(tname, 0, nvinfer1::OptProfileSelector::kMAX);
+            size_t max_vol = DimsVolume(max_dim);
+            if (max_vol > 0) {
                 cap = std::max(cap, max_vol * elem_sz);
             }
         }
-        trt_buffer_sizes[i] = size;
-        trt_buffer_capacities[i] = cap;
-        CHECK_CUDA(cudaMalloc(&trt_buffer_dev[i], cap));
-        CHECK_CUDA(cudaMemset(trt_buffer_dev[i], 0, cap));
-        std::cout << i << ", " << size << " : " << std::endl;
-        std::cout << "       "  << trt_engine->getBindingName(i) << std::endl;
-        std::cout << "       "  << buffer_map[trt_engine->getBindingName(i)] << std::endl;
+        TRT_RETURN_IF_ERROR(trt_buffers_[i].Reserve(cap, true));
+        // Logical current byte size = actual current shape bytes
+        if (size < cap) {
+            // Keep allocated capacity >= cap while remembering logical bytes via Reserve(size, false)
+            TRT_RETURN_IF_ERROR(trt_buffers_[i].Reserve(size, false));
+        }
     }
-
-    std::cout << "img num binding : " << trt_engine->getNbBindings() << std::endl;
 
     size_t det_heads = pred_det3d ? (class_num_pre_task.size() * 6) : 0;
     size_t occ_heads = (pred_occ && buffer_map.count("cls_occ_label")) ? 1 : 0;
-    size_t head_num = det_heads + occ_heads;
-    post_buffer = (head_num > 0) ? (void**)new void*[head_num] : nullptr;
+    post_buffer_vec_.assign(det_heads + occ_heads, nullptr);
     size_t start_ind = 0;
     det3d_output_fp16 = false;
-    if (pred_det3d){
+
+    if (pred_det3d) {
         for (size_t i = 0; i < class_num_pre_task.size(); i++) {
             std::string suf = "_" + std::to_string(i);
-            auto resolve_head = [&](const std::string &base) -> int {
+            auto resolve_head = [&](const std::string &base, bool required) -> int {
                 if (buffer_map.count(base + suf)) return buffer_map[base + suf];
                 if (i == 0 && buffer_map.count(base)) return buffer_map[base];
-                fprintf(stderr, "[BEVDet] Missing expected Det3D output binding: %s%s\n", base.c_str(), suf.c_str());
+                if (required) {
+                    fprintf(stderr, "[BEVDet] Missing required Det3D output tensor: %s%s\n", base.c_str(), suf.c_str());
+                }
                 return -1;
             };
-            int r_idx = resolve_head("reg");
-            int h_idx = resolve_head("height");
-            int d_idx = resolve_head("dim");
-            int rot_idx = resolve_head("rot");
-            int v_idx = resolve_head("vel");
-            int hm_idx = resolve_head("heatmap");
-            if (i == 0 && r_idx >= 0) {
-                det3d_output_fp16 = (trt_engine->getBindingDataType(r_idx) == nvinfer1::DataType::kHALF);
+            int r_idx = resolve_head("reg", true);
+            int h_idx = resolve_head("height", true);
+            int d_idx = resolve_head("dim", true);
+            int rot_idx = resolve_head("rot", true);
+            int v_idx = resolve_head("vel", false);
+            int hm_idx = resolve_head("heatmap", true);
+            if (r_idx < 0 || h_idx < 0 || d_idx < 0 || rot_idx < 0 || hm_idx < 0) {
+                return Status::IncompatibleEngine("Missing required Det3D output tensors for task " + std::to_string(i));
             }
-            post_buffer[i * 6 + 0] = (r_idx >= 0) ? trt_buffer_dev[r_idx] : nullptr;
-            post_buffer[i * 6 + 1] = (h_idx >= 0) ? trt_buffer_dev[h_idx] : nullptr;
-            post_buffer[i * 6 + 2] = (d_idx >= 0) ? trt_buffer_dev[d_idx] : nullptr;
-            post_buffer[i * 6 + 3] = (rot_idx >= 0) ? trt_buffer_dev[rot_idx] : nullptr;
-            post_buffer[i * 6 + 4] = (v_idx >= 0) ? trt_buffer_dev[v_idx] : nullptr;
-            post_buffer[i * 6 + 5] = (hm_idx >= 0) ? trt_buffer_dev[hm_idx] : nullptr;
+            if (i == 0) {
+                det3d_output_fp16 = (trt_engine->getTensorDataType(tensor_names_[r_idx].c_str()) == nvinfer1::DataType::kHALF);
+            }
+            post_buffer_vec_[i * 6 + 0] = trt_buffers_[r_idx].data();
+            post_buffer_vec_[i * 6 + 1] = trt_buffers_[h_idx].data();
+            post_buffer_vec_[i * 6 + 2] = trt_buffers_[d_idx].data();
+            post_buffer_vec_[i * 6 + 3] = trt_buffers_[rot_idx].data();
+            post_buffer_vec_[i * 6 + 4] = (v_idx >= 0) ? trt_buffers_[v_idx].data() : nullptr;
+            post_buffer_vec_[i * 6 + 5] = trt_buffers_[hm_idx].data();
         }
         start_ind += det_heads;
     }
     if (occ_heads > 0) {
-        post_buffer[start_ind] = trt_buffer_dev[buffer_map["cls_occ_label"]];
+        post_buffer_vec_[start_ind] = trt_buffers_[buffer_map["cls_occ_label"]].data();
     }
-
-    // post_buffer[head_num] = trt_buffer_dev[buffer_map["tran_feat"]];
-    // post_buffer[head_num+1] = trt_buffer_dev[buffer_map["depth"]];
-    // post_buffer[head_num+2] = trt_buffer_dev[buffer_map["lss_feat"]];
-    // post_buffer[head_num+3] = trt_buffer_dev[buffer_map["bev_feature_0"]];
-    // post_buffer[head_num+4] = trt_buffer_dev[buffer_map["bev_feature_1"]];
-    // post_buffer[head_num+5] = trt_buffer_dev[buffer_map["bev_feature_2"]];
-    // post_buffer[head_num+6] = trt_buffer_dev[buffer_map["occ_bev_feature"]];
-    // post_buffer[head_num+7] = trt_buffer_dev[buffer_map["cls_occ_label"]];
-
-    return;
+    return Status::Ok();
 }
 
+void BEVDet::BindAllTensorAddresses() {
+    for (size_t i = 0; i < tensor_names_.size(); ++i) {
+        trt_context->setTensorAddress(tensor_names_[i].c_str(), trt_buffers_[i].data());
+    }
+}
 
-void BEVDet::InitViewTransformer(std::shared_ptr<int> &ranks_bev_ptr, 
-                                 std::shared_ptr<int> &ranks_depth_ptr, 
-                                 std::shared_ptr<int> &ranks_feat_ptr, 
-                                 std::shared_ptr<int> &interval_starts_ptr, 
-                                 std::shared_ptr<int> &interval_lengths_ptr){
+void BEVDet::InitViewTransformer(std::vector<int> &ranks_bev_vec,
+                                 std::vector<int> &ranks_depth_vec,
+                                 std::vector<int> &ranks_feat_vec,
+                                 std::vector<int> &interval_starts_vec,
+                                 std::vector<int> &interval_lengths_vec) {
+    TRT_NVTX_SCOPE("BEVDet::InitViewTransformer");
+    const int num_points = N_img * depth_num * feat_h * feat_w;
+    std::vector<Eigen::Vector3f> frustum(num_points);
 
-    int num_points = N_img * depth_num * feat_h * feat_w;
-    Eigen::Vector3f* frustum = new Eigen::Vector3f[num_points];
-
-    for(int i = 0; i < N_img; i++){
-        for(int d_ = 0; d_ < depth_num; d_++){
+    Eigen::Matrix3f inv_post = post_rot.inverse();
+    for (int i = 0; i < N_img; i++) {
+        Eigen::Matrix3f inv_intrin = cams_intrin[i].inverse();
+        for (int d_ = 0; d_ < depth_num; d_++) {
             float depth_val = use_sid
                 ? std::exp(std::log(depth_start) +
-                           (float)d_ / (float)(depth_num - 1) * std::log((depth_end - 1.0f) / depth_start))
-                : ((float)d_ * depth_step + depth_start);
-            for(int h_ = 0; h_ < feat_h; h_++){
-                for(int w_ = 0; w_ < feat_w; w_++){
-                    int offset = i * depth_num * feat_h * feat_w + d_ * feat_h * feat_w
-                                                                 + h_ * feat_w + w_;
-                    (frustum + offset)->x() = (float)w_ * (input_img_w - 1) / (feat_w - 1);
-                    (frustum + offset)->y() = (float)h_ * (input_img_h - 1) / (feat_h - 1);
-                    (frustum + offset)->z() = depth_val;
-
-                    // eliminate post transformation
-                    *(frustum + offset) -= post_trans.translation();
-                    *(frustum + offset) = post_rot.inverse() * *(frustum + offset);
-                    // 
-                    (frustum + offset)->x() *= (frustum + offset)->z();
-                    (frustum + offset)->y() *= (frustum + offset)->z();
-                    // img to ego -> rot -> trans
-                    *(frustum + offset) = cams2ego_rot[i] * cams_intrin[i].inverse()
-                                    * *(frustum + offset) + cams2ego_trans[i].translation();
-
-                    // voxelization
-                    *(frustum + offset) -= Eigen::Vector3f(x_start, y_start, z_start);
-                    (frustum + offset)->x() = (int)((frustum + offset)->x() / x_step);
-                    (frustum + offset)->y() = (int)((frustum + offset)->y() / y_step);
-                    (frustum + offset)->z() = (int)((frustum + offset)->z() / z_step);
+                           static_cast<float>(d_) / static_cast<float>(depth_num - 1) *
+                           std::log((depth_end - 1.0f) / depth_start))
+                : (static_cast<float>(d_) * depth_step + depth_start);
+            for (int h_ = 0; h_ < feat_h; h_++) {
+                float py = static_cast<float>(h_) * (input_img_h - 1) / (feat_h - 1);
+                for (int w_ = 0; w_ < feat_w; w_++) {
+                    int offset = i * depth_num * feat_h * feat_w + d_ * feat_h * feat_w + h_ * feat_w + w_;
+                    Eigen::Vector3f pt(static_cast<float>(w_) * (input_img_w - 1) / (feat_w - 1), py, depth_val);
+                    pt -= post_trans.translation();
+                    pt = inv_post * pt;
+                    pt.x() *= pt.z();
+                    pt.y() *= pt.z();
+                    pt = cams2ego_rot[i] * (inv_intrin * pt) + cams2ego_trans[i].translation();
+                    pt -= Eigen::Vector3f(x_start, y_start, z_start);
+                    pt.x() = static_cast<float>(static_cast<int>(pt.x() / x_step));
+                    pt.y() = static_cast<float>(static_cast<int>(pt.y() / y_step));
+                    pt.z() = static_cast<float>(static_cast<int>(pt.z() / z_step));
+                    frustum[offset] = pt;
                 }
-            }
-        }
-    }
-
-    int* _ranks_depth = new int[num_points];
-    int* _ranks_feat = new int[num_points];
-
-    for(int i = 0; i < num_points; i++){
-        _ranks_depth[i] = i;
-    }
-    for(int i = 0; i < N_img; i++){
-        for(int d_ = 0; d_ < depth_num; d_++){
-            for(int u = 0; u < feat_h * feat_w; u++){
-                int offset = i * (depth_num * feat_h * feat_w) + d_ * (feat_h * feat_w) + u;
-                _ranks_feat[offset] = i * feat_h * feat_w + u;
             }
         }
     }
 
     std::vector<int> kept;
-    for(int i = 0; i < num_points; i++){
-        if((int)(frustum + i)->x() >= 0 && (int)(frustum + i)->x() < xgrid_num &&
-           (int)(frustum + i)->y() >= 0 && (int)(frustum + i)->y() < ygrid_num &&
-           (int)(frustum + i)->z() >= 0 && (int)(frustum + i)->z() < zgrid_num){
+    kept.reserve(num_points);
+    for (int i = 0; i < num_points; i++) {
+        int gx = static_cast<int>(frustum[i].x());
+        int gy = static_cast<int>(frustum[i].y());
+        int gz = static_cast<int>(frustum[i].z());
+        if (gx >= 0 && gx < xgrid_num && gy >= 0 && gy < ygrid_num && gz >= 0 && gz < zgrid_num) {
             kept.push_back(i);
         }
     }
 
-    valid_feat_num = kept.size();
-    int* ranks_depth_host = new int[valid_feat_num];
-    int* ranks_feat_host = new int[valid_feat_num];
-    int* ranks_bev_host = new int[valid_feat_num];
-    int* order = new int[valid_feat_num];
+    valid_feat_num = static_cast<int>(kept.size());
+    ranks_bev_vec.resize(valid_feat_num);
+    ranks_depth_vec.resize(valid_feat_num);
+    ranks_feat_vec.resize(valid_feat_num);
+    std::vector<int> order(valid_feat_num);
 
-    for(int i = 0; i < valid_feat_num; i++){
-        Eigen::Vector3f &p = frustum[kept[i]];
-        ranks_bev_host[i] = (int)p.z() * xgrid_num * ygrid_num + 
-                            (int)p.y() * xgrid_num + (int)p.x();
+    for (int i = 0; i < valid_feat_num; i++) {
+        const Eigen::Vector3f &p = frustum[kept[i]];
+        ranks_bev_vec[i] = static_cast<int>(p.z()) * xgrid_num * ygrid_num +
+                           static_cast<int>(p.y()) * xgrid_num + static_cast<int>(p.x());
         order[i] = i;
     }
 
-    thrust::sort_by_key(ranks_bev_host, ranks_bev_host + valid_feat_num, order);
-    for(int i = 0; i < valid_feat_num; i++){
-        ranks_depth_host[i] = _ranks_depth[kept[order[i]]];
-        ranks_feat_host[i] = _ranks_feat[kept[order[i]]];
+    thrust::sort_by_key(ranks_bev_vec.begin(), ranks_bev_vec.end(), order.begin());
+
+    const int hw = feat_h * feat_w;
+    const int dhw = depth_num * hw;
+    for (int i = 0; i < valid_feat_num; i++) {
+        int orig_idx = kept[order[i]];
+        ranks_depth_vec[i] = orig_idx;
+        int cam_i = orig_idx / dhw;
+        int u = orig_idx % hw;
+        ranks_feat_vec[i] = cam_i * hw + u;
     }
 
-    delete[] _ranks_depth;
-    delete[] _ranks_feat;
-    delete[] frustum;
-    delete[] order;
-
-    std::vector<int> interval_starts_host;
-    std::vector<int> interval_lengths_host;
-
-    interval_starts_host.push_back(0);
-    int len = 1;
-    for(int i = 1; i < valid_feat_num; i++){
-        if(ranks_bev_host[i] != ranks_bev_host[i - 1]){
-            interval_starts_host.push_back(i);
-            interval_lengths_host.push_back(len);
-            len=1;
+    interval_starts_vec.clear();
+    interval_lengths_vec.clear();
+    if (valid_feat_num > 0) {
+        interval_starts_vec.push_back(0);
+        int len = 1;
+        for (int i = 1; i < valid_feat_num; i++) {
+            if (ranks_bev_vec[i] != ranks_bev_vec[i - 1]) {
+                interval_starts_vec.push_back(i);
+                interval_lengths_vec.push_back(len);
+                len = 1;
+            } else {
+                len++;
+            }
         }
-        else{
-            len++;
-        }
+        interval_lengths_vec.push_back(len);
     }
-    
-    interval_lengths_host.push_back(len);
-    unique_bev_num = interval_lengths_host.size();
-
-
-    int* interval_starts_host_ptr = new int[interval_starts_host.size()];
-    int* interval_lengths_host_ptr = new int[interval_lengths_host.size()];
-
-    memcpy(interval_starts_host_ptr, interval_starts_host.data(), 
-                                            interval_starts_host.size() * sizeof(int));
-    memcpy(interval_lengths_host_ptr, interval_lengths_host.data(), 
-                                            interval_lengths_host.size() * sizeof(int));
-
-    ranks_bev_ptr.reset(ranks_bev_host);
-    ranks_depth_ptr.reset(ranks_depth_host);
-    ranks_feat_ptr.reset(ranks_feat_host);
-    interval_starts_ptr.reset(interval_starts_host_ptr);
-    interval_lengths_ptr.reset(interval_lengths_host_ptr);
-
-    printf("valid_feat_num: %d \n", valid_feat_num);
-    printf("unique_bev_num: %d \n", unique_bev_num);
+    unique_bev_num = static_cast<int>(interval_lengths_vec.size());
+    printf("valid_feat_num: %d, unique_bev_num: %d\n", valid_feat_num, unique_bev_num);
 }
 
-
-void print_dim(nvinfer1::Dims dim){
-    for(auto i = 0; i < dim.nbDims; i++){
-        printf("%d%c", dim.d[i], i == dim.nbDims - 1 ? '\n' : ' ');
+Status BEVDet::DeserializeTRTEngine(const std::string &engine_file, bool verify_manifest) {
+    if (verify_manifest) {
+        std::string mpath = EngineManifest::ManifestPathForEngine(engine_file);
+        auto m_or = EngineManifest::Load(mpath);
+        if (m_or.ok()) {
+            Status v = m_or.value().ValidateAgainstRuntime(device_id_);
+            if (!v.ok()) {
+                return v;
+            }
+            printf("[BEVDet] Verified engine manifest: %s (TRT=%d, sm_%d, %s)\n",
+                   mpath.c_str(), m_or.value().trt_version, m_or.value().sm_arch,
+                   m_or.value().precision.c_str());
+        }
     }
+
+    std::ifstream file(engine_file, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
+        return Status::NotFound("Cannot open TensorRT engine file: " + engine_file);
+    }
+    std::streamsize engine_size = file.tellg();
+    if (engine_size <= 0) {
+        return Status::IoError("TensorRT engine file is empty: " + engine_file);
+    }
+    file.seekg(0, std::ios::beg);
+    std::vector<uint8_t> engine_bytes(static_cast<size_t>(engine_size));
+    if (!file.read(reinterpret_cast<char*>(engine_bytes.data()), engine_size)) {
+        return Status::IoError("Failed reading TensorRT engine file: " + engine_file);
+    }
+    file.close();
+
+    trt_runtime.reset(nvinfer1::createInferRuntime(g_logger));
+    if (!trt_runtime) {
+        return Status::TensorRtError("Failed creating TensorRT IRuntime");
+    }
+
+    trt_engine.reset(trt_runtime->deserializeCudaEngine(engine_bytes.data(), engine_bytes.size()));
+    if (!trt_engine) {
+        return Status::IncompatibleEngine("Failed deserializing TensorRT 10 engine: " + engine_file);
+    }
+    return Status::Ok();
 }
 
-int BEVDet::InitEngine(const std::string &engine_file){
+Status BEVDet::InitEngine(const std::string &engine_file, bool verify_manifest) {
+    TRT_RETURN_IF_ERROR(DeserializeTRTEngine(engine_file, verify_manifest));
 
-    if(DeserializeTRTEngine(engine_file, &trt_engine)){
-        return EXIT_FAILURE;
+    trt_context.reset(trt_engine->createExecutionContext());
+    if (!trt_context) {
+        return Status::TensorRtError("Failed creating TensorRT IExecutionContext");
     }
 
-    if(trt_engine == nullptr){
-        std::cerr << "Failed to deserialize engine file!" << std::endl;
-        return EXIT_FAILURE;
-    }
-    trt_context = trt_engine->createExecutionContext();
+    const int nb_io = trt_engine->getNbIOTensors();
+    tensor_names_.resize(nb_io);
+    buffer_map.clear();
 
-    if (trt_context == nullptr) {
-        std::cerr << "Failed to create TensorRT Execution Context!" << std::endl;
-        return EXIT_FAILURE;
-    }
+    for (int i = 0; i < nb_io; ++i) {
+        std::string bname(trt_engine->getIOTensorName(i));
+        tensor_names_[i] = bname;
+        buffer_map[bname] = i;
 
-    // Dynamically set input dimensions by binding name (supports 1f, 3D, 4D, 4D-Stereo, Panoptic)
-    for (int i = 0; i < trt_engine->getNbBindings(); ++i) {
-        if (!trt_engine->bindingIsInput(i)) continue;
-        std::string bname(trt_engine->getBindingName(i));
-        nvinfer1::Dims dim = trt_engine->getBindingDimensions(i);
+        if (trt_engine->getTensorIOMode(bname.c_str()) != nvinfer1::TensorIOMode::kINPUT) {
+            continue;
+        }
+        nvinfer1::Dims dim = trt_engine->getTensorShape(bname.c_str());
         if (bname == "img" || bname == "images") {
-            trt_context->setBindingDimensions(i, nvinfer1::Dims4{N_img, 3, input_img_h, input_img_w});
+            trt_context->setInputShape(bname.c_str(), nvinfer1::Dims4{N_img, 3, input_img_h, input_img_w});
         } else if (bname == "ranks_depth" || bname == "ranks_feat" || bname == "ranks_bev") {
-            trt_context->setBindingDimensions(i, nvinfer1::Dims{1, {valid_feat_num}});
+            trt_context->setInputShape(bname.c_str(), nvinfer1::Dims{1, {valid_feat_num}});
         } else if (bname == "interval_starts" || bname == "interval_lengths") {
-            trt_context->setBindingDimensions(i, nvinfer1::Dims{1, {unique_bev_num}});
+            trt_context->setInputShape(bname.c_str(), nvinfer1::Dims{1, {unique_bev_num}});
         } else if (bname == "adj_feats") {
-            nvinfer1::Dims d;
+            nvinfer1::Dims d{};
             d.nbDims = 5;
             int temporal_c = bevpool_channel * std::max(1, zgrid_num);
             d.d[0] = (dim.d[0] > 0) ? dim.d[0] : 1;
@@ -665,7 +708,7 @@ int BEVDet::InitEngine(const std::string &engine_file){
             d.d[2] = (dim.d[2] > 0) ? dim.d[2] : temporal_c;
             d.d[3] = (dim.d[3] > 0) ? dim.d[3] : bev_h;
             d.d[4] = (dim.d[4] > 0) ? dim.d[4] : bev_w;
-            trt_context->setBindingDimensions(i, d);
+            trt_context->setInputShape(bname.c_str(), d);
         } else if (bname == "transforms") {
             nvinfer1::Dims d = dim;
             if (d.nbDims == 3) {
@@ -676,129 +719,98 @@ int BEVDet::InitEngine(const std::string &engine_file){
                 if (d.d[0] < 0) d.d[0] = std::max(1, adj_num);
                 if (d.d[1] < 0) d.d[1] = transform_size;
             }
-            trt_context->setBindingDimensions(i, d);
+            trt_context->setInputShape(bname.c_str(), d);
         } else if (bname == "flag") {
             nvinfer1::Dims d = dim;
             for (int k = 0; k < d.nbDims; ++k) if (d.d[k] < 0) d.d[k] = 1;
-            trt_context->setBindingDimensions(i, d);
-        } else {
-            bool has_dyn = false;
-            for (int k = 0; k < dim.nbDims; ++k) if (dim.d[k] < 0) has_dyn = true;
-            if (has_dyn) {
-                nvinfer1::Dims opt = trt_engine->getProfileDimensions(i, 0, nvinfer1::OptProfileSelector::kOPT);
-                if (opt.nbDims > 0) trt_context->setBindingDimensions(i, opt);
-            } else {
-                trt_context->setBindingDimensions(i, dim);
-            }
+            trt_context->setInputShape(bname.c_str(), d);
+        } else if (HasDynamicDim(dim)) {
+            nvinfer1::Dims opt = trt_engine->getProfileShape(bname.c_str(), 0, nvinfer1::OptProfileSelector::kOPT);
+            if (opt.nbDims > 0) trt_context->setInputShape(bname.c_str(), opt);
         }
     }
 
-    buffer_map.clear();
-    for(auto i = 0; i < trt_engine->getNbBindings(); i++){
-        auto dim = trt_context->getBindingDimensions(i);
-        auto name = trt_engine->getBindingName(i);
-        buffer_map[name] = i;
-        std::cout << "buffer_map[" << name << "] = " << i << ", ";
-        print_dim(dim);
+    for (int i = 0; i < nb_io; ++i) {
+        const char* tname = tensor_names_[i].c_str();
+        bool is_in = (trt_engine->getTensorIOMode(tname) == nvinfer1::TensorIOMode::kINPUT);
+        auto dim = trt_context->getTensorShape(tname);
+        printf("IO[%d] (%s) %s %s: ", i, is_in ? "IN " : "OUT",
+               dataTypeToString(trt_engine->getTensorDataType(tname)).c_str(), tname);
+        PrintDim(dim);
     }
-    std::cout << std::endl;
-
-    return EXIT_SUCCESS;
-}
-void save_tensor(size_t size, const void * ptr, const std::string& file){
-    float* tensor = new float[size];
-    CHECK_CUDA(cudaMemcpy(tensor, ptr, size * sizeof(float), cudaMemcpyDeviceToHost));
-    std::ofstream out(file, std::ios::out | std::ios::binary);
-    out.write((char*)tensor, size * sizeof(float));
-    out.close();
-    delete[] tensor;
+    return Status::Ok();
 }
 
-
-int BEVDet::DeserializeTRTEngine(const std::string &engine_file, 
-                                 nvinfer1::ICudaEngine **engine_ptr){
-    int verbosity = static_cast<int>(nvinfer1::ILogger::Severity::kWARNING);
-    std::stringstream engine_stream;
-    engine_stream.seekg(0, engine_stream.beg);
-
-    std::ifstream file(engine_file);
-    engine_stream << file.rdbuf();
-    file.close();
-
-    nvinfer1::IRuntime* runtime = nvinfer1::createInferRuntime(g_logger);
-    if (runtime == nullptr) {
-        std::string msg("Failed to build runtime parser!");
-        g_logger.log(nvinfer1::ILogger::Severity::kERROR, msg.c_str());
-        return EXIT_FAILURE;
+void BEVDet::InvalidateGraphs() {
+    if (infer_stream) cudaStreamSynchronize(infer_stream);
+    if (infer_graph_exec) { cudaGraphExecDestroy(infer_graph_exec); infer_graph_exec = nullptr; }
+    if (infer_graph) { cudaGraphDestroy(infer_graph); infer_graph = nullptr; }
+    graph_captured = false;
+    for (int s = 0; s < 2; ++s) {
+        if (slot_graph_exec[s]) { cudaGraphExecDestroy(slot_graph_exec[s]); slot_graph_exec[s] = nullptr; }
+        if (slot_graph[s]) { cudaGraphDestroy(slot_graph[s]); slot_graph[s] = nullptr; }
+        slot_graph_ready[s] = false;
     }
-    engine_stream.seekg(0, std::ios::end);
-    const int engine_size = engine_stream.tellg();
-
-    engine_stream.seekg(0, std::ios::beg); 
-    void* engine_str = malloc(engine_size);
-    engine_stream.read((char*)engine_str, engine_size);
-    
-    nvinfer1::ICudaEngine *engine = runtime->deserializeCudaEngine(engine_str, engine_size, NULL);
-    if (engine == nullptr) {
-        std::string msg("Failed to build engine parser!");
-        g_logger.log(nvinfer1::ILogger::Severity::kERROR, msg.c_str());
-        return EXIT_FAILURE;
-    }
-    *engine_ptr = engine;
-    for (int bi = 0; bi < engine->getNbBindings(); bi++) {
-        if (engine->bindingIsInput(bi) == true){
-            printf("Binding %d (%s): Input. \n", bi, engine->getBindingName(bi));
-        }
-        else{
-            printf("Binding %d (%s): Output. \n", bi, engine->getBindingName(bi));
-        }
-    }
-    return EXIT_SUCCESS;
 }
 
+void BEVDet::ResetTemporalState() {
+    std::lock_guard<std::mutex> lk(infer_mtx_);
+    if (adj_frame_ptr) adj_frame_ptr->reset();
+    if (stereo_frame_ptr) stereo_frame_ptr->reset();
+}
 
-void BEVDet::GetAdjBEVFeature(const std::string &curr_scene_token, 
-                         const Eigen::Quaternion<float> &ego2global_rot,
-                         const Eigen::Translation3f &ego2global_trans) {
-    if (!adj_frame_ptr || !buffer_map.count("adj_feats") || !buffer_map.count("transforms") || !buffer_map.count("flag")) {
+void BEVDet::GetAdjBEVFeature(const std::string &curr_scene_token,
+                              const Eigen::Quaternion<float> &ego2global_rot,
+                              const Eigen::Translation3f &ego2global_trans) {
+    if (!adj_frame_ptr || !buffer_map.count("adj_feats") ||
+        !buffer_map.count("transforms") || !buffer_map.count("flag")) {
         return;
     }
+    TRT_NVTX_SCOPE_COLOR("BEVDet::GetAdjBEVFeature", 0xFFEA4335u);
 
-    int flag = 1;
+    int32_t flag = 1;
     if (!adj_frame_ptr->isInit() || adj_frame_ptr->lastScenesToken() != curr_scene_token) {
         adj_frame_ptr->reset();
         flag = 0;
     }
 
-    static const float ident_affine[6] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f};
-    size_t buf_size = trt_buffer_sizes[buffer_map["adj_feats"]] / adj_num;
+    float* tf_host = transforms_pinned_.as<float>();
+    const int adj_idx = buffer_map["adj_feats"];
+    size_t buf_size = trt_buffers_[adj_idx].size() / static_cast<size_t>(adj_num);
+
     for (int i = 0; i < adj_num; i++) {
         const void* adj_buffer = adj_frame_ptr->getFrameBuffer(i);
-        CHECK_CUDA(cudaMemcpyAsync((char*)trt_buffer_dev[buffer_map["adj_feats"]] + i * buf_size,
+        CHECK_CUDA(cudaMemcpyAsync(static_cast<char*>(trt_buffers_[adj_idx].data()) + i * buf_size,
                                    adj_buffer, buf_size, cudaMemcpyDeviceToDevice, infer_stream));
+        float* row = tf_host + i * transform_size;
         if (flag == 0) {
-            CHECK_CUDA(cudaMemcpyAsync((float *)trt_buffer_dev[buffer_map["transforms"]] + i * transform_size,
-                                       ident_affine, transform_size * sizeof(float),
-                                       cudaMemcpyHostToDevice, infer_stream));
+            row[0] = 1.f; row[1] = 0.f; row[2] = 0.f;
+            row[3] = 0.f; row[4] = 1.f; row[5] = 0.f;
         } else {
-            Eigen::Quaternion<float> adj_ego2global_rot;
-            Eigen::Translation3f adj_ego2global_trans;
-            adj_frame_ptr->getEgo2Global(i, adj_ego2global_rot, adj_ego2global_trans);
-            GetCurr2AdjTransform(ego2global_rot,
-                                 adj_ego2global_rot,
-                                 ego2global_trans,
-                                 adj_ego2global_trans,
-                                 (float *)trt_buffer_dev[buffer_map["transforms"]] + i * transform_size);
+            Eigen::Quaternion<float> adj_rot;
+            Eigen::Translation3f adj_trans;
+            adj_frame_ptr->getEgo2Global(i, adj_rot, adj_trans);
+            ComputeCurr2AdjTransformHost(ego2global_rot, adj_rot, ego2global_trans, adj_trans, row);
         }
     }
-    CHECK_CUDA(cudaMemcpy(trt_buffer_dev[buffer_map["flag"]], &flag,
-                          trt_buffer_sizes[buffer_map["flag"]], cudaMemcpyHostToDevice));
+
+    int tf_idx = buffer_map["transforms"];
+    CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[tf_idx].data(), tf_host,
+                               static_cast<size_t>(adj_num * transform_size) * sizeof(float),
+                               cudaMemcpyHostToDevice, infer_stream));
+
+    *flag_pinned_.as<int32_t>() = flag;
+    int fl_idx = buffer_map["flag"];
+    CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[fl_idx].data(), flag_pinned_.data(),
+                               std::min(trt_buffers_[fl_idx].size(), sizeof(int32_t)),
+                               cudaMemcpyHostToDevice, infer_stream));
 }
 
 void BEVDet::GetStereoInputs(const std::string &curr_scene_token,
                              const Eigen::Quaternion<float> &ego2global_rot,
                              const Eigen::Translation3f &ego2global_trans) {
     if (!stereo_frame_ptr) return;
+    TRT_NVTX_SCOPE_COLOR("BEVDet::GetStereoInputs", 0xFF9C27B0u);
     int prev_idx = buffer_map.count("prev_stereo_feat") ? buffer_map["prev_stereo_feat"]
                    : (buffer_map.count("adj_stereo_feat") ? buffer_map["adj_stereo_feat"] : -1);
     int trans_idx = buffer_map.count("curr2adjsensor") ? buffer_map["curr2adjsensor"]
@@ -811,26 +823,27 @@ void BEVDet::GetStereoInputs(const std::string &curr_scene_token,
 
     if (prev_idx >= 0) {
         if (valid_prev) {
-            CHECK_CUDA(cudaMemcpyAsync(trt_buffer_dev[prev_idx], stereo_frame_ptr->getFrameBuffer(0),
-                                       trt_buffer_sizes[prev_idx], cudaMemcpyDeviceToDevice, infer_stream));
+            CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[prev_idx].data(), stereo_frame_ptr->getFrameBuffer(0),
+                                       trt_buffers_[prev_idx].size(), cudaMemcpyDeviceToDevice, infer_stream));
         } else {
-            CHECK_CUDA(cudaMemsetAsync(trt_buffer_dev[prev_idx], 0, trt_buffer_sizes[prev_idx], infer_stream));
+            CHECK_CUDA(cudaMemsetAsync(trt_buffers_[prev_idx].data(), 0,
+                                       trt_buffers_[prev_idx].size(), infer_stream));
         }
     }
 
-    if (trans_idx >= 0) {
-        std::vector<float> mats(static_cast<size_t>(N_img) * 16, 0.f);
+    if (trans_idx >= 0 && stereo_trans_pinned_.data()) {
+        float* mats = stereo_trans_pinned_.as<float>();
         Eigen::Matrix4f currEgo2adjEgo = Eigen::Matrix4f::Identity();
         if (valid_prev) {
             Eigen::Quaternion<float> adj_rot;
             Eigen::Translation3f adj_trans;
             stereo_frame_ptr->getEgo2Global(0, adj_rot, adj_trans);
             Eigen::Matrix4f curr_e2g = Eigen::Matrix4f::Identity();
-            Eigen::Matrix4f adj_e2g  = Eigen::Matrix4f::Identity();
+            Eigen::Matrix4f adj_e2g = Eigen::Matrix4f::Identity();
             curr_e2g.block<3, 3>(0, 0) = ego2global_rot.matrix();
             curr_e2g.block<3, 1>(0, 3) = ego2global_trans.vector();
-            adj_e2g.block<3, 3>(0, 0)  = adj_rot.matrix();
-            adj_e2g.block<3, 1>(0, 3)  = adj_trans.vector();
+            adj_e2g.block<3, 3>(0, 0) = adj_rot.matrix();
+            adj_e2g.block<3, 1>(0, 3) = adj_trans.vector();
             currEgo2adjEgo = adj_e2g.inverse() * curr_e2g;
         }
         for (int c = 0; c < N_img; ++c) {
@@ -838,77 +851,46 @@ void BEVDet::GetStereoInputs(const std::string &curr_scene_token,
             cam2ego.block<3, 3>(0, 0) = cams2ego_rot[c].matrix();
             cam2ego.block<3, 1>(0, 3) = cams2ego_trans[c].vector();
             Eigen::Matrix4f c2a = cam2ego.inverse() * currEgo2adjEgo * cam2ego;
-            // Store row-major 4x4
             for (int r = 0; r < 4; ++r) {
                 for (int k = 0; k < 4; ++k) {
                     mats[c * 16 + r * 4 + k] = c2a(r, k);
                 }
             }
         }
-        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[trans_idx], mats.data(),
-                              std::min(trt_buffer_sizes[trans_idx], mats.size() * sizeof(float)),
-                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[trans_idx].data(), mats,
+                                   std::min(trt_buffers_[trans_idx].size(), stereo_trans_pinned_.size()),
+                                   cudaMemcpyHostToDevice, infer_stream));
     }
 }
 
+void BEVDet::ComputeCurr2AdjTransformHost(const Eigen::Quaternion<float> &curr_ego2global_rot,
+                                          const Eigen::Quaternion<float> &adj_ego2global_rot,
+                                          const Eigen::Translation3f &curr_ego2global_trans,
+                                          const Eigen::Translation3f &adj_ego2global_trans,
+                                          float* transform_host) {
+    Eigen::Matrix4f curr_e2g = Eigen::Matrix4f::Identity();
+    Eigen::Matrix4f adj_e2g = Eigen::Matrix4f::Identity();
+    curr_e2g.block<3, 3>(0, 0) = curr_ego2global_rot.matrix();
+    curr_e2g.block<3, 1>(0, 3) = curr_ego2global_trans.vector();
+    adj_e2g.block<3, 3>(0, 0) = adj_ego2global_rot.matrix();
+    adj_e2g.block<3, 1>(0, 3) = adj_ego2global_trans.vector();
 
-void BEVDet::GetCurr2AdjTransform(const Eigen::Quaternion<float> &curr_ego2global_rot,
-                                const Eigen::Quaternion<float> &adj_ego2global_rot,
-                                const Eigen::Translation3f &curr_ego2global_trans,
-                                const Eigen::Translation3f &adj_ego2global_trans,
-                                float* transform_dev){
-    Eigen::Matrix4f curr_e2g_transform;
-    Eigen::Matrix4f adj_e2g_transform;
-
-    for(int i = 0; i < 3; i++){
-        for(int j = 0; j < 3; j++){
-            curr_e2g_transform(i, j) = curr_ego2global_rot.matrix()(i, j);
-            adj_e2g_transform(i, j) = adj_ego2global_rot.matrix()(i, j);
-        }
-    }
-    for(int i = 0; i < 3; i++){
-        curr_e2g_transform(i, 3) = curr_ego2global_trans.vector()(i);
-        adj_e2g_transform(i, 3) = adj_ego2global_trans.vector()(i);
-
-        curr_e2g_transform(3, i) = 0.f;
-        adj_e2g_transform(3, i) = 0.f;
-    }
-    curr_e2g_transform(3, 3) = 1.f;
-    adj_e2g_transform(3, 3) = 1.f;
-
-    Eigen::Matrix4f currEgo2adjEgo = adj_e2g_transform.inverse() * curr_e2g_transform;
-    Eigen::Matrix3f currEgo2adjEgo_2d;
-    for(int i = 0; i < 2; i++){
-        for(int j = 0; j < 2; j++){
-            currEgo2adjEgo_2d(i, j) = currEgo2adjEgo(i, j);
-        }
-    }
-    currEgo2adjEgo_2d(2, 0) = 0.f;
-    currEgo2adjEgo_2d(2, 1) = 0.f;
-    currEgo2adjEgo_2d(2, 2) = 1.f;
+    Eigen::Matrix4f currEgo2adjEgo = adj_e2g.inverse() * curr_e2g;
+    Eigen::Matrix3f currEgo2adjEgo_2d = Eigen::Matrix3f::Identity();
+    currEgo2adjEgo_2d.block<2, 2>(0, 0) = currEgo2adjEgo.block<2, 2>(0, 0);
     currEgo2adjEgo_2d(0, 2) = currEgo2adjEgo(0, 3);
     currEgo2adjEgo_2d(1, 2) = currEgo2adjEgo(1, 3);
 
-    Eigen::Matrix3f gridbev2egobev;
+    Eigen::Matrix3f gridbev2egobev = Eigen::Matrix3f::Identity();
     gridbev2egobev(0, 0) = x_step;
     gridbev2egobev(1, 1) = y_step;
     gridbev2egobev(0, 2) = x_start;
     gridbev2egobev(1, 2) = y_start;
-    gridbev2egobev(2, 2) = 1.f;
-
-    gridbev2egobev(0, 1) = 0.f;
-    gridbev2egobev(1, 0) = 0.f;
-    gridbev2egobev(2, 0) = 0.f;
-    gridbev2egobev(2, 1) = 0.f;
 
     Eigen::Matrix3f currgrid2adjgrid = gridbev2egobev.inverse() * currEgo2adjEgo_2d * gridbev2egobev;
-
-    CHECK_CUDA(cudaMemcpy(transform_dev, Eigen::Matrix3f(currgrid2adjgrid.transpose()).data(),
-                                    transform_size * sizeof(float), cudaMemcpyHostToDevice));
-
+    Eigen::Matrix3f row_major = currgrid2adjgrid.transpose();
+    std::memcpy(transform_host, row_major.data(), static_cast<size_t>(transform_size) * sizeof(float));
 }
-
-
 
 void BEVDet::UpdateSceneCalibration(const camParams &param) {
     if (is_load_input_from_torch || static_cast<int>(param.cams_intrin.size()) != N_img ||
@@ -927,96 +909,175 @@ void BEVDet::UpdateSceneCalibration(const camParams &param) {
     }
     if (!changed) return;
 
+    TRT_NVTX_SCOPE("BEVDet::UpdateSceneCalibration");
     cams_intrin = param.cams_intrin;
     cams2ego_rot = param.cams2ego_rot;
     cams2ego_trans = param.cams2ego_trans;
 
-    std::shared_ptr<int> ranks_bev_ptr, ranks_depth_ptr, ranks_feat_ptr;
-    std::shared_ptr<int> interval_starts_ptr, interval_lengths_ptr;
-    InitViewTransformer(ranks_bev_ptr, ranks_depth_ptr, ranks_feat_ptr,
-                        interval_starts_ptr, interval_lengths_ptr);
+    std::vector<int> ranks_bev_vec, ranks_depth_vec, ranks_feat_vec;
+    std::vector<int> interval_starts_vec, interval_lengths_vec;
+    InitViewTransformer(ranks_bev_vec, ranks_depth_vec, ranks_feat_vec,
+                        interval_starts_vec, interval_lengths_vec);
 
-    auto update_1d_int = [&](const std::string &name, const int *host_ptr, int count) {
+    auto update_1d_int = [&](const std::string &name, const std::vector<int> &vec) {
         if (!buffer_map.count(name)) return;
         int idx = buffer_map[name];
-        size_t bytes = static_cast<size_t>(count) * sizeof(int);
-        if (bytes > trt_buffer_capacities[idx]) {
-            CHECK_CUDA(cudaFree(trt_buffer_dev[idx]));
-            CHECK_CUDA(cudaMalloc(&trt_buffer_dev[idx], bytes));
-            trt_buffer_capacities[idx] = bytes;
-        }
-        trt_buffer_sizes[idx] = bytes;
-        trt_context->setBindingDimensions(idx, nvinfer1::Dims{1, {count}});
-        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[idx], host_ptr, bytes, cudaMemcpyHostToDevice));
+        size_t bytes = vec.size() * sizeof(int);
+        trt_buffers_[idx].Reserve(bytes, false);
+        trt_context->setInputShape(name.c_str(), nvinfer1::Dims{1, {static_cast<int64_t>(vec.size())}});
+        trt_context->setTensorAddress(name.c_str(), trt_buffers_[idx].data());
+        CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[idx].data(), vec.data(), bytes,
+                                   cudaMemcpyHostToDevice, infer_stream));
     };
 
-    update_1d_int("ranks_bev", ranks_bev_ptr.get(), valid_feat_num);
-    update_1d_int("ranks_depth", ranks_depth_ptr.get(), valid_feat_num);
-    update_1d_int("ranks_feat", ranks_feat_ptr.get(), valid_feat_num);
-    update_1d_int("interval_starts", interval_starts_ptr.get(), unique_bev_num);
-    update_1d_int("interval_lengths", interval_lengths_ptr.get(), unique_bev_num);
+    update_1d_int("ranks_bev", ranks_bev_vec);
+    update_1d_int("ranks_depth", ranks_depth_vec);
+    update_1d_int("ranks_feat", ranks_feat_vec);
+    update_1d_int("interval_starts", interval_starts_vec);
+    update_1d_int("interval_lengths", interval_lengths_vec);
 
     if (buffer_map.count("cam_params") || buffer_map.count("mlp_input")) {
         int cp_idx = buffer_map.count("cam_params") ? buffer_map["cam_params"] : buffer_map["mlp_input"];
-        if (!cam_params_host) cam_params_host = new float[N_img * cam_params_size];
+        cam_params_pinned_.Reserve(static_cast<size_t>(N_img * cam_params_size) * sizeof(float));
         InitCamParams(cams2ego_rot, cams2ego_trans, cams_intrin);
-        CHECK_CUDA(cudaMemcpy(trt_buffer_dev[cp_idx], cam_params_host,
-                              std::min(trt_buffer_sizes[cp_idx],
-                                       static_cast<size_t>(N_img * cam_params_size) * sizeof(float)),
-                              cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[cp_idx].data(), cam_params_pinned_.data(),
+                                   std::min(trt_buffers_[cp_idx].size(), cam_params_pinned_.size()),
+                                   cudaMemcpyHostToDevice, infer_stream));
     }
 
-    // Invalidate captured CUDA Graph so next frame recaptures with updated LSS binding dimensions
-    if (graph_captured) {
-        CHECK_CUDA(cudaStreamSynchronize(infer_stream));
-        if (infer_graph_exec) { cudaGraphExecDestroy(infer_graph_exec); infer_graph_exec = nullptr; }
-        if (infer_graph) { cudaGraphDestroy(infer_graph); infer_graph = nullptr; }
-        graph_captured = false;
-    }
+    InvalidateGraphs();
     printf("[BEVDet] Updated calibration for scene %s (valid_feat=%d, unique_bev=%d)\n",
            param.scene_token.c_str(), valid_feat_num, unique_bev_num);
 }
 
-int BEVDet::DoInfer(const camsData& cam_data, std::vector<Box> &out_detections, float &cost_time,
-                                                                    int idx){
+void BEVDet::ExecuteCoreComputeGraph() {
+    const bool has_occ = pred_occ && occ_label_u8_dev && buffer_map.count("cls_occ_label");
+    const int* occ_dev_ptr = has_occ ? trt_buffers_[buffer_map["cls_occ_label"]].as<int>() : nullptr;
+
+    auto enqueue_body = [&]() {
+        trt_context->enqueueV3(infer_stream);
+        if (has_occ) {
+            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
+            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
+                                       occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
+        }
+    };
+
+    if (!pred_panoptic) {
+        if (!graph_captured) {
+            // Execute once normally to finish any TRT lazy resource init, then capture static compute graph
+            enqueue_body();
+            CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+
+            CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeThreadLocal));
+            enqueue_body();
+            CHECK_CUDA(cudaStreamEndCapture(infer_stream, &infer_graph));
+            CHECK_CUDA(cudaGraphInstantiate(&infer_graph_exec, infer_graph, nullptr, nullptr, 0));
+            graph_captured = true;
+        } else {
+            CHECK_CUDA(cudaGraphLaunch(infer_graph_exec, infer_stream));
+        }
+    } else {
+        enqueue_body();
+        if (panoptic_post_ptr) {
+            int ctr_idx = buffer_map["inst_center"];
+            int off_idx = buffer_map["inst_offset"];
+            nvinfer1::Dims ctr_dim = trt_context->getTensorShape("inst_center");
+            int ctr_c = (ctr_dim.nbDims >= 2 && ctr_dim.d[1] > 0) ? static_cast<int>(ctr_dim.d[1]) : 1;
+            panoptic_post_ptr->Run(
+                occ_label_u8_dev,
+                trt_buffers_[ctr_idx].data(),
+                trt_engine->getTensorDataType("inst_center") == nvinfer1::DataType::kHALF, ctr_c,
+                trt_buffers_[off_idx].data(),
+                trt_engine->getTensorDataType("inst_offset") == nvinfer1::DataType::kHALF,
+                occ_inst_id_dev, infer_stream);
+            CHECK_CUDA(cudaMemcpyAsync(occ_inst_id_host, occ_inst_id_dev,
+                                       occ_voxel_num * sizeof(int32_t), cudaMemcpyDeviceToHost, infer_stream));
+        }
+    }
+}
+
+Status BEVDet::DoInferSensor(const SensorBatchInput &sensor_batch,
+                             const camParams &param,
+                             std::vector<Box> &out_detections,
+                             float *pre_ms,
+                             float *trt_ms,
+                             float *post_ms) {
+    std::lock_guard<std::mutex> lk(infer_mtx_);
+    if (!init_status_.ok()) return init_status_;
+    TRT_NVTX_SCOPE("BEVDet::DoInferSensor");
+
+    UpdateSceneCalibration(param);
+
+    auto pre_start = high_resolution_clock::now();
+    preprocess_ptr->DoPreprocessSensor(sensor_batch, trt_buffers_[img_binding_idx].data(), infer_stream);
+    auto trt_start = high_resolution_clock::now();
+
+    if (use_adj) {
+        GetAdjBEVFeature(param.scene_token, param.ego2global_rot, param.ego2global_trans);
+    }
+    if (use_stereo) {
+        GetStereoInputs(param.scene_token, param.ego2global_rot, param.ego2global_trans);
+    }
+
+    ExecuteCoreComputeGraph();
+
+    if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
+        adj_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_bevfeat"]].data(),
+                                       param.scene_token,
+                                       param.ego2global_rot,
+                                       param.ego2global_trans,
+                                       infer_stream);
+    }
+    if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
+        stereo_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_stereo_feat"]].data(),
+                                          param.scene_token,
+                                          param.ego2global_rot,
+                                          param.ego2global_trans,
+                                          infer_stream);
+    }
+
+    if (pred_det3d && postprocess_ptr) {
+        // PostprocessGPU runs async on infer_stream and synchronizes at completion
+        postprocess_ptr->DoPostprocess(post_buffer_vec_.data(), out_detections, det3d_output_fp16, infer_stream);
+    } else {
+        TRT_RETURN_IF_CUDA_ERROR(cudaStreamSynchronize(infer_stream));
+    }
+
+    auto post_end = high_resolution_clock::now();
+    if (pre_ms) *pre_ms = static_cast<float>(duration<double, std::milli>(trt_start - pre_start).count());
+    if (trt_ms) *trt_ms = static_cast<float>(duration<double, std::milli>(post_end - trt_start).count());
+    if (post_ms) *post_ms = 0.0f;
+    return Status::Ok();
+}
+
+int BEVDet::DoInfer(const camsData& cam_data, std::vector<Box> &out_detections, float &cost_time, int idx) {
+    std::lock_guard<std::mutex> lk(infer_mtx_);
+    if (!init_status_.ok()) return EXIT_FAILURE;
+    TRT_NVTX_SCOPE("BEVDet::DoInfer");
 
     UpdateSceneCalibration(cam_data.param);
-
-    // uint8_t* img_ori_cpu = (uint8_t*)malloc(6 * 900 * 1600 * 3 * sizeof(uint8_t));
-    // CHECK_CUDA(cudaMemcpy(img_ori_cpu, cam_data.imgs_dev, 6 *900 * 1600 * 3 * sizeof(uint8_t), cudaMemcpyDeviceToHost));
-    // SavePtrTxt(debug_file_save_path + "bevdet_img_int8_by_ori_c++.txt", img_ori_cpu, 6 * 900 * 1600 * 3);
-    // std::cout << "img_ori_cpu[0]:" << (float)img_ori_cpu[0] << std::endl;
-    // std::cout << "img_ori_cpu[100]:" << (float)img_ori_cpu[100] << std::endl;
-    // std::cout << "img_ori_cpu[1000]:" << (float)img_ori_cpu[1000] << std::endl;
-    // std::cout << "img_ori_cpu[10000]:" << (float)img_ori_cpu[10000] << std::endl;
-    // std::cout << "img_ori_cpu[20000]:" << (float)img_ori_cpu[20000] << std::endl;
-
-    printf("%d, scenes_token : %s, timestamp : %lld\n", idx + 1, cam_data.param.scene_token.data(), 
-                                cam_data.param.timestamp);
 
     auto pre_start = high_resolution_clock::now();
     if (is_load_input_from_torch) {
         int img_size_num = N_img * input_img_h * input_img_w * 3;
-        float* img_processed_host = new float[img_size_num];
-        ReadPtrTxt(debug_in_from_torch_path+"torch_out_for_c_debug_0/torch_img.txt", img_processed_host, img_size_num);
-        if (trt_engine->getBindingDataType(img_binding_idx) == nvinfer1::DataType::kHALF) {
+        std::vector<float> img_processed_host(img_size_num);
+        ReadPtrTxt(debug_in_from_torch_path + "torch_out_for_c_debug_0/torch_img.txt",
+                   img_processed_host.data(), img_size_num);
+        if (trt_engine->getTensorDataType(img_tensor_name_.c_str()) == nvinfer1::DataType::kHALF) {
             std::vector<uint16_t> fp16_buf(img_size_num);
             for (int i = 0; i < img_size_num; ++i) {
                 __half h = __float2half(img_processed_host[i]);
-                memcpy(&fp16_buf[i], &h, sizeof(uint16_t));
+                std::memcpy(&fp16_buf[i], &h, sizeof(uint16_t));
             }
-            CHECK_CUDA(cudaMemcpyAsync(trt_buffer_dev[img_binding_idx], fp16_buf.data(),
+            CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[img_binding_idx].data(), fp16_buf.data(),
                                        img_size_num * sizeof(uint16_t), cudaMemcpyHostToDevice, infer_stream));
-            CHECK_CUDA(cudaStreamSynchronize(infer_stream));
         } else {
-            CHECK_CUDA(cudaMemcpyAsync(trt_buffer_dev[img_binding_idx], img_processed_host,
+            CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[img_binding_idx].data(), img_processed_host.data(),
                                        img_size_num * sizeof(float), cudaMemcpyHostToDevice, infer_stream));
-            CHECK_CUDA(cudaStreamSynchronize(infer_stream));
         }
-        delete[] img_processed_host;
     } else {
-        // Zero-copy GPU preprocess directly into TensorRT input buffer (FP16 or FP32)
-        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream);
+        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream);
     }
     auto start = high_resolution_clock::now();
 
@@ -1031,160 +1092,66 @@ int BEVDet::DoInfer(const camsData& cam_data, std::vector<Box> &out_detections, 
                         cam_data.param.ego2global_trans);
     }
 
-    const bool has_occ = pred_occ && occ_label_u8_dev && buffer_map.count("cls_occ_label");
-    const int* occ_dev_ptr = has_occ ? reinterpret_cast<const int*>(trt_buffer_dev[buffer_map["cls_occ_label"]]) : nullptr;
+    ExecuteCoreComputeGraph();
 
-    if (!use_adj && !use_stereo && !pred_panoptic) {
-        if (!graph_captured) {
-            if (!trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr)) {
-                printf("BEVDet forward failing!\n");
-            }
-            if (has_occ) {
-                pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
-                CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
-                                           occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
-            }
-            CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+    if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
+        adj_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_bevfeat"]].data(),
+                                       cam_data.param.scene_token,
+                                       cam_data.param.ego2global_rot,
+                                       cam_data.param.ego2global_trans,
+                                       infer_stream);
+    }
+    if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
+        stereo_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_stereo_feat"]].data(),
+                                          cam_data.param.scene_token,
+                                          cam_data.param.ego2global_rot,
+                                          cam_data.param.ego2global_trans,
+                                          infer_stream);
+    }
 
-            CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeGlobal));
-            trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
-            if (has_occ) {
-                pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
-                CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
-                                           occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
-            }
-            CHECK_CUDA(cudaStreamEndCapture(infer_stream, &infer_graph));
-            CHECK_CUDA(cudaGraphInstantiate(&infer_graph_exec, infer_graph, NULL, NULL, 0));
-            graph_captured = true;
-        } else {
-            CHECK_CUDA(cudaGraphLaunch(infer_graph_exec, infer_stream));
-            CHECK_CUDA(cudaStreamSynchronize(infer_stream));
-        }
-    } else {
-        if (!trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr)) {
-            printf("BEVDet forward failing!\n");
-        }
-        if (has_occ) {
-            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
-            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
-                                       occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
-        }
-        if (panoptic_post_ptr) {
-            int ctr_idx = buffer_map["inst_center"];
-            int off_idx = buffer_map["inst_offset"];
-            nvinfer1::Dims ctr_dim = trt_context->getBindingDimensions(ctr_idx);
-            int ctr_c = (ctr_dim.nbDims >= 2 && ctr_dim.d[1] > 0) ? ctr_dim.d[1] : 1;
-            panoptic_post_ptr->Run(
-                occ_label_u8_dev,
-                trt_buffer_dev[ctr_idx], trt_engine->getBindingDataType(ctr_idx) == nvinfer1::DataType::kHALF, ctr_c,
-                trt_buffer_dev[off_idx], trt_engine->getBindingDataType(off_idx) == nvinfer1::DataType::kHALF,
-                occ_inst_id_dev, infer_stream);
-            CHECK_CUDA(cudaMemcpyAsync(occ_inst_id_host, occ_inst_id_dev,
-                                       occ_voxel_num * sizeof(int32_t), cudaMemcpyDeviceToHost, infer_stream));
-        }
-        if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
-            adj_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_bevfeat"]],
-                                           cam_data.param.scene_token,
-                                           cam_data.param.ego2global_rot,
-                                           cam_data.param.ego2global_trans,
-                                           infer_stream);
-        }
-        if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
-            stereo_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_stereo_feat"]],
-                                              cam_data.param.scene_token,
-                                              cam_data.param.ego2global_rot,
-                                              cam_data.param.ego2global_trans,
-                                              infer_stream);
-        }
+    if (!pred_det3d || idx <= 2) {
         CHECK_CUDA(cudaStreamSynchronize(infer_stream));
     }
     auto end = high_resolution_clock::now();
 
     if (pred_det3d && postprocess_ptr) {
-        postprocess_ptr->DoPostprocess(post_buffer, out_detections, det3d_output_fp16);
+        postprocess_ptr->DoPostprocess(post_buffer_vec_.data(), out_detections, det3d_output_fp16, infer_stream);
     }
-    
-    if (is_result_save && pred_occ) {
-        std::cout << "===============================occ label===============================" << std::endl;
-        SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt", occ_label_u8_host, (int)occ_voxel_num);
+
+    if (is_result_save && pred_occ && occ_label_u8_host) {
+        SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt", occ_label_u8_host, static_cast<int>(occ_voxel_num));
         if (panoptic_post_ptr && occ_inst_id_host) {
             printf("Panoptic detected instances: %d\n", panoptic_post_ptr->GetLastInstanceCount());
-            SavePtrTxt(debug_file_save_path + "bevdet_occ_inst_result_cpu.txt", occ_inst_id_host, (int)occ_voxel_num);
+            SavePtrTxt(debug_file_save_path + "bevdet_occ_inst_result_cpu.txt", occ_inst_id_host, static_cast<int>(occ_voxel_num));
         }
     }
 
     auto post_end = high_resolution_clock::now();
+    duration<double, std::milli> pre_t = start - pre_start;
+    duration<double, std::milli> engine_t = end - start;
+    duration<double, std::milli> post_t = post_end - end;
+    duration<double, std::milli> infer_t = post_end - pre_start;
 
-    duration<double> pre_t = start - pre_start;
-    duration<double> infer_t = post_end - pre_start;
-    duration<double> engine_t = end - start;
-    duration<double> post_t = post_end - end;
-
-    cost_time = infer_t.count() * 1000;
-    printf("Preprocess  : %.5lf ms\n", pre_t.count() * 1000);
-    printf("TRT-Engine  : %.5lf ms\n", engine_t.count() * 1000);
-    printf("Postprocess : %.5lf ms\n", post_t.count() * 1000);
-    printf("Inference   : %.5lf ms\n", infer_t.count() * 1000);
-
+    cost_time = static_cast<float>(infer_t.count());
+    if (idx <= 2) {
+        printf("[%d] Preprocess=%.3f ms | TRT=%.3f ms | Post=%.3f ms | Total=%.3f ms\n",
+               idx + 1, pre_t.count(), engine_t.count(), post_t.count(), infer_t.count());
+    }
     return EXIT_SUCCESS;
 }
 
-
-BEVDet::~BEVDet(){
-    for (int s = 0; s < 2; ++s) {
-        if (slot_graph_exec[s]) cudaGraphExecDestroy(slot_graph_exec[s]);
-        if (slot_graph[s]) cudaGraphDestroy(slot_graph[s]);
-    }
-    if (infer_graph_exec) cudaGraphExecDestroy(infer_graph_exec);
-    if (infer_graph) cudaGraphDestroy(infer_graph);
-    if (occ_inst_id_host) CHECK_CUDA(cudaFreeHost(occ_inst_id_host));
-    if (occ_inst_id_dev) CHECK_CUDA(cudaFree(occ_inst_id_dev));
-    if (occ_label_u8_host) CHECK_CUDA(cudaFreeHost(occ_label_u8_host));
-    if (occ_label_u8_dev) CHECK_CUDA(cudaFree(occ_label_u8_dev));
-    if (infer_stream) CHECK_CUDA(cudaStreamDestroy(infer_stream));
-
-    for(int i = 0; i < trt_engine->getNbBindings(); i++){
-        CHECK_CUDA(cudaFree(trt_buffer_dev[i]));
-    }
-    delete[] trt_buffer_dev;
-    delete[] post_buffer;
-
-    delete[] cam_params_host;
-
-    trt_context->destroy();
-    trt_engine->destroy();
+BEVDet::~BEVDet() {
+    InvalidateGraphs();
+    if (occ_inst_id_host) cudaFreeHost(occ_inst_id_host);
+    if (occ_inst_id_dev) cudaFree(occ_inst_id_dev);
+    if (occ_label_u8_host) cudaFreeHost(occ_label_u8_host);
+    if (occ_label_u8_dev) cudaFree(occ_label_u8_dev);
+    if (infer_stream) cudaStreamDestroy(infer_stream);
+    // RAII members (trt_buffers_, pinned buffers, trt_context, trt_engine, trt_runtime) clean up in reverse order!
 }
 
-namespace {
-struct DummyProfiler : public nvinfer1::IProfiler {
-    void reportLayerTime(const char*, float) noexcept override {}
-};
-
-struct LayerProfiler : public nvinfer1::IProfiler {
-    struct Entry {
-        float total_ms;
-        int count;
-    };
-    std::map<std::string, Entry> records;
-    std::vector<std::string> order;
-    bool enabled = false;
-
-    void reportLayerTime(const char* layerName, float ms) noexcept override {
-        if (!enabled) return;
-        auto it = records.find(layerName);
-        if (it == records.end()) {
-            order.push_back(layerName);
-            Entry e; e.total_ms = ms; e.count = 1;
-            records[layerName] = e;
-        } else {
-            it->second.total_ms += ms;
-            it->second.count += 1;
-        }
-    }
-};
-} // namespace
-
 void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dump_layers) {
+    if (!init_status_.ok()) return;
     cudaEvent_t e0, e1, e2, e3, e4;
     CHECK_CUDA(cudaEventCreate(&e0));
     CHECK_CUDA(cudaEventCreate(&e1));
@@ -1192,58 +1159,37 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
     CHECK_CUDA(cudaEventCreate(&e3));
     CHECK_CUDA(cudaEventCreate(&e4));
 
-    int img_idx = img_binding_idx;
     const bool has_occ = pred_occ && occ_label_u8_dev && buffer_map.count("cls_occ_label");
-    const int* occ_dev_ptr = has_occ ? reinterpret_cast<const int*>(trt_buffer_dev[buffer_map["cls_occ_label"]]) : nullptr;
+    const int* occ_dev_ptr = has_occ ? trt_buffers_[buffer_map["cls_occ_label"]].as<int>() : nullptr;
     size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
 
-    if (use_adj) {
-        GetAdjBEVFeature(cam_data.param.scene_token,
-                         cam_data.param.ego2global_rot,
-                         cam_data.param.ego2global_trans);
-    }
-    if (use_stereo) {
-        GetStereoInputs(cam_data.param.scene_token,
-                        cam_data.param.ego2global_rot,
-                        cam_data.param.ego2global_trans);
-    }
-    // Prime temporal/stereo history once so benchmark measures true steady-state (flag=1) latency
+    if (use_adj) GetAdjBEVFeature(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans);
+    if (use_stereo) GetStereoInputs(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans);
+
     if (use_adj || use_stereo) {
-        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_idx], infer_stream);
-        trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream);
+        trt_context->enqueueV3(infer_stream);
         if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
-            adj_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_bevfeat"]],
-                                           cam_data.param.scene_token,
-                                           cam_data.param.ego2global_rot,
-                                           cam_data.param.ego2global_trans,
-                                           infer_stream);
+            adj_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_bevfeat"]].data(),
+                                           cam_data.param.scene_token, cam_data.param.ego2global_rot,
+                                           cam_data.param.ego2global_trans, infer_stream);
         }
         if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
-            stereo_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_stereo_feat"]],
-                                              cam_data.param.scene_token,
-                                              cam_data.param.ego2global_rot,
-                                              cam_data.param.ego2global_trans,
-                                              infer_stream);
+            stereo_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_stereo_feat"]].data(),
+                                              cam_data.param.scene_token, cam_data.param.ego2global_rot,
+                                              cam_data.param.ego2global_trans, infer_stream);
         }
         CHECK_CUDA(cudaStreamSynchronize(infer_stream));
-        if (use_adj) {
-            GetAdjBEVFeature(cam_data.param.scene_token,
-                             cam_data.param.ego2global_rot,
-                             cam_data.param.ego2global_trans);
-        }
-        if (use_stereo) {
-            GetStereoInputs(cam_data.param.scene_token,
-                            cam_data.param.ego2global_rot,
-                            cam_data.param.ego2global_trans);
-        }
+        if (use_adj) GetAdjBEVFeature(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans);
+        if (use_stereo) GetStereoInputs(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans);
+        CHECK_CUDA(cudaStreamSynchronize(infer_stream));
     }
 
-    // 1) Warmup async enqueueV2 path
     for (int i = 0; i < warmup; ++i) {
-        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_idx], infer_stream);
-        trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream);
+        trt_context->enqueueV3(infer_stream);
         if (has_occ) {
-            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
             CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
         }
     }
@@ -1252,17 +1198,13 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
     std::vector<float> t_pre(iters), t_trt(iters), t_pack(iters), t_d2h(iters), t_total(iters);
     for (int i = 0; i < iters; ++i) {
         CHECK_CUDA(cudaEventRecord(e0, infer_stream));
-        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_idx], infer_stream);
+        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream);
         CHECK_CUDA(cudaEventRecord(e1, infer_stream));
-        trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+        trt_context->enqueueV3(infer_stream);
         CHECK_CUDA(cudaEventRecord(e2, infer_stream));
-        if (has_occ) {
-            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
-        }
+        if (has_occ) pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
         CHECK_CUDA(cudaEventRecord(e3, infer_stream));
-        if (has_occ) {
-            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
-        }
+        if (has_occ) CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
         CHECK_CUDA(cudaEventRecord(e4, infer_stream));
         CHECK_CUDA(cudaEventSynchronize(e4));
 
@@ -1273,22 +1215,19 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
         CHECK_CUDA(cudaEventElapsedTime(&t_total[i], e0, e4));
     }
 
-    // 2) Capture & benchmark full GPU pipeline as CUDA Graph
     cudaGraph_t full_graph = nullptr;
     cudaGraphExec_t full_exec = nullptr;
-    CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeGlobal));
-    preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffer_dev[img_idx], infer_stream);
-    trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+    CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeThreadLocal));
+    preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream);
+    trt_context->enqueueV3(infer_stream);
     if (has_occ) {
-        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
         CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
     }
     CHECK_CUDA(cudaStreamEndCapture(infer_stream, &full_graph));
-    CHECK_CUDA(cudaGraphInstantiate(&full_exec, full_graph, NULL, NULL, 0));
+    CHECK_CUDA(cudaGraphInstantiate(&full_exec, full_graph, nullptr, nullptr, 0));
 
-    for (int i = 0; i < 10; ++i) {
-        CHECK_CUDA(cudaGraphLaunch(full_exec, infer_stream));
-    }
+    for (int i = 0; i < 10; ++i) CHECK_CUDA(cudaGraphLaunch(full_exec, infer_stream));
     CHECK_CUDA(cudaStreamSynchronize(infer_stream));
 
     std::vector<float> t_graph(iters);
@@ -1309,23 +1248,19 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
         struct S { double mean, minv, p50, p95; };
         return S{sum / v.size(), v.front(), v[v.size() / 2], v[size_t(v.size() * 0.95)]};
     };
+    auto s_pre = stats(t_pre), s_trt = stats(t_trt), s_pack = stats(t_pack), s_d2h = stats(t_d2h);
+    auto s_tot = stats(t_total), s_grp = stats(t_graph);
 
-    auto s_pre = stats(t_pre);
-    auto s_trt = stats(t_trt);
-    auto s_pack = stats(t_pack);
-    auto s_d2h = stats(t_d2h);
-    auto s_tot = stats(t_total);
-    auto s_grp = stats(t_graph);
-
-    printf("\n================ Benchmark (%d warmup, %d iters) ================\n", warmup, iters);
+    printf("\n================ Benchmark TRT %d.%d (%d warmup, %d iters) ================\n",
+           NV_TENSORRT_MAJOR, NV_TENSORRT_MINOR, warmup, iters);
     printf("[BENCH] Img Binding Type         : %s (%zu bytes)\n",
-           dataTypeToString(trt_engine->getBindingDataType(img_idx)).c_str(), trt_buffer_sizes[img_idx]);
+           dataTypeToString(trt_engine->getTensorDataType(img_tensor_name_.c_str())).c_str(),
+           trt_buffers_[img_binding_idx].size());
     printf("[BENCH] Preprocess (zero-copy)   : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_pre.mean, s_pre.minv, s_pre.p50, s_pre.p95);
-    printf("[BENCH] TRT Engine (enqueueV2)   : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_trt.mean, s_trt.minv, s_trt.p50, s_trt.p95);
+    printf("[BENCH] TRT Engine (enqueueV3)   : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_trt.mean, s_trt.minv, s_trt.p50, s_trt.p95);
     if (has_occ) {
         printf("[BENCH] Postprocess Pack (u8)    : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", s_pack.mean, s_pack.minv, s_pack.p50, s_pack.p95);
-        printf("[BENCH] Postprocess D2H (%.2fMB) : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n",
-               u8_bytes / 1e6, s_d2h.mean, s_d2h.minv, s_d2h.p50, s_d2h.p95);
+        printf("[BENCH] Postprocess D2H (%.2fMB) : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f\n", u8_bytes / 1e6, s_d2h.mean, s_d2h.minv, s_d2h.p50, s_d2h.p95);
     }
     if (pred_det3d && postprocess_ptr) {
         std::vector<Box> det_boxes;
@@ -1333,90 +1268,69 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
         const int det_iters = 20;
         for (int i = 0; i < det_iters; ++i) {
             det_boxes.clear();
-            postprocess_ptr->DoPostprocess(post_buffer, det_boxes, det3d_output_fp16);
+            postprocess_ptr->DoPostprocess(post_buffer_vec_.data(), det_boxes, det3d_output_fp16, infer_stream);
         }
         auto d1 = high_resolution_clock::now();
-        printf("[BENCH] Postprocess Det3D (NMS)  : mean=%.3f ms (%zu boxes, %s)\n",
+        printf("[BENCH] Postprocess Det3D (NMS)  : mean=%.3f ms (%zu boxes, %s, stream-async)\n",
                duration<double, std::milli>(d1 - d0).count() / det_iters,
                det_boxes.size(), det3d_output_fp16 ? "FP16" : "FP32");
     }
-    printf("[BENCH] GPU Pipeline (enqueueV2) : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f (%.1f FPS)\n",
+    printf("[BENCH] GPU Pipeline (enqueueV3) : mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f (%.1f FPS)\n",
            s_tot.mean, s_tot.minv, s_tot.p50, s_tot.p95, 1000.0 / s_tot.mean);
     printf("[BENCH] GPU Pipeline (CUDA Graph): mean=%.3f ms | min=%.3f | p50=%.3f | p95=%.3f (%.1f FPS)\n",
            s_grp.mean, s_grp.minv, s_grp.p50, s_grp.p95, 1000.0 / s_grp.mean);
 
-    // Save result for accuracy verification
-    if (is_result_save && has_occ) {
-        auto s0 = high_resolution_clock::now();
-        SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt", occ_label_u8_host, (int)occ_voxel_num);
-        auto s1 = high_resolution_clock::now();
-        printf("[BENCH] SavePtrTxt (640k lines)  : %.3f ms\n", duration<double, std::milli>(s1 - s0).count());
-    }
-
     if (dump_layers) {
-        nvinfer1::IEngineInspector* inspector = trt_engine->createEngineInspector();
-        if (inspector) {
-            inspector->setExecutionContext(trt_context);
-            printf("\n----------- Sample Layer Inspector Info -----------\n");
-            int nb = trt_engine->getNbLayers();
-            for (int l = 0; l < nb; ++l) {
-                const char* info = inspector->getLayerInformation(l, nvinfer1::LayerInformationFormat::kONELINE);
-                std::string s(info ? info : "");
-                if (l < 4 || s.find("bev_pool") != std::string::npos || s.find("Conv_191") != std::string::npos || s.find("Conv_185") != std::string::npos || s.find("MatMul_209") != std::string::npos || s.find("ArgMax") != std::string::npos) {
-                    printf("  L%03d: %s\n", l, s.c_str());
-                }
-            }
-            delete inspector;
-        }
-        LayerProfiler profiler;
-        trt_context->setProfiler(&profiler);
-        profiler.enabled = true;
+        // Use an isolated execution context for profiling so trt_context never carries
+        // persistent IProfiler hooks into subsequent CUDA Graph capture / pipeline execution!
         const int prof_iters = 20;
-        for (int i = 0; i < prof_iters; ++i) {
-            trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+        LayerProfiler profiler;
+        TrtUniquePtr<nvinfer1::IExecutionContext> prof_ctx(trt_engine->createExecutionContext());
+        if (prof_ctx) {
+            for (size_t i = 0; i < tensor_names_.size(); ++i) {
+                const char* tname = tensor_names_[i].c_str();
+                if (trt_engine->getTensorIOMode(tname) == nvinfer1::TensorIOMode::kINPUT) {
+                    prof_ctx->setInputShape(tname, trt_context->getTensorShape(tname));
+                }
+                prof_ctx->setTensorAddress(tname, trt_buffers_[i].data());
+            }
+            prof_ctx->setProfiler(&profiler);
+            profiler.enabled = true;
+            for (int i = 0; i < prof_iters; ++i) prof_ctx->enqueueV3(infer_stream);
+            CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+            profiler.enabled = false;
+            prof_ctx.reset();
         }
-        CHECK_CUDA(cudaStreamSynchronize(infer_stream));
-        profiler.enabled = false;
-        static DummyProfiler dummy;
-        trt_context->setProfiler(&dummy);
 
         std::vector<std::pair<float, std::string>> sorted_layers;
-        float sum_layers = 0.f;
-        float sum_reformat = 0.f, sum_bevpool = 0.f, sum_conv = 0.f, sum_argmax_head = 0.f, sum_other = 0.f;
+        float sum_layers = 0.f, sum_reformat = 0.f, sum_bevpool = 0.f, sum_conv = 0.f, sum_head = 0.f, sum_other = 0.f;
         for (const auto& name : profiler.order) {
             const auto& e = profiler.records[name];
             float avg = e.total_ms / e.count;
             sum_layers += avg;
             sorted_layers.push_back({avg, name});
-            if (name.find("bev_pool") != std::string::npos || name.find("BEVPool") != std::string::npos) {
-                sum_bevpool += avg;
-            } else if (name.find("Reformatting") != std::string::npos || name.find("reformat") != std::string::npos || name.find("ForeignNode") != std::string::npos) {
-                sum_reformat += avg;
-            } else if (name.find("ArgMax") != std::string::npos || name.find("occ_head") != std::string::npos || name.find("FusedOccHead") != std::string::npos || name.find("MatMul") != std::string::npos || name.find("Reshape") != std::string::npos) {
-                sum_argmax_head += avg;
-            } else if (name.find("Conv") != std::string::npos || name.find("conv") != std::string::npos || name.find("Cask") != std::string::npos) {
-                sum_conv += avg;
-            } else {
-                sum_other += avg;
-            }
+            if (name.find("bev_pool") != std::string::npos || name.find("BEVPool") != std::string::npos) sum_bevpool += avg;
+            else if (name.find("Reformat") != std::string::npos || name.find("reformat") != std::string::npos) sum_reformat += avg;
+            else if (name.find("FusedOccHead") != std::string::npos || name.find("StereoCostVolume") != std::string::npos) sum_head += avg;
+            else if (name.find("Conv") != std::string::npos || name.find("conv") != std::string::npos || name.find("Cask") != std::string::npos) sum_conv += avg;
+            else sum_other += avg;
         }
         std::sort(sorted_layers.begin(), sorted_layers.end(),
-                  [](const std::pair<float, std::string>& a, const std::pair<float, std::string>& b) {
-                      return a.first > b.first;
-                  });
-
-        printf("\n----------- TRT Layer Profile (avg over %d iters, sum=%.3f ms) -----------\n", prof_iters, sum_layers);
-        printf("  Summary: Conv=%.3f ms (%.1f%%) | BEVPoolV2=%.3f ms (%.1f%%) | Reformat=%.3f ms (%.1f%%) | Head/ArgMax=%.3f ms (%.1f%%) | Other=%.3f ms (%.1f%%)\n",
-               sum_conv, sum_conv / sum_layers * 100.f,
-               sum_bevpool, sum_bevpool / sum_layers * 100.f,
-               sum_reformat, sum_reformat / sum_layers * 100.f,
-               sum_argmax_head, sum_argmax_head / sum_layers * 100.f,
-               sum_other, sum_other / sum_layers * 100.f);
-        printf("  Top 20 Slowest Layers:\n");
-        for (size_t i = 0; i < std::min<size_t>(20, sorted_layers.size()); ++i) {
-            printf("    %2zu. %6.3f ms (%5.1f%%)  %s\n",
-                   i + 1, sorted_layers[i].first, sorted_layers[i].first / sum_layers * 100.f,
-                   sorted_layers[i].second.c_str());
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        if (sum_layers > 0.f) {
+            printf("\n----------- TRT Layer Profile (avg over %d iters, sum=%.3f ms) -----------\n", prof_iters, sum_layers);
+            printf("  Summary: Conv=%.3f (%.1f%%) | BEVPoolV2=%.3f (%.1f%%) | CustomPlugin=%.3f (%.1f%%) | Reformat=%.3f (%.1f%%) | Other=%.3f (%.1f%%)\n",
+                   sum_conv, sum_conv / sum_layers * 100.f,
+                   sum_bevpool, sum_bevpool / sum_layers * 100.f,
+                   sum_head, sum_head / sum_layers * 100.f,
+                   sum_reformat, sum_reformat / sum_layers * 100.f,
+                   sum_other, sum_other / sum_layers * 100.f);
+            printf("  Top 10 Slowest Layers:\n");
+            for (size_t i = 0; i < std::min<size_t>(10, sorted_layers.size()); ++i) {
+                printf("    %2zu. %6.3f ms (%5.1f%%)  %s\n",
+                       i + 1, sorted_layers[i].first, sorted_layers[i].first / sum_layers * 100.f,
+                       sorted_layers[i].second.c_str());
+            }
         }
         printf("===================================================================\n\n");
     }
@@ -1430,8 +1344,6 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
 
 int BEVDet::GetSafeCropTop() const {
     if (!preprocess_ptr || preprocess_ptr->offset_h <= 0.0f) return 0;
-    // Align downward to 16-row JPEG MCU boundary so both libjpeg_skip_scanlines and nvjpeg ROI
-    // stay fast and 100% cover the minimum sampled row for both nearest and 2x2 bilinear modes.
     float min_src_y = (preprocess_ptr->sampling_mode == SamplingMode::kBilinear)
                           ? (0.5f / preprocess_ptr->resize_radio + preprocess_ptr->offset_h - 0.5f)
                           : preprocess_ptr->offset_h;
@@ -1446,92 +1358,95 @@ void BEVDet::PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_h
     slot_occ_host[slot] = occ_u8_host;
     slot_src_y_offset[slot] = src_y_offset;
 
-    if (slot_graph_exec[slot]) {
-        CHECK_CUDA(cudaGraphExecDestroy(slot_graph_exec[slot]));
-        slot_graph_exec[slot] = nullptr;
-    }
-    if (slot_graph[slot]) {
-        CHECK_CUDA(cudaGraphDestroy(slot_graph[slot]));
-        slot_graph[slot] = nullptr;
-    }
+    if (slot_graph_exec[slot]) { cudaGraphExecDestroy(slot_graph_exec[slot]); slot_graph_exec[slot] = nullptr; }
+    if (slot_graph[slot]) { cudaGraphDestroy(slot_graph[slot]); slot_graph[slot] = nullptr; }
 
     const bool has_occ = pred_occ && occ_label_u8_dev && occ_u8_host && buffer_map.count("cls_occ_label");
     size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
-    const int* occ_dev_ptr = has_occ ? reinterpret_cast<const int*>(trt_buffer_dev[buffer_map["cls_occ_label"]]) : nullptr;
+    const int* occ_dev_ptr = has_occ ? trt_buffers_[buffer_map["cls_occ_label"]].as<int>() : nullptr;
 
-    // Warmup once on stream so TRT lazy initialization finishes prior to graph capture
-    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream, src_y_offset);
-    trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+    // Warmup TRT once on stream prior to graph capture
+    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream, src_y_offset);
+    trt_context->enqueueV3(infer_stream);
     if (has_occ) {
-        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
         CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
     }
     CHECK_CUDA(cudaStreamSynchronize(infer_stream));
 
-    if (!use_adj && !use_stereo && !pred_panoptic) {
-        CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeGlobal));
-        preprocess_ptr->DoPreprocess(imgs_dev, trt_buffer_dev[img_binding_idx], infer_stream, src_y_offset);
-        trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
-        if (has_occ) {
-            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
-            CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
-        }
-        CHECK_CUDA(cudaStreamEndCapture(infer_stream, &slot_graph[slot]));
-        CHECK_CUDA(cudaGraphInstantiate(&slot_graph_exec[slot], slot_graph[slot], NULL, NULL, 0));
+    // Capture full slot CUDA Graph (works for 1f, 4D, Stereo, Det3D, OCC, and Panoptic!)
+    CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeThreadLocal));
+    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream, src_y_offset);
+    trt_context->enqueueV3(infer_stream);
+    if (has_occ) {
+        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
+        CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
     }
+    CHECK_CUDA(cudaStreamEndCapture(infer_stream, &slot_graph[slot]));
+    CHECK_CUDA(cudaGraphInstantiate(&slot_graph_exec[slot], slot_graph[slot], nullptr, nullptr, 0));
     slot_graph_ready[slot] = true;
 }
 
-void BEVDet::LaunchSlotAsync(int slot, cudaEvent_t done_event) {
+void BEVDet::LaunchSlotAsync(int slot, cudaEvent_t done_event, const TemporalPoseInfo* pose) {
     assert((slot == 0 || slot == 1) && slot_graph_ready[slot]);
+    TRT_NVTX_SCOPE_COLOR("BEVDet::LaunchSlotAsync", 0xFF4285F4u);
+
+    TemporalPoseInfo default_pose;
+    const TemporalPoseInfo& cur_pose = pose ? *pose : default_pose;
+
+    // Upload real per-frame temporal/stereo history & transforms BEFORE launching CUDA Graph!
+    if (use_adj) {
+        GetAdjBEVFeature(cur_pose.scene_token, cur_pose.ego2global_rot, cur_pose.ego2global_trans);
+    }
+    if (use_stereo) {
+        GetStereoInputs(cur_pose.scene_token, cur_pose.ego2global_rot, cur_pose.ego2global_trans);
+    }
+
     if (slot_graph_exec[slot]) {
         CHECK_CUDA(cudaGraphLaunch(slot_graph_exec[slot], infer_stream));
     } else {
-        // Temporal (4D / 4D-Stereo) or Panoptic async path on infer_stream
         const bool has_occ = pred_occ && occ_label_u8_dev && slot_occ_host[slot] && buffer_map.count("cls_occ_label");
         size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
-        const int* occ_dev_ptr = has_occ ? reinterpret_cast<const int*>(trt_buffer_dev[buffer_map["cls_occ_label"]]) : nullptr;
-        if (use_adj) {
-            GetAdjBEVFeature("pipeline_stream",
-                             Eigen::Quaternion<float>::Identity(),
-                             Eigen::Translation3f(0.f, 0.f, 0.f));
-        }
-        if (use_stereo) {
-            GetStereoInputs("pipeline_stream",
-                            Eigen::Quaternion<float>::Identity(),
-                            Eigen::Translation3f(0.f, 0.f, 0.f));
-        }
-        preprocess_ptr->DoPreprocess(slot_imgs_dev[slot], trt_buffer_dev[img_binding_idx],
+        const int* occ_dev_ptr = has_occ ? trt_buffers_[buffer_map["cls_occ_label"]].as<int>() : nullptr;
+        preprocess_ptr->DoPreprocess(slot_imgs_dev[slot], trt_buffers_[img_binding_idx].data(),
                                      infer_stream, slot_src_y_offset[slot]);
-        trt_context->enqueueV2(trt_buffer_dev, infer_stream, nullptr);
+        trt_context->enqueueV3(infer_stream);
         if (has_occ) {
-            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, (int)occ_voxel_num, infer_stream);
+            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
             CHECK_CUDA(cudaMemcpyAsync(slot_occ_host[slot], occ_label_u8_dev, u8_bytes,
                                        cudaMemcpyDeviceToHost, infer_stream));
         }
-        if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
-            adj_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_bevfeat"]],
-                                           "pipeline_stream",
-                                           Eigen::Quaternion<float>::Identity(),
-                                           Eigen::Translation3f(0.f, 0.f, 0.f),
-                                           infer_stream);
-        }
-        if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
-            stereo_frame_ptr->saveFrameBuffer(trt_buffer_dev[buffer_map["curr_stereo_feat"]],
-                                              "pipeline_stream",
-                                              Eigen::Quaternion<float>::Identity(),
-                                              Eigen::Translation3f(0.f, 0.f, 0.f),
-                                              infer_stream);
-        }
     }
+
+    // Save current temporal/stereo features into ring buffer AFTER CUDA Graph completes on stream
+    if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
+        adj_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_bevfeat"]].data(),
+                                       cur_pose.scene_token,
+                                       cur_pose.ego2global_rot,
+                                       cur_pose.ego2global_trans,
+                                       infer_stream);
+    }
+    if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
+        stereo_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_stereo_feat"]].data(),
+                                          cur_pose.scene_token,
+                                          cur_pose.ego2global_rot,
+                                          cur_pose.ego2global_trans,
+                                          infer_stream);
+    }
+
     if (done_event) {
         CHECK_CUDA(cudaEventRecord(done_event, infer_stream));
     }
-    // Force WDDM / CUDA driver to flush the command buffer immediately to GPU hardware
-    // so back-to-back lookahead Graph launches execute without waiting for a later sync call.
     cudaError_t q = cudaStreamQuery(infer_stream);
     if (q != cudaSuccess && q != cudaErrorNotReady) {
         CHECK_CUDA(q);
+    }
+}
+
+void BEVDet::DecodeSlotDet3D(std::vector<Box> &out_detections) {
+    if (pred_det3d && postprocess_ptr) {
+        out_detections.clear();
+        postprocess_ptr->DoPostprocess(post_buffer_vec_.data(), out_detections, det3d_output_fp16, infer_stream);
     }
 }
 
@@ -1542,6 +1457,6 @@ void BEVDet::SyncInferStream() {
 void BEVDet::SaveOccLabel(const uint8_t* occ_u8_host) {
     if (is_result_save && pred_occ && occ_u8_host) {
         SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt",
-                   const_cast<uint8_t*>(occ_u8_host), (int)occ_voxel_num);
+                   const_cast<uint8_t*>(occ_u8_host), static_cast<int>(occ_voxel_num));
     }
 }
