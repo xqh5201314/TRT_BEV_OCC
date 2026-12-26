@@ -1,6 +1,8 @@
+# Demo launcher config for ./build/bevdemo (references pure model spec in cfgs/)
 TestNuscenes: false
 
-ModelConfig: cfgs/flashocc_4d_stereo.yaml
+ModelConfig: cfgs/flashocc_m0.yaml
+EngineFile: engine/ckpt_m0_fp16.engine
 
 N: 6
 H: 900
@@ -17,17 +19,8 @@ sample:
 CamConfig: sample0/sample0000.yaml
 InputFile: sample0/0.bin
 OutputLidarBox: sample0/sample0_lidarbox.txt
-
-EngineFile: engine/flashocc_m2_4d_stereo_fp16.engine
-
-OutputDir: output/flashocc_m2_4d_stereo_fp16
-
-LoadDim: 5
-UseDim: 4
-
+OutputDir: output/flashocc_m0_fp16
 dataset_info: data/nuscenes/data_infos
 
-is_load_input_from_torch: false
 is_result_save: true
-debug_in_from_torch_path: debug_file_from_torch/
 debug_file_save_path: c++_output/

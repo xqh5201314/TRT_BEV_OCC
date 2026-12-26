@@ -41,14 +41,14 @@
 
 | 模型 / 精度 | 启动配置 | 输入分辨率 / 特性 | TRT10 引擎 | GPU `enqueueV3` | GPU `CUDA Graph` | 双缓冲端到端（含 6×1600×900 解码） |
 |---|---|---|---:|---:|---:|---:|
-| **BEVDet-R50 (1f, FP16)** | [bevdet.yaml](bevdet.yaml) | `256×704`, 1f, D=59, CUB NMS (0.78 ms) | 89 MB | 8.45 ms (118.3 FPS) | **8.21 ms (121.9 FPS)** | **9.17 ms (109.1 FPS)**（含 Det3D 解码，1.55×） |
-| **BEVDet4D-R50 (2f, FP16)** | [bevdet_4d.yaml](bevdet_4d.yaml) | `256×704`, 2f 时序 (`AlignBEV`+`GatherBEV`) | 105 MB | 9.43 ms (106.1 FPS) | **9.09 ms (110.0 FPS)** | **9.91 ms (100.9 FPS)**（含 Det3D 解码，92.3% 重叠） |
-| **M0: FlashOCC-R50-M0 (FP16)** | [flashocc_m0.yaml](flashocc_m0.yaml) | `256×704`, 1f, D=44, `TRT_FusedOccHead` | 81 MB | 8.80 ms (113.7 FPS) | **8.49 ms (117.8 FPS)** | **8.68 ms (115.2 FPS)**（1.59×，91.5% 重叠） |
-| **M0: FlashOCC-R50-M0 (INT8 Q/DQ)** | `engine/ckpt_m0_qdq_int8.engine` | ModelOpt Explicit Q/DQ + ConvBN Fold | 49 MB | 7.64 ms (130.9 FPS) | **7.45 ms (134.3 FPS)** | **7.71 ms (129.8 FPS)**（1.65×，85.5% 重叠） |
-| **M1: FlashOCC-R50 (FP16)** | [flashocc.yaml](flashocc.yaml) | `256×704`, 1f, D=88, `TRT_FusedOccHead` | 90 MB | 12.63 ms (79.2 FPS) | **12.56 ms (79.6 FPS)** | **14.62 ms (68.4 FPS)**（1.25× 加速） |
-| **Panoptic-FlashOCC-Tiny (FP16)** | [panoptic_flashocc_tiny.yaml](panoptic_flashocc_tiny.yaml) | `256×704`, BEVDepth + 确定性全景 CUDA Graph | 94 MB | 10.37 ms (96.4 FPS) | **10.04 ms (99.6 FPS)** | **10.70 ms (93.5 FPS)**（1.50×，90.4% 重叠） |
-| **M2: FlashOCC-R50-4D-Stereo (FP16)** | [flashocc_m2_4d_stereo.yaml](flashocc_m2_4d_stereo.yaml) | `256×704`, 2f + 共享 Workspace `StereoCostVolume` | 117 MB | 19.26 ms (51.9 FPS) | **19.14 ms (52.2 FPS)** | **21.33 ms (46.9 FPS)**（81f 均值 **51.3 FPS**） |
-| **M3: FlashOCC-SwinB-4D-Stereo (FP16)** | [flashocc_m3_4d_stereo.yaml](flashocc_m3_4d_stereo.yaml) | `512×1408`, Swin-B 145M, 节省 ~276 MB 显存 | **319 MB** | 231.4 ms (min 176.4 ms) | — | 8 GB 显存单引擎 + 共享 TRT Workspace 稳定运行 |
+| **BEVDet-R50 (1f, FP16)** | [launch/bevdet.yaml](launch/bevdet.yaml) | `256×704`, 1f, D=59, CUB NMS (0.78 ms) | 89 MB | 8.45 ms (118.3 FPS) | **8.21 ms (121.9 FPS)** | **9.17 ms (109.1 FPS)**（含 Det3D 解码，1.55×） |
+| **BEVDet4D-R50 (2f, FP16)** | [launch/bevdet_4d.yaml](launch/bevdet_4d.yaml) | `256×704`, 2f 时序 (`AlignBEV`+`GatherBEV`) | 105 MB | 9.43 ms (106.1 FPS) | **9.09 ms (110.0 FPS)** | **9.91 ms (100.9 FPS)**（含 Det3D 解码，92.3% 重叠） |
+| **M0: FlashOCC-R50-M0 (FP16)** | [launch/flashocc_m0.yaml](launch/flashocc_m0.yaml) | `256×704`, 1f, D=44, `TRT_FusedOccHead` | 81 MB | 8.80 ms (113.7 FPS) | **8.49 ms (117.8 FPS)** | **8.68 ms (115.2 FPS)**（1.59×，91.5% 重叠） |
+| **M0: FlashOCC-R50-M0 (INT8 Q/DQ)** | [launch/flashocc_m0_int8.yaml](launch/flashocc_m0_int8.yaml) | ModelOpt Explicit Q/DQ + ConvBN Fold | 49 MB | 7.64 ms (130.9 FPS) | **7.45 ms (134.3 FPS)** | **7.71 ms (129.8 FPS)**（1.65×，85.5% 重叠） |
+| **M1: FlashOCC-R50 (FP16)** | [launch/flashocc.yaml](launch/flashocc.yaml) | `256×704`, 1f, D=88, `TRT_FusedOccHead` | 90 MB | 12.63 ms (79.2 FPS) | **12.56 ms (79.6 FPS)** | **14.62 ms (68.4 FPS)**（1.25× 加速） |
+| **Panoptic-FlashOCC-Tiny (FP16)** | [launch/panoptic_flashocc_tiny.yaml](launch/panoptic_flashocc_tiny.yaml) | `256×704`, BEVDepth + 确定性全景 CUDA Graph | 94 MB | 10.37 ms (96.4 FPS) | **10.04 ms (99.6 FPS)** | **10.70 ms (93.5 FPS)**（1.50×，90.4% 重叠） |
+| **M2: FlashOCC-R50-4D-Stereo (FP16)** | [launch/flashocc_m2_4d_stereo.yaml](launch/flashocc_m2_4d_stereo.yaml) | `256×704`, 2f + 共享 Workspace `StereoCostVolume` | 117 MB | 19.26 ms (51.9 FPS) | **19.14 ms (52.2 FPS)** | **21.33 ms (46.9 FPS)**（81f 均值 **51.3 FPS**） |
+| **M3: FlashOCC-SwinB-4D-Stereo (FP16)** | [launch/flashocc_m3_4d_stereo.yaml](launch/flashocc_m3_4d_stereo.yaml) | `512×1408`, Swin-B 145M, 节省 ~276 MB 显存 | **319 MB** | 231.4 ms (min 176.4 ms) | — | 8 GB 显存单引擎 + 共享 TRT Workspace 稳定运行 |
 
 ### 2. 官方 nuScenes `v1.0-mini / mini_val`（81 帧未见真实运动序列）v2.1 精度回归验证
 
@@ -101,21 +101,25 @@ cmake --install build --prefix /opt/trt_bev_occ
 ```
 
 ### 3. 推理、基准测试与零 Python 纯 C++17 可视化
+
+> 配置目录说明：`cfgs/*.yaml` 为纯算法/几何模型规格（供 SDK 与 `export` 使用），`launch/*.yaml` 为 `bevdemo` CLI 启动配置（指定 `.engine`、测试样本与输出路径）。
+
 ```bash
 # 单帧纯 C++ 高清可视化（6 路相机 Liang-Barsky 3D 框投影 + BEV/LiDAR/GT + 3D 等轴测体素）
-./build/bevdemo bevdet_4d.yaml --frames 5 --vis c++_output/cpp_vis_bevdet4d.png \
+./build/bevdemo launch/bevdet_4d.yaml --frames 5 --vis c++_output/cpp_vis_bevdet4d.png \
     --gt sample0/sample0000.yaml --lidar sample0/0.bin
-./build/bevdemo flashocc_m2_4d_stereo.yaml --frames 5 --vis c++_output/cpp_vis_occ_m2.png
-./build/bevdemo panoptic_flashocc_tiny.yaml --frames 5 --vis c++_output/cpp_vis_panoptic.png
+./build/bevdemo launch/flashocc_m2_4d_stereo.yaml --frames 5 --vis c++_output/cpp_vis_occ_m2.png
+./build/bevdemo launch/panoptic_flashocc_tiny.yaml --frames 5 --vis c++_output/cpp_vis_panoptic.png
 
 # 多帧数据集评测 + 零 Python 纯 C++ 逐帧批量可视化 (--vis-dir)
-./build/bevdemo bevdet_4d.yaml --eval-dataset data/nuscenes_mini_val c++_output/eval_bevdet4d \
+./build/bevdemo launch/bevdet_4d.yaml --eval-dataset data/nuscenes_mini_val c++_output/eval_bevdet4d \
     --vis-dir c++_output/vis_bevdet4d
 
 # 全阶段基准测试（含逐层 Profiler + CUDA Graph + 50 帧双缓冲流水线）
-./build/bevdemo bevdet_4d.yaml --bench 50
-./build/bevdemo flashocc_m0.yaml --bench 50
-./build/bevdemo flashocc_m2_4d_stereo.yaml --bench 50
+./build/bevdemo launch/bevdet_4d.yaml --bench 50
+./build/bevdemo launch/flashocc_m0.yaml --bench 50
+./build/bevdemo launch/flashocc_m0_int8.yaml --bench 50
+./build/bevdemo launch/flashocc_m2_4d_stereo.yaml --bench 50
 ```
 
 ### 4. 在外部纯 C++17 项目中集成 `libtrt_bev_occ.so` SDK（零 CUDA / TRT / YAML 依赖）
