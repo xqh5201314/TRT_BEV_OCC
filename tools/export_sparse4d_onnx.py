@@ -181,6 +181,70 @@ def _explicit_mha(
     return identity + out
 
 
+def _kps_generate_scatterfree(kps_gen: nn.Module, anchor: torch.Tensor, instance_feature: torch.Tensor) -> torch.Tensor:
+    """Bit-exact ScatterND-free replica of SparseBox3DKeyPointsGenerator.forward."""
+    bs, num_anchor = anchor.shape[:2]
+    size = anchor[..., 3:6].exp().unsqueeze(-2)  # [B, Q, 1, 3]
+    key_points = kps_gen.fix_scale * size        # [B, Q, 7, 3]
+    if kps_gen.num_learnable_pts > 0 and instance_feature is not None:
+        learnable_scale = (
+            kps_gen.learnable_fc(instance_feature)
+            .reshape(bs, num_anchor, kps_gen.num_learnable_pts, 3)
+            .sigmoid()
+            - 0.5
+        )
+        key_points = torch.cat([key_points, learnable_scale * size], dim=-2)
+
+    # Pure elementwise Z-rotation (eliminates new_zeros + 5x ScatterND ForeignNodes in TensorRT!)
+    sin_y = anchor[..., 6:7].unsqueeze(-1)  # [B, Q, 1, 1]
+    cos_y = anchor[..., 7:8].unsqueeze(-1)  # [B, Q, 1, 1]
+    kx = key_points[..., 0:1]
+    ky = key_points[..., 1:2]
+    kz = key_points[..., 2:3]
+    rx = cos_y * kx - sin_y * ky
+    ry = sin_y * kx + cos_y * ky
+    rot_kps = torch.cat([rx, ry, kz], dim=-1)
+    return rot_kps + anchor[..., :3].unsqueeze(-2)
+
+
+def _refine_scatterfree(
+    refine_layer: nn.Module,
+    instance_feature: torch.Tensor,
+    anchor: torch.Tensor,
+    anchor_embed: torch.Tensor,
+    time_interval: torch.Tensor,
+    return_cls: bool,
+):
+    """Bit-exact ScatterND-free replica of SparseBox3DRefinementModule.forward."""
+    feature = instance_feature + anchor_embed
+    raw = refine_layer.layers(feature)  # [B, Q, D]
+
+    if refine_layer.refine_yaw:
+        part_pos_size = raw[..., :6] + anchor[..., :6]
+        part_yaw = raw[..., 6:8]
+    else:
+        part_pos_size = raw[..., :6] + anchor[..., :6]
+        part_yaw = raw[..., 6:8] + anchor[..., 6:8]
+
+    if refine_layer.normalize_yaw:
+        part_yaw = F.normalize(part_yaw, dim=-1)
+
+    if refine_layer.output_dim > 8:
+        dt = time_interval.reshape(-1, 1, 1)
+        part_vel = raw[..., 8:] / dt + anchor[..., 8:]
+        output = torch.cat([part_pos_size, part_yaw, part_vel], dim=-1)
+    else:
+        output = torch.cat([part_pos_size, part_yaw], dim=-1)
+
+    cls = refine_layer.cls_layers(instance_feature) if return_cls else None
+    quality = (
+        refine_layer.quality_layers(feature)
+        if (return_cls and refine_layer.with_quality_estimation)
+        else None
+    )
+    return output, cls, quality
+
+
 class UnifiedSparse4DOnnx(nn.Module):
     """Single-engine ONNX module combining Backbone + FPN + Temporal Sparse4DHead."""
 
@@ -336,7 +400,7 @@ class UnifiedSparse4DOnnx(nn.Module):
             elif op == "norm" or op == "ffn":
                 instance_feature = layer(instance_feature)
             elif op == "deformable":
-                key_points = layer.kps_generator(anchor, instance_feature)
+                key_points = _kps_generate_scatterfree(layer.kps_generator, anchor, instance_feature)
                 weights = layer._get_weights(instance_feature, anchor_embed, metas)
                 points_2d = (
                     layer.project_points(key_points, metas["lidar2img"], metas["image_wh"])
@@ -362,7 +426,8 @@ class UnifiedSparse4DOnnx(nn.Module):
                     len(prediction) == self.head.num_single_frame_decoder - 1
                     or i == len(self.head.operation_order) - 1
                 )
-                anchor, cls_cur, qt_cur = layer(
+                anchor, cls_cur, qt_cur = _refine_scatterfree(
+                    layer,
                     instance_feature,
                     anchor,
                     anchor_embed,

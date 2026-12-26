@@ -2559,9 +2559,9 @@ Status BEVDet::LaunchSlotAsync(int slot, cudaEvent_t done_event, const TemporalP
         s4d_last_slot_param_.scene_token = cur_pose.scene_token;
         s4d_last_slot_param_.ego2global_rot = cur_pose.ego2global_rot;
         s4d_last_slot_param_.ego2global_trans = cur_pose.ego2global_trans;
-        s4d_last_slot_param_.lidar2ego_rot = Eigen::Quaternion<float>::Identity();
-        s4d_last_slot_param_.lidar2ego_trans = Eigen::Translation3f(0.f, 0.f, 0.f);
-        s4d_last_slot_param_.timestamp = 0;
+        s4d_last_slot_param_.lidar2ego_rot = cur_pose.lidar2ego_rot;
+        s4d_last_slot_param_.lidar2ego_trans = cur_pose.lidar2ego_trans;
+        s4d_last_slot_param_.timestamp = cur_pose.timestamp_us;
         bool s4d_reset = false;
         Eigen::Quaternion<float> eq = cur_pose.ego2global_rot;
         if (!ValidateAndNormalizeQuat(eq, eq)) eq = Eigen::Quaternion<float>::Identity();

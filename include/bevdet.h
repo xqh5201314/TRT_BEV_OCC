@@ -122,6 +122,9 @@ struct TemporalPoseInfo {
     std::string scene_token = "pipeline_stream";
     Eigen::Quaternion<float> ego2global_rot = Eigen::Quaternion<float>::Identity();
     Eigen::Translation3f ego2global_trans = Eigen::Translation3f(0.f, 0.f, 0.f);
+    Eigen::Quaternion<float> lidar2ego_rot = Eigen::Quaternion<float>::Identity();
+    Eigen::Translation3f lidar2ego_trans = Eigen::Translation3f(0.f, 0.f, 0.f);
+    uint64_t timestamp_us = 0;
 };
 
 struct BEVDetRuntimeOptions {

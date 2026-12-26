@@ -16,7 +16,7 @@
 3. **纯 C++17 `SparseInstanceBank` 时序记忆库与 3D MOT 跟踪解码器（[include/sparse4d_instance_bank.h](include/sparse4d_instance_bank.h) / [src/sparse4d_instance_bank.cpp](src/sparse4d_instance_bank.cpp)）**
    - 双精度 `T_temp2cur = global2lidar_cur @ lidar2global_prev` 自车运动补偿、恒速目标外推、置信度衰减融合（`max(prev * 0.6, cur)`）、Top-600 缓存、跨帧持久化 `track_id` 分配与场景切换/超时自动重置。
    - 自动适配 v3（`cls * sigmoid(quality_cns)`）与 v2（纯分类分数），并将 Sparse4D LiDAR 系 3D 框无缝统一转换到框架标准 Ego 坐标系（含 `Detection3D::track_id`），在 `PerceptionEngine` SDK（`HasTracking()`）、纯 C++ `Visualizer`（`#ID` 彩色标注 + `TID` 列表）和官方 `TrackingEval`（[tools/eval_nuscenes_official.py](tools/eval_nuscenes_official.py) `--track`）中全链路贯通。
-   - `./build/export` 内置 Sparse4D FP16 数值保护（自动将透视除法 `Div(1/1e-5)`、`Exp`、`LayerNorm`、`Softmax` 锚定在 FP32，避免 FP16 溢出同时让 Backbone/FPN/MatMul/DFA 全速运行在 FP16）。
+   - `./build/export` 内置精简版 Sparse4D FP16 数值保护（仅锚定易溢出的 `Div(1/1e-5)` / `Pow` / `Exp` / `Recip` 于 FP32），结合导出器中无 `ScatterND` 的元素级关键点旋转与 Refinement 拼接，将 FP16↔FP32 `Reformat` 耗时由 `6.26 ms` 压降至 **`0.47 ms`（-92.5%）**，`enqueueV3` 由 `29.03 ms` 降至 **`17.37 ms`**，CUDA Graph 达 **`15.69 ms (63.7 FPS)`**，6 路 1600×900 JPEG 双缓冲端到端达 **`16.66 ms (60.03 FPS)`**。
 
 ---
 
@@ -57,8 +57,8 @@
 
 | 模型 / 精度 | 启动配置 | 输入分辨率 / 特性 | TRT10 引擎 | GPU `enqueueV3` | GPU `CUDA Graph` | 双缓冲端到端（含 6×1600×900 解码） |
 |---|---|---|---:|---:|---:|---:|
-| **Sparse4D-v3-R50 (FP16, 跟踪)** | [launch/sparse4d_v3_r50.yaml](launch/sparse4d_v3_r50.yaml) | `256×704` RGB, Q=900/K=600, `DFA`+3D MOT (Post `0.47 ms`) | 109 MB | 29.09 ms (min 17.77) | **16.98 ms p50 / 19.44 mean (51.4 FPS, 峰值 61.7)** | **26.29 ms (38.04 FPS)**（nvJPEG，97.0% 重叠） |
-| **Sparse4D-v2-R50 (FP16, 跟踪)** | [launch/sparse4d_v2_r50.yaml](launch/sparse4d_v2_r50.yaml) | `256×704` RGB, Q=900/K=600, 无 Quality 头 + 3D MOT | 108 MB | **16.60 ms** (稳态) | **~16.6 ms (~60 FPS)** | 支持双缓冲流水线 + 300 框持久化 `track_id` |
+| **Sparse4D-v3-R50 (FP16, 跟踪)** | [launch/sparse4d_v3_r50.yaml](launch/sparse4d_v3_r50.yaml) | `256×704` RGB, Q=900/K=600, `ScatterND`-free + `DFA` (Post `0.41 ms`) | 105 MB | 17.37 ms (57.4 FPS) | **15.69 ms (63.7 FPS, p95 15.96 ms)** | **16.66 ms (60.03 FPS)**（CPU 双缓冲零 GPU 争抢，1.29×） |
+| **Sparse4D-v2-R50 (FP16, 跟踪)** | [launch/sparse4d_v2_r50.yaml](launch/sparse4d_v2_r50.yaml) | `256×704` RGB, Q=900/K=600, 无 Quality 头 + 3D MOT | 104 MB | **~16.6 ms** (稳态) | **~15.5 ms (~64.5 FPS)** | 支持双缓冲流水线 + 300 框持久化 `track_id` |
 | **BEVDet-R50 (1f, FP16)** | [launch/bevdet.yaml](launch/bevdet.yaml) | `256×704`, 1f, D=59, CUB NMS (0.78 ms) | 89 MB | 8.45 ms (118.3 FPS) | **8.21 ms (121.9 FPS)** | **9.17 ms (109.1 FPS)**（含 Det3D 解码，1.55×） |
 | **BEVDet4D-R50 (2f, FP16)** | [launch/bevdet_4d.yaml](launch/bevdet_4d.yaml) | `256×704`, 2f 时序 (`AlignBEV`+`GatherBEV`) | 105 MB | 9.43 ms (106.1 FPS) | **9.09 ms (110.0 FPS)** | **9.91 ms (100.9 FPS)**（含 Det3D 解码，92.3% 重叠） |
 | **M0: FlashOCC-R50-M0 (FP16)** | [launch/flashocc_m0.yaml](launch/flashocc_m0.yaml) | `256×704`, 1f, D=44, `TRT_FusedOccHead` | 81 MB | 8.80 ms (113.7 FPS) | **8.49 ms (117.8 FPS)** | **8.68 ms (115.2 FPS)**（1.59×，91.5% 重叠） |

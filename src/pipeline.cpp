@@ -118,7 +118,7 @@ PipelineStats DoubleBufferPipeline::RunSerial(int num_frames,
             break;
         }
         CHECK_CUDA(cudaEventSynchronize(slots_[slot].infer_done));
-        if (bevdet_.IsPredDet3D() && det_handler) {
+        if (bevdet_.IsSparse4D() || (bevdet_.IsPredDet3D() && det_handler)) {
             Status dst = bevdet_.DecodeSlotDet3D(last_boxes_);
             if (!dst.ok()) {
                 TRT_LOG_ERROR("Pipeline", "RunSerial Det3D decode failed at frame %d: %s", f, dst.ToString().c_str());
@@ -236,11 +236,11 @@ PipelineStats DoubleBufferPipeline::RunPipelined(int num_frames,
         TemporalPoseInfo pose = pose_provider ? pose_provider(f) : TemporalPoseInfo{};
         auto i0 = steady_clock::now();
 
-        if (pending_slot != -1 && bevdet_.IsPredDet3D() && det_handler) {
+        if (pending_slot != -1 && (bevdet_.IsSparse4D() || (bevdet_.IsPredDet3D() && det_handler))) {
             CHECK_CUDA(cudaEventSynchronize(slots_[pending_slot].infer_done));
             Status dst = bevdet_.DecodeSlotDet3D(last_boxes_);
             if (dst.ok()) {
-                det_handler(pending_frame, last_boxes_);
+                if (det_handler) det_handler(pending_frame, last_boxes_);
             } else {
                 TRT_LOG_ERROR("Pipeline", "Det3D decode failed at frame %d: %s",
                               pending_frame, dst.ToString().c_str());
@@ -278,9 +278,9 @@ PipelineStats DoubleBufferPipeline::RunPipelined(int num_frames,
     if (pending_slot != -1) {
         auto i0 = steady_clock::now();
         CHECK_CUDA(cudaEventSynchronize(slots_[pending_slot].infer_done));
-        if (bevdet_.IsPredDet3D() && det_handler && !stop_requested.load()) {
+        if ((bevdet_.IsSparse4D() || (bevdet_.IsPredDet3D() && det_handler)) && !stop_requested.load()) {
             if (bevdet_.DecodeSlotDet3D(last_boxes_).ok()) {
-                det_handler(pending_frame, last_boxes_);
+                if (det_handler) det_handler(pending_frame, last_boxes_);
             }
         }
         auto i1 = steady_clock::now();

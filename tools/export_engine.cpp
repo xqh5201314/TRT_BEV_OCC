@@ -1082,8 +1082,9 @@ int main(int argc, char *argv[]) {
                     ot->setType(DataType::kHALF);
                 }
             }
-            // Sparse4D FP16 precision guard: prevent FP16 overflow in perspective div (1/1e-5 > 65504),
-            // anchor exp(ln_dims), LayerNorm variance reduction, and Softmax while running Conv/MatMul/DFA in FP16!
+            // Sparse4D FP16 precision guard: pin only overflow-prone Div/Exp/Recip/Pow ops to FP32
+            // (e.g. perspective z-clamp 1/1e-5 > FP16_MAX=65504 and exp(ln_dims)), letting LayerNorm/
+            // Softmax/MatMul/Conv/DFA fuse natively in FP16 without excessive Reformat copies!
             if (is_sparse4d_net) {
                 config->setFlag(BuilderFlag::kPREFER_PRECISION_CONSTRAINTS);
                 int guarded = 0;
@@ -1091,9 +1092,7 @@ int main(int argc, char *argv[]) {
                     ILayer *l = network->getLayer(i);
                     LayerType lt = l->getType();
                     bool keep_fp32 = false;
-                    if (lt == LayerType::kNORMALIZATION || lt == LayerType::kSOFTMAX || lt == LayerType::kREDUCE) {
-                        keep_fp32 = true;
-                    } else if (lt == LayerType::kELEMENTWISE) {
+                    if (lt == LayerType::kELEMENTWISE) {
                         auto *ew = static_cast<IElementWiseLayer *>(l);
                         if (ew->getOperation() == ElementWiseOperation::kDIV ||
                             ew->getOperation() == ElementWiseOperation::kPOW) {
@@ -1102,8 +1101,7 @@ int main(int argc, char *argv[]) {
                     } else if (lt == LayerType::kUNARY) {
                         auto *un = static_cast<IUnaryLayer *>(l);
                         if (un->getOperation() == UnaryOperation::kEXP ||
-                            un->getOperation() == UnaryOperation::kRECIP ||
-                            un->getOperation() == UnaryOperation::kSQRT) {
+                            un->getOperation() == UnaryOperation::kRECIP) {
                             keep_fp32 = true;
                         }
                     }
@@ -1126,7 +1124,7 @@ int main(int argc, char *argv[]) {
                         }
                     }
                 }
-                printf("[Export] Sparse4D FP16 precision guard: pinned %d Div/Exp/Norm/Softmax ops to FP32\n", guarded);
+                printf("[Export] Sparse4D FP16 precision guard: pinned %d Div/Pow/Exp/Recip ops to FP32\n", guarded);
             }
         }
         if (need_profile) {
