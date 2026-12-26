@@ -76,8 +76,6 @@ void customGatherBEVPlugin(const PluginTensorDesc *inputDesc, const PluginTensor
     int map_size = inputDesc[0].dims.d[3] * inputDesc[0].dims.d[4];
     int channel = inputDesc[0].dims.d[2];
 
-    int feat_step = inputDesc[1].dims.d[1] * inputDesc[1].dims.d[2] * inputDesc[1].dims.d[3];
-
     int nthreads = b * (adj_num + 1) * map_size;
 
     dim3 grid(GET_BLOCKS(nthreads));

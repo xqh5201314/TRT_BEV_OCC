@@ -1,23 +1,27 @@
 #ifndef __BEVDET_H__
 #define __BEVDET_H__
 
-#include <string>
-#include <vector>
+#include <atomic>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 #include <yaml-cpp/yaml.h>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
 #include "common.h"
-#include "status.h"
-#include "engine_manifest.h"
-#include "postprocess.h"
-#include "panoptic_postprocess.h"
-#include "preprocess.h"
+#include "cuda_utils.h"
 #include "data.h"
+#include "engine_manifest.h"
+#include "panoptic_postprocess.h"
+#include "postprocess.h"
+#include "preprocess.h"
+#include "status.h"
+#include "trt_bev_occ_sdk.h"
 
 #include "NvInfer.h"
 
@@ -27,28 +31,25 @@ public:
     adjFrame(int _n, size_t _buf_size)
         : n(_n),
           buf_size(_buf_size),
-          scenes_token(_n),
-          ego2global_rot(_n),
-          ego2global_trans(_n) {
-        CHECK_CUDA(cudaMalloc((void**)&adj_buffer, static_cast<size_t>(_n) * _buf_size));
-        CHECK_CUDA(cudaMemset(adj_buffer, 0, static_cast<size_t>(_n) * _buf_size));
+          scenes_token(_n > 0 ? _n : 0),
+          ego2global_rot(_n > 0 ? _n : 0, Eigen::Quaternion<float>::Identity()),
+          ego2global_trans(_n > 0 ? _n : 0, Eigen::Translation3f(0.f, 0.f, 0.f)) {
+        if (_n <= 0 || _buf_size == 0) {
+            init_status_ = trt_bev_occ::Status::InvalidArgument("adjFrame: invalid capacity or buffer size");
+            return;
+        }
+        init_status_ = adj_buffer_.Reserve(static_cast<size_t>(_n) * _buf_size, true);
         last = 0;
         buffer_num = 0;
         init = false;
-
-        for (auto &rot : ego2global_rot) {
-            rot = Eigen::Quaternion<float>::Identity();
-        }
-        for (auto &trans : ego2global_trans) {
-            trans = Eigen::Translation3f(0.f, 0.f, 0.f);
-        }
     }
 
     adjFrame(const adjFrame&) = delete;
     adjFrame& operator=(const adjFrame&) = delete;
 
+    const trt_bev_occ::Status& InitStatus() const noexcept { return init_status_; }
     const std::string& lastScenesToken() const { return scenes_token[last]; }
-    bool isInit() const { return init; }
+    bool isInit() const noexcept { return init; }
 
     void reset() {
         last = 0;
@@ -56,20 +57,25 @@ public:
         init = false;
     }
 
-    void saveFrameBuffer(const void* curr_buffer,
-                         const std::string &curr_token,
-                         const Eigen::Quaternion<float> &_ego2global_rot,
-                         const Eigen::Translation3f &_ego2global_trans,
-                         cudaStream_t stream = nullptr) {
+    trt_bev_occ::Status saveFrameBuffer(const void* curr_buffer,
+                                        const std::string &curr_token,
+                                        const Eigen::Quaternion<float> &_ego2global_rot,
+                                        const Eigen::Translation3f &_ego2global_trans,
+                                        cudaStream_t stream = nullptr) {
+        if (!init_status_.ok()) return init_status_;
+        if (!curr_buffer || !adj_buffer_.data()) {
+            return trt_bev_occ::Status::NotInitialized("adjFrame buffer is null");
+        }
         int iters = init ? 1 : n;
         while (iters--) {
             last = (last + 1) % n;
+            void* dst = static_cast<char*>(adj_buffer_.data()) + static_cast<size_t>(last) * buf_size;
             if (stream) {
-                CHECK_CUDA(cudaMemcpyAsync((char*)adj_buffer + static_cast<size_t>(last) * buf_size, curr_buffer,
-                                           buf_size, cudaMemcpyDeviceToDevice, stream));
+                TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(dst, curr_buffer, buf_size,
+                                                         cudaMemcpyDeviceToDevice, stream));
             } else {
-                CHECK_CUDA(cudaMemcpy((char*)adj_buffer + static_cast<size_t>(last) * buf_size, curr_buffer,
-                                      buf_size, cudaMemcpyDeviceToDevice));
+                TRT_RETURN_IF_CUDA_ERROR(cudaMemcpy(dst, curr_buffer, buf_size,
+                                                    cudaMemcpyDeviceToDevice));
             }
             scenes_token[last] = curr_token;
             ego2global_rot[last] = _ego2global_rot;
@@ -77,31 +83,28 @@ public:
             buffer_num = std::min(buffer_num + 1, n);
         }
         init = true;
+        return trt_bev_occ::Status::Ok();
     }
 
     int havingBuffer(int idx) const { return static_cast<int>(idx < buffer_num); }
 
     const void* getFrameBuffer(int idx) const {
-        idx = (-idx + last + n) % n;
-        return (const char*)adj_buffer + static_cast<size_t>(idx) * buf_size;
+        idx = ((-idx + last) % n + n) % n;
+        return static_cast<const char*>(adj_buffer_.data()) + static_cast<size_t>(idx) * buf_size;
     }
 
     void getEgo2Global(int idx,
                        Eigen::Quaternion<float> &adj_ego2global_rot,
                        Eigen::Translation3f &adj_ego2global_trans) const {
-        idx = (-idx + last + n) % n;
+        idx = ((-idx + last) % n + n) % n;
         adj_ego2global_rot = ego2global_rot[idx];
         adj_ego2global_trans = ego2global_trans[idx];
     }
 
-    ~adjFrame() {
-        if (adj_buffer) {
-            cudaFree(adj_buffer);
-            adj_buffer = nullptr;
-        }
-    }
+    ~adjFrame() = default;
 
 private:
+    trt_bev_occ::Status init_status_ = trt_bev_occ::Status::Ok();
     int n = 0;
     size_t buf_size = 0;
     int last = 0;
@@ -111,7 +114,7 @@ private:
     std::vector<std::string> scenes_token;
     std::vector<Eigen::Quaternion<float>> ego2global_rot;
     std::vector<Eigen::Translation3f> ego2global_trans;
-    void* adj_buffer = nullptr;
+    trt_bev_occ::CudaDeviceBuffer adj_buffer_;
 };
 
 struct TemporalPoseInfo {
@@ -120,9 +123,33 @@ struct TemporalPoseInfo {
     Eigen::Translation3f ego2global_trans = Eigen::Translation3f(0.f, 0.f, 0.f);
 };
 
+struct BEVDetRuntimeOptions {
+    int device_id = 0;
+    trt_bev_occ::ManifestPolicy manifest_policy = trt_bev_occ::ManifestPolicy::kWarnIfMissing;
+    bool enable_cuda_graph = true;
+    trt_bev_occ::SdkSamplingMode sampling_mode = trt_bev_occ::SdkSamplingMode::kAuto;
+    std::string model_config_yaml;
+    uint64_t max_temporal_gap_us = 2000000ULL;
+    uint64_t max_cam_skew_us = 0;
+    int32_t min_valid_cams = 0;
+    bool has_initial_calibs = true;
+    bool is_result_save = false;
+    std::string debug_file_save_path = "c++_output/";
+};
+
 class BEVDet {
 public:
     BEVDet() = delete;
+
+    // Production constructor (used by PerceptionEngine SDK & modern callers)
+    BEVDet(const std::string &config_file, int n_img,
+           std::vector<Eigen::Matrix3f> _cams_intrin,
+           std::vector<Eigen::Quaternion<float>> _cams2ego_rot,
+           std::vector<Eigen::Translation3f> _cams2ego_trans,
+           const std::string &engine_file,
+           const BEVDetRuntimeOptions &opts);
+
+    // Backward-compatible constructor (used by demo_bevdet.cpp)
     BEVDet(const std::string &config_file, int n_img,
            std::vector<Eigen::Matrix3f> _cams_intrin,
            std::vector<Eigen::Quaternion<float>> _cams2ego_rot,
@@ -141,90 +168,108 @@ public:
     int DoInfer(const camsData &cam_data, std::vector<Box> &out_detections,
                 float &cost_time, int idx = -1);
 
-    // Production zero-copy sensor ingress (NV12 / UYVY / RGB / BGR / RGBA + valid_mask + undistort LUT)
+    // Production zero-copy sensor ingress (atomic lock-protected host copy OR zero-copy GPU DeviceOutputView)
     trt_bev_occ::Status DoInferSensor(const SensorBatchInput &sensor_batch,
                                       const camParams &param,
-                                      std::vector<Box> &out_detections,
-                                      float *pre_ms = nullptr,
-                                      float *trt_ms = nullptr,
-                                      float *post_ms = nullptr);
+                                      const uint64_t *cam_timestamps_us,
+                                      trt_bev_occ::PerceptionOutput *host_out,
+                                      trt_bev_occ::DeviceOutputView *dev_out,
+                                      cudaStream_t caller_stream = nullptr);
 
+    trt_bev_occ::Status UpdateCalibration(const std::vector<trt_bev_occ::CameraCalib> &calibs);
     void ResetTemporalState();
+    trt_bev_occ::RuntimeHealthStats GetHealthStats() const;
 
     void Benchmark(const camsData &cam_data, int warmup = 20, int iters = 100, bool dump_layers = true);
 
-    // Double-buffered pipeline support (now supports 1f, 4D, Stereo, Det3D, OCC & Panoptic!)
-    size_t GetOccVoxelNum() const { return occ_voxel_num; }
-    const uint8_t* GetOccLabelHost() const { return occ_label_u8_host; }
-    const int32_t* GetPanopticInstHost() const { return occ_inst_id_host; }
-    int GetOccZ() const { return occ_z; }
-    int GetBevH() const { return bev_h; }
-    int GetBevW() const { return bev_w; }
-    int GetNumCams() const { return N_img; }
-    int GetInputH() const { return input_img_h; }
-    int GetInputW() const { return input_img_w; }
-    int GetDeviceId() const { return device_id_; }
-    bool IsPredDet3D() const { return pred_det3d; }
-    bool IsPredOcc() const { return pred_occ; }
-    bool IsPredPanoptic() const { return pred_panoptic; }
-    int GetLastPanopticInstances() const { return panoptic_post_ptr ? panoptic_post_ptr->GetLastInstanceCount() : 0; }
-    cudaStream_t GetInferStream() const { return infer_stream; }
+    // Double-buffered pipeline support (1f, 4D, Stereo, Det3D, OCC & Panoptic)
+    size_t GetOccVoxelNum() const noexcept { return occ_voxel_num; }
+    const uint8_t* GetOccLabelHost() const noexcept { return occ_label_u8_host_.as<uint8_t>(); }
+    const int32_t* GetPanopticInstHost() const noexcept { return occ_inst_id_host_.as<int32_t>(); }
+    int GetOccZ() const noexcept { return occ_z; }
+    int GetBevH() const noexcept { return bev_h; }
+    int GetBevW() const noexcept { return bev_w; }
+    int GetNumCams() const noexcept { return N_img; }
+    int GetInputH() const noexcept { return input_img_h; }
+    int GetInputW() const noexcept { return input_img_w; }
+    int GetDeviceId() const noexcept { return device_id_; }
+    bool IsPredDet3D() const noexcept { return pred_det3d; }
+    bool IsPredOcc() const noexcept { return pred_occ; }
+    bool IsPredPanoptic() const noexcept { return pred_panoptic; }
+    int GetLastPanopticInstances() const noexcept { return panoptic_post_ptr ? panoptic_post_ptr->GetLastInstanceCount() : 0; }
+    cudaStream_t GetInferStream() const noexcept { return infer_stream; }
     int GetSafeCropTop() const;
 
-    void PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host, int src_y_offset = 0);
-    void LaunchSlotAsync(int slot, cudaEvent_t done_event = nullptr,
-                         const TemporalPoseInfo* pose = nullptr);
-    void DecodeSlotDet3D(std::vector<Box> &out_detections);
+    trt_bev_occ::Status PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host, int src_y_offset = 0);
+    trt_bev_occ::Status LaunchSlotAsync(int slot, cudaEvent_t done_event = nullptr,
+                                        const TemporalPoseInfo* pose = nullptr);
+    trt_bev_occ::Status DecodeSlotDet3D(std::vector<Box> &out_detections);
+    void InvalidateSlotGraphs();
     void SyncInferStream();
     void SaveOccLabel(const uint8_t* occ_u8_host);
 
     ~BEVDet();
 
 protected:
+    void InitializeInternal(const std::string &config_file, int n_img,
+                            const std::string &engine_file);
+
     trt_bev_occ::Status InitParams(const std::string &config_file);
 
-    void InitViewTransformer(std::vector<int> &ranks_bev_vec,
-                             std::vector<int> &ranks_depth_vec,
-                             std::vector<int> &ranks_feat_vec,
-                             std::vector<int> &interval_starts_vec,
-                             std::vector<int> &interval_lengths_vec);
+    trt_bev_occ::Status ComputeViewTransformer(
+        const std::vector<Eigen::Matrix3f> &in_intrin,
+        const std::vector<Eigen::Quaternion<float>> &in_rot,
+        const std::vector<Eigen::Translation3f> &in_trans,
+        std::vector<int> &ranks_bev_vec,
+        std::vector<int> &ranks_depth_vec,
+        std::vector<int> &ranks_feat_vec,
+        std::vector<int> &interval_starts_vec,
+        std::vector<int> &interval_lengths_vec,
+        int &out_valid_feat_num,
+        int &out_unique_bev_num) const;
 
-    trt_bev_occ::Status InitEngine(const std::string &engine_file, bool verify_manifest);
-    trt_bev_occ::Status DeserializeTRTEngine(const std::string &engine_file, bool verify_manifest);
+    trt_bev_occ::Status InitEngine(const std::string &engine_file);
+    trt_bev_occ::Status DeserializeTRTEngine(const std::string &engine_file);
     trt_bev_occ::Status MallocDeviceMemory();
-    void BindAllTensorAddresses();
+    trt_bev_occ::Status BindAllTensorAddresses();
 
     void InitCamParams(const std::vector<Eigen::Quaternion<float>> &curr_cams2ego_rot,
                        const std::vector<Eigen::Translation3f> &curr_cams2ego_trans,
-                       const std::vector<Eigen::Matrix3f> &cams_intrin);
+                       const std::vector<Eigen::Matrix3f> &curr_cams_intrin);
 
-    void UpdateSceneCalibration(const camParams &param);
+    trt_bev_occ::Status UpdateSceneCalibration(const camParams &param);
 
-    void GetAdjBEVFeature(const std::string &curr_scene_token,
-                          const Eigen::Quaternion<float> &ego2global_rot,
-                          const Eigen::Translation3f &ego2global_trans);
+    trt_bev_occ::Status GetAdjBEVFeature(const std::string &curr_scene_token,
+                                         const Eigen::Quaternion<float> &ego2global_rot,
+                                         const Eigen::Translation3f &ego2global_trans,
+                                         cudaStream_t stream,
+                                         int staging_slot);
 
-    void GetStereoInputs(const std::string &curr_scene_token,
-                         const Eigen::Quaternion<float> &ego2global_rot,
-                         const Eigen::Translation3f &ego2global_trans);
+    trt_bev_occ::Status GetStereoInputs(const std::string &curr_scene_token,
+                                        const Eigen::Quaternion<float> &ego2global_rot,
+                                        const Eigen::Translation3f &ego2global_trans,
+                                        cudaStream_t stream,
+                                        int staging_slot);
 
     void ComputeCurr2AdjTransformHost(const Eigen::Quaternion<float> &curr_ego2global_rot,
                                       const Eigen::Quaternion<float> &adj_ego2global_rot,
                                       const Eigen::Translation3f &curr_ego2global_trans,
                                       const Eigen::Translation3f &adj_ego2global_trans,
-                                      float* transform_host);
+                                      float* transform_host) const;
 
-    void ExecuteCoreComputeGraph();
-    void InvalidateGraphs();
+    trt_bev_occ::Status ExecuteTrtGraph(cudaStream_t stream, bool allow_graph, bool &out_graph_used);
+    void InvalidateGraphsLocked();
+    void InvalidateSlotGraphsLocked();
 
 private:
     trt_bev_occ::Status init_status_ = trt_bev_occ::Status::Ok();
+    BEVDetRuntimeOptions opts_;
     int device_id_ = 0;
+    std::string config_digest_;
+    bool calib_initialized_ = false;
     mutable std::mutex infer_mtx_;
 
-    bool is_load_input_from_torch = false;
     bool is_result_save = false;
-    std::string debug_in_from_torch_path;
     std::string debug_file_save_path;
 
     int N_img = 6;
@@ -306,11 +351,13 @@ private:
     std::vector<void*> post_buffer_vec_;
     std::map<std::string, int> buffer_map;
 
-    // Pinned host staging buffers for zero-stall async H2D uploads
+    // Double-buffered pinned host staging buffers (zero DMA race between pipeline / async slots!)
     trt_bev_occ::CudaPinnedBuffer cam_params_pinned_;
-    trt_bev_occ::CudaPinnedBuffer transforms_pinned_;
-    trt_bev_occ::CudaPinnedBuffer flag_pinned_;
-    trt_bev_occ::CudaPinnedBuffer stereo_trans_pinned_;
+    trt_bev_occ::CudaPinnedBuffer transforms_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer flag_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer stereo_trans_pinned_[2];
+    cudaEvent_t staging_done_ev_[2] = {nullptr, nullptr};
+    int async_staging_slot_ = 0;
 
     int valid_feat_num = 0;
     int unique_bev_num = 0;
@@ -330,26 +377,42 @@ private:
     std::unique_ptr<adjFrame> stereo_frame_ptr;
 
     cudaStream_t infer_stream = nullptr;
+    cudaEvent_t ev_pre0_ = nullptr;
+    cudaEvent_t ev_pre1_ = nullptr;
+    cudaEvent_t ev_trt1_ = nullptr;
+    cudaEvent_t ev_post1_ = nullptr;
+    cudaEvent_t ev_sync_ = nullptr;
+
     int img_binding_idx = 0;
     std::string img_tensor_name_;
     bool det3d_output_fp16 = false;
     size_t occ_voxel_num = 0;
-    uint8_t* occ_label_u8_dev = nullptr;
-    uint8_t* occ_label_u8_host = nullptr;
-    int32_t* occ_inst_id_dev = nullptr;
-    int32_t* occ_inst_id_host = nullptr;
+    trt_bev_occ::CudaDeviceBuffer occ_label_u8_dev_;
+    trt_bev_occ::CudaPinnedBuffer occ_label_u8_host_;
+    trt_bev_occ::CudaDeviceBuffer occ_inst_id_dev_;
+    trt_bev_occ::CudaPinnedBuffer occ_inst_id_host_;
 
-    // Core GPU Compute Graph (works for 1f, 4D, Stereo, Det3D, OCC & Panoptic!)
+    // TRT Core Execution CUDA Graph (shared across Infer / InferDevice / DoInfer / Panoptic)
     cudaGraph_t infer_graph = nullptr;
     cudaGraphExec_t infer_graph_exec = nullptr;
     bool graph_captured = false;
+    bool graph_capture_failed_ = false;
 
+    // Double-Buffer Pipeline Full Slot CUDA Graphs
     cudaGraph_t slot_graph[2] = {nullptr, nullptr};
     cudaGraphExec_t slot_graph_exec[2] = {nullptr, nullptr};
     bool slot_graph_ready[2] = {false, false};
     const uchar* slot_imgs_dev[2] = {nullptr, nullptr};
     uint8_t* slot_occ_host[2] = {nullptr, nullptr};
     int slot_src_y_offset[2] = {0, 0};
+
+    // Runtime health telemetry & temporal safety state
+    uint64_t frames_completed_ = 0;
+    uint64_t frames_failed_ = 0;
+    uint64_t temporal_resets_ = 0;
+    uint64_t total_dropped_cams_ = 0;
+    bool has_last_timestamp_ = false;
+    uint64_t last_timestamp_us_ = 0;
 };
 
 #endif

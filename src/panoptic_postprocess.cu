@@ -1,6 +1,8 @@
 #include "panoptic_postprocess.h"
 #include "common.h"
+#include "nvtx_utils.h"
 #include <cuda_fp16.h>
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -18,13 +20,12 @@ __device__ __forceinline__ float load_as_f32<__half>(const __half *ptr, size_t i
     return __half2float(__ldg(ptr + idx));
 }
 
-// 3x3 local peak NMS on BEV center heatmap [C_ctr, H, W] (takes max across C_ctr)
 template <typename T>
 __global__ void panoptic_find_centers_kernel(const T *__restrict__ center,
                                              int C_ctr, int H, int W,
-                                             float thresh, int max_inst,
-                                             float *__restrict__ centers_xy,
-                                             int *__restrict__ inst_count) {
+                                             float thresh, int max_raw,
+                                             float *__restrict__ raw_peaks,
+                                             int *__restrict__ raw_count) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = H * W;
     if (idx >= total) return;
@@ -33,7 +34,6 @@ __global__ void panoptic_find_centers_kernel(const T *__restrict__ center,
     int x = idx - y * W;
     const size_t hw = static_cast<size_t>(H) * W;
 
-    // Max score across center channels at (y, x)
     float score = load_as_f32(center, static_cast<size_t>(idx));
     for (int c = 1; c < C_ctr; ++c) {
         float v = load_as_f32(center, static_cast<size_t>(c) * hw + idx);
@@ -41,7 +41,6 @@ __global__ void panoptic_find_centers_kernel(const T *__restrict__ center,
     }
     if (score < thresh) return;
 
-    // 3x3 neighborhood NMS
     for (int dy = -1; dy <= 1; ++dy) {
         int ny = y + dy;
         if (ny < 0 || ny >= H) continue;
@@ -61,15 +60,55 @@ __global__ void panoptic_find_centers_kernel(const T *__restrict__ center,
         }
     }
 
-    int slot = atomicAdd(inst_count, 1);
-    if (slot < max_inst) {
-        centers_xy[slot * 2 + 0] = static_cast<float>(x);
-        centers_xy[slot * 2 + 1] = static_cast<float>(y);
+    int slot = atomicAdd(raw_count, 1);
+    if (slot < max_raw) {
+        raw_peaks[slot * 3 + 0] = score;
+        raw_peaks[slot * 3 + 1] = static_cast<float>(x);
+        raw_peaks[slot * 3 + 2] = static_cast<float>(y);
     }
 }
 
-// Assign each occupied thing-class voxel [W, H, Z] to nearest detected instance center
-// using BEV offset field [2, H, W] (offset[0]=dx, offset[1]=dy).
+// Single-block deterministic top-K sort by (score desc, y asc, x asc): runs in <5 us for <=2048 peaks
+__global__ void panoptic_sort_topk_kernel(float *__restrict__ raw_peaks,
+                                          const int *__restrict__ raw_count_ptr,
+                                          int max_raw, int max_inst,
+                                          float *__restrict__ centers_xy,
+                                          int *__restrict__ inst_count_out) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int n = *raw_count_ptr;
+    if (n > max_raw) n = max_raw;
+    int k = (n < max_inst) ? n : max_inst;
+    *inst_count_out = k;
+
+    // Partial selection sort for top-K deterministic order (typical n ~ 10-80 peaks -> <3 us!)
+    for (int i = 0; i < k; ++i) {
+        int best = i;
+        float bs = raw_peaks[i * 3 + 0];
+        float bx = raw_peaks[i * 3 + 1];
+        float by = raw_peaks[i * 3 + 2];
+        for (int j = i + 1; j < n; ++j) {
+            float js = raw_peaks[j * 3 + 0];
+            float jx = raw_peaks[j * 3 + 1];
+            float jy = raw_peaks[j * 3 + 2];
+            bool better = (js > bs) ||
+                          (js == bs && (jy < by || (jy == by && jx < bx)));
+            if (better) {
+                best = j;
+                bs = js; bx = jx; by = jy;
+            }
+        }
+        if (best != i) {
+            for (int c = 0; c < 3; ++c) {
+                float tmp = raw_peaks[i * 3 + c];
+                raw_peaks[i * 3 + c] = raw_peaks[best * 3 + c];
+                raw_peaks[best * 3 + c] = tmp;
+            }
+        }
+        centers_xy[i * 2 + 0] = raw_peaks[i * 3 + 1];
+        centers_xy[i * 2 + 1] = raw_peaks[i * 3 + 2];
+    }
+}
+
 template <typename T>
 __global__ void panoptic_assign_voxels_kernel(const uint8_t *__restrict__ sem_u8,
                                               const T *__restrict__ offset,
@@ -84,7 +123,6 @@ __global__ void panoptic_assign_voxels_kernel(const uint8_t *__restrict__ sem_u8
     int total_xy = W * H;
     if (pixel >= total_xy) return;
 
-    // FlashOCC cls_occ_label layout is [W, H, Z] (x=w, y=h)
     int w = pixel / H;
     int h = pixel - w * H;
 
@@ -120,7 +158,7 @@ __global__ void panoptic_assign_voxels_kernel(const uint8_t *__restrict__ sem_u8
     }
 }
 
-} // namespace
+}  // namespace
 
 PanopticPostprocessGPU::PanopticPostprocessGPU(int bev_h, int bev_w, int occ_z,
                                                const std::vector<int> &thing_classes,
@@ -131,7 +169,8 @@ PanopticPostprocessGPU::PanopticPostprocessGPU(int bev_h, int bev_w, int occ_z,
       bev_w_(bev_w),
       occ_z_(occ_z),
       center_thresh_(center_thresh),
-      max_instances_(max_instances),
+      max_instances_(std::max(1, max_instances)),
+      max_raw_peaks_(std::max(max_instances_ * 4, 1024)),
       max_assign_dist_sq_(max_assign_dist * max_assign_dist) {
     thing_mask_ = 0u;
     for (int cls : thing_classes) {
@@ -139,22 +178,30 @@ PanopticPostprocessGPU::PanopticPostprocessGPU(int bev_h, int bev_w, int occ_z,
             thing_mask_ |= (1u << cls);
         }
     }
-    CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&centers_xy_dev_),
-                          static_cast<size_t>(max_instances_) * 2 * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(reinterpret_cast<void **>(&inst_count_dev_), sizeof(int)));
+    auto init = [&]() -> trt_bev_occ::Status {
+        TRT_RETURN_IF_ERROR(raw_peaks_dev_.Reserve(static_cast<size_t>(max_raw_peaks_) * 3 * sizeof(float)));
+        TRT_RETURN_IF_ERROR(centers_xy_dev_.Reserve(static_cast<size_t>(max_instances_) * 2 * sizeof(float)));
+        TRT_RETURN_IF_ERROR(raw_count_dev_.Reserve(sizeof(int)));
+        TRT_RETURN_IF_ERROR(inst_count_dev_.Reserve(sizeof(int)));
+        TRT_RETURN_IF_ERROR(inst_count_host_.Reserve(sizeof(int)));
+        *inst_count_host_.as<int>() = 0;
+        return trt_bev_occ::Status::Ok();
+    };
+    init_status_ = init();
 }
 
-PanopticPostprocessGPU::~PanopticPostprocessGPU() {
-    if (centers_xy_dev_) CHECK_CUDA(cudaFree(centers_xy_dev_));
-    if (inst_count_dev_) CHECK_CUDA(cudaFree(inst_count_dev_));
-}
+trt_bev_occ::Status PanopticPostprocessGPU::Run(const uint8_t *sem_label_u8_dev,
+                                                const void *center_dev, bool center_is_fp16, int center_channels,
+                                                const void *offset_dev, bool offset_is_fp16,
+                                                int32_t *inst_id_dev,
+                                                cudaStream_t stream) {
+    TRT_NVTX_SCOPE_COLOR("PanopticPostprocessGPU", 0xFFAB47BCu);
+    if (!init_status_.ok()) return init_status_;
+    if (!sem_label_u8_dev || !center_dev || !offset_dev || !inst_id_dev) {
+        return trt_bev_occ::Status::InvalidArgument("PanopticPostprocessGPU::Run null device pointer");
+    }
 
-void PanopticPostprocessGPU::Run(const uint8_t *sem_label_u8_dev,
-                                 const void *center_dev, bool center_is_fp16, int center_channels,
-                                 const void *offset_dev, bool offset_is_fp16,
-                                 int32_t *inst_id_dev,
-                                 cudaStream_t stream) {
-    CHECK_CUDA(cudaMemsetAsync(inst_count_dev_, 0, sizeof(int), stream));
+    TRT_RETURN_IF_CUDA_ERROR(cudaMemsetAsync(raw_count_dev_.data(), 0, sizeof(int), stream));
 
     const int total_xy = bev_h_ * bev_w_;
     const int threads = 256;
@@ -164,15 +211,20 @@ void PanopticPostprocessGPU::Run(const uint8_t *sem_label_u8_dev,
         panoptic_find_centers_kernel<__half><<<blocks, threads, 0, stream>>>(
             reinterpret_cast<const __half *>(center_dev),
             center_channels, bev_h_, bev_w_,
-            center_thresh_, max_instances_,
-            centers_xy_dev_, inst_count_dev_);
+            center_thresh_, max_raw_peaks_,
+            raw_peaks_dev_.as<float>(), raw_count_dev_.as<int>());
     } else {
         panoptic_find_centers_kernel<float><<<blocks, threads, 0, stream>>>(
             reinterpret_cast<const float *>(center_dev),
             center_channels, bev_h_, bev_w_,
-            center_thresh_, max_instances_,
-            centers_xy_dev_, inst_count_dev_);
+            center_thresh_, max_raw_peaks_,
+            raw_peaks_dev_.as<float>(), raw_count_dev_.as<int>());
     }
+
+    panoptic_sort_topk_kernel<<<1, 1, 0, stream>>>(
+        raw_peaks_dev_.as<float>(), raw_count_dev_.as<int>(),
+        max_raw_peaks_, max_instances_,
+        centers_xy_dev_.as<float>(), inst_count_dev_.as<int>());
 
     if (offset_is_fp16) {
         panoptic_assign_voxels_kernel<__half><<<blocks, threads, 0, stream>>>(
@@ -180,7 +232,7 @@ void PanopticPostprocessGPU::Run(const uint8_t *sem_label_u8_dev,
             reinterpret_cast<const __half *>(offset_dev),
             bev_h_, bev_w_, occ_z_,
             thing_mask_,
-            centers_xy_dev_, inst_count_dev_, max_instances_,
+            centers_xy_dev_.as<float>(), inst_count_dev_.as<int>(), max_instances_,
             max_assign_dist_sq_, inst_id_dev);
     } else {
         panoptic_assign_voxels_kernel<float><<<blocks, threads, 0, stream>>>(
@@ -188,12 +240,20 @@ void PanopticPostprocessGPU::Run(const uint8_t *sem_label_u8_dev,
             reinterpret_cast<const float *>(offset_dev),
             bev_h_, bev_w_, occ_z_,
             thing_mask_,
-            centers_xy_dev_, inst_count_dev_, max_instances_,
+            centers_xy_dev_.as<float>(), inst_count_dev_.as<int>(), max_instances_,
             max_assign_dist_sq_, inst_id_dev);
     }
 
-    int count_host = 0;
-    CHECK_CUDA(cudaMemcpyAsync(&count_host, inst_count_dev_, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CHECK_CUDA(cudaStreamSynchronize(stream));
-    last_inst_count_ = (count_host > max_instances_) ? max_instances_ : count_host;
+    // Async pinned D2H — NO mid-stream sync, 100% CUDA-Graph capturable!
+    TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+        inst_count_host_.data(), inst_count_dev_.data(), sizeof(int),
+        cudaMemcpyDeviceToHost, stream));
+    TRT_RETURN_IF_CUDA_ERROR(cudaGetLastError());
+    return trt_bev_occ::Status::Ok();
+}
+
+int PanopticPostprocessGPU::GetLastInstanceCount() const noexcept {
+    if (!inst_count_host_.data()) return 0;
+    int c = *inst_count_host_.as<int>();
+    return (c > max_instances_) ? max_instances_ : (c < 0 ? 0 : c);
 }

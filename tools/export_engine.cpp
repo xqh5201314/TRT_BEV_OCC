@@ -20,14 +20,13 @@
 #include <vector>
 
 #include "common.h"
+#include "cuda_utils.h"
 #include "status.h"
 #include "engine_manifest.h"
 #include "cpu_jpegdecoder.h"
 #include "data.h"
 #include "preprocess.h"
-#include "preprocess_plugin.h"
 #include "alignbev_plugin.h"
-#include "bevpool_plugin.h"
 #include "bevpoolv2_plugin.h"
 #include "gatherbev_plugin.h"
 #include "occhead_plugin.h"
@@ -91,8 +90,10 @@ static bool isDirectory(const std::string &p) {
     return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-static ExportProfileCfg LoadExportProfile(const std::string &yaml_path) {
+static ExportProfileCfg LoadExportProfile(const std::string &yaml_path,
+                                          std::string &resolved_model_cfg_path) {
     ExportProfileCfg c;
+    resolved_model_cfg_path = yaml_path;
     if (yaml_path.empty()) {
         c.ranks_min = 1; c.ranks_opt = 305000; c.ranks_max = 370000;
         c.intervals_min = 1; c.intervals_opt = 22000; c.intervals_max = 30000;
@@ -101,7 +102,8 @@ static ExportProfileCfg LoadExportProfile(const std::string &yaml_path) {
 
     YAML::Node cfg = YAML::LoadFile(yaml_path);
     if (cfg["ModelConfig"]) {
-        cfg = YAML::LoadFile(cfg["ModelConfig"].as<std::string>());
+        resolved_model_cfg_path = cfg["ModelConfig"].as<std::string>();
+        cfg = YAML::LoadFile(resolved_model_cfg_path);
     }
 
     if (cfg["mean"] && cfg["mean"].size() >= 3) {
@@ -818,12 +820,13 @@ static void SaveEngineManifest(const std::string &trtFile,
                                const std::string &onnxFile,
                                const std::string &cfgFile,
                                const std::string &precision,
+                               int device_id,
                                ICudaEngine *engine,
                                IExecutionContext *context) {
     EngineManifest manifest;
     manifest.trt_version = NV_TENSORRT_VERSION;
     manifest.cuda_version = CUDART_VERSION;
-    manifest.sm_arch = EngineManifest::CurrentGpuSmArch(0);
+    manifest.sm_arch = EngineManifest::CurrentGpuSmArch(device_id);
     manifest.plugin_abi = trt_bev_occ::kPluginAbiVersion;
     manifest.precision = precision;
     manifest.onnx_file = onnxFile;
@@ -865,7 +868,9 @@ int main(int argc, char *argv[]) {
                "  --calib-cache <file>        PTQ calibration cache path (default: <model.engine>.calib)\n"
                "  --calib-samples <N>         Max calibration frames (default: 64)\n"
                "  --int8-all                  Allow INT8 on sensitive depth/occ/det head layers too\n"
-               "  --workspace-gb <N>          Workspace size in GB (default: 2)\n");
+               "  --workspace-gb <N>          Workspace size in GB (default: 2)\n"
+               "  --device <id>               CUDA device ordinal (default: 0)\n"
+               "  --timing-cache <file>       Optional TensorRT ITimingCache file for faster rebuilds\n");
         return 0;
     }
     std::string onnxFile(argv[1]);
@@ -878,8 +883,10 @@ int main(int argc, char *argv[]) {
     std::string calib_algo = "entropy";
     std::string calib_data;
     std::string calib_cache;
+    std::string timing_cache_path;
     int calib_samples = 64;
     size_t workspace_gb = 2;
+    int device_id = 0;
 
     for (int i = 3; i < argc; ++i) {
         std::string arg(argv[i]);
@@ -905,6 +912,10 @@ int main(int argc, char *argv[]) {
             calib_samples = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--workspace-gb" && i + 1 < argc) {
             workspace_gb = static_cast<size_t>(std::max(1, std::atoi(argv[++i])));
+        } else if (arg == "--device" && i + 1 < argc) {
+            device_id = std::max(0, std::atoi(argv[++i]));
+        } else if (arg == "--timing-cache" && i + 1 < argc) {
+            timing_cache_path = argv[++i];
         } else if (cfgFile.empty() && arg[0] != '-') {
             cfgFile = arg;
         }
@@ -914,13 +925,21 @@ int main(int argc, char *argv[]) {
     }
 
     const std::string precision_str = use_int8 ? "INT8+FP16" : (use_fp16 ? "FP16" : "FP32");
-    ExportProfileCfg prof_cfg = LoadExportProfile(cfgFile);
-    printf("[Export] TensorRT %d.%d.%d | CUDA %d | GPU sm_%d\n",
+    std::string resolved_model_cfg;
+    ExportProfileCfg prof_cfg;
+    try {
+        prof_cfg = LoadExportProfile(cfgFile, resolved_model_cfg);
+    } catch (const std::exception& e) {
+        std::cerr << "[Export] Failed loading YAML '" << cfgFile << "': " << e.what() << std::endl;
+        return 1;
+    }
+    CHECK_CUDA(cudaSetDevice(device_id));
+    printf("[Export] TensorRT %d.%d.%d | CUDA %d | GPU[%d] sm_%d\n",
            NV_TENSORRT_MAJOR, NV_TENSORRT_MINOR, NV_TENSORRT_PATCH,
-           CUDART_VERSION, EngineManifest::CurrentGpuSmArch(0));
-    if (!cfgFile.empty()) {
+           CUDART_VERSION, device_id, EngineManifest::CurrentGpuSmArch(device_id));
+    if (!resolved_model_cfg.empty()) {
         printf("[Export] Loaded config: %s (img=%dx3x%dx%d, depth=%d, bev=%dx%dx%d, adj=%d, stereo=%d, mode=%s)\n",
-               cfgFile.c_str(), prof_cfg.ncams, prof_cfg.img_h, prof_cfg.img_w,
+               resolved_model_cfg.c_str(), prof_cfg.ncams, prof_cfg.img_h, prof_cfg.img_w,
                prof_cfg.depth_num, prof_cfg.bev_h, prof_cfg.bev_w, prof_cfg.bev_z,
                prof_cfg.use_adj ? prof_cfg.adj_num : 0, prof_cfg.use_stereo ? 1 : 0,
                precision_str.c_str());
@@ -929,10 +948,10 @@ int main(int argc, char *argv[]) {
                prof_cfg.intervals_min, prof_cfg.intervals_opt, prof_cfg.intervals_max);
     }
 
-    CHECK_CUDA(cudaSetDevice(0));
     TrtUniquePtr<IRuntime> runtime;
     TrtUniquePtr<ICudaEngine> engine;
     std::map<std::string, Dims> opt_shapes_by_name;
+    bool built_new_engine = false;
 
     if (!force_rebuild && access(trtFile.c_str(), F_OK) == 0) {
         std::ifstream engineFile(trtFile, std::ios::binary);
@@ -978,6 +997,26 @@ int main(int argc, char *argv[]) {
 #endif
         config->setAvgTimingIterations(4);
         config->setProfilingVerbosity(ProfilingVerbosity::kDETAILED);
+
+        TrtUniquePtr<ITimingCache> timing_cache;
+        if (!timing_cache_path.empty()) {
+            std::vector<char> tc_buf;
+            std::ifstream tc_in(timing_cache_path, std::ios::binary | std::ios::ate);
+            if (tc_in.is_open()) {
+                std::streamsize sz = tc_in.tellg();
+                if (sz > 0) {
+                    tc_in.seekg(0, std::ios::beg);
+                    tc_buf.resize(static_cast<size_t>(sz));
+                    tc_in.read(tc_buf.data(), sz);
+                }
+            }
+            timing_cache.reset(config->createTimingCache(tc_buf.data(), tc_buf.size()));
+            if (timing_cache) {
+                config->setTimingCache(*timing_cache, false);
+                printf("[Export] Attached ITimingCache (%zu bytes): %s\n",
+                       tc_buf.size(), timing_cache_path.c_str());
+            }
+        }
 
         TrtUniquePtr<nvonnxparser::IParser> parser(nvonnxparser::createParser(*network, gLogger));
         if (!parser->parseFromFile(onnxFile.c_str(), static_cast<int>(gLogger.reportableSeverity))) {
@@ -1110,6 +1149,20 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         std::cout << "Succeeded saving engine: " << trtFile << std::endl;
+        built_new_engine = true;
+
+        if (!timing_cache_path.empty() && timing_cache) {
+            TrtUniquePtr<IHostMemory> tc_mem(timing_cache->serialize());
+            if (tc_mem && tc_mem->size() > 0) {
+                std::ofstream tc_out(timing_cache_path, std::ios::binary | std::ios::trunc);
+                if (tc_out.is_open()) {
+                    tc_out.write(static_cast<const char*>(tc_mem->data()),
+                                 static_cast<std::streamsize>(tc_mem->size()));
+                    printf("[Export] Saved ITimingCache (%zu bytes): %s\n",
+                           tc_mem->size(), timing_cache_path.c_str());
+                }
+            }
+        }
     }
 
     // Native TensorRT 10.9 Tensor-Name Execution Sanity Check
@@ -1147,8 +1200,11 @@ int main(int argc, char *argv[]) {
                   << name << " (" << vTensorBytes[i] << " bytes)" << std::endl;
     }
 
-    // Save versioned EngineManifest alongside the .engine file
-    SaveEngineManifest(trtFile, onnxFile, cfgFile, precision_str, engine.get(), context.get());
+    // Save versioned EngineManifest ONLY when building a new engine (never clobber existing INT8 manifests!)
+    if (built_new_engine) {
+        SaveEngineManifest(trtFile, onnxFile, resolved_model_cfg, precision_str,
+                           device_id, engine.get(), context.get());
+    }
 
     std::vector<trt_bev_occ::CudaDeviceBuffer> devBufs(nbTensors);
     for (int32_t i = 0; i < nbTensors; ++i) {

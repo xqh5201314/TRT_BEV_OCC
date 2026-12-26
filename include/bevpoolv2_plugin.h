@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#pragma once
+
 #include <NvInfer.h>
 #include <cmath>
 #include <map>
@@ -22,11 +24,8 @@
 #include <vector>
 #include <iostream>
 
-namespace
-{
-static const char *TRTBEVPoolV2_PLUGIN_VERSION{"1"};
-static const char *TRTBEVPoolV2_PLUGIN_NAME{"bev_pool_v2"};
-} // namespace
+inline constexpr const char *TRTBEVPoolV2_PLUGIN_VERSION = "1";
+inline constexpr const char *TRTBEVPoolV2_PLUGIN_NAME = "bev_pool_v2";
 
 namespace nvinfer1
 {

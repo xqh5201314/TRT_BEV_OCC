@@ -1,27 +1,28 @@
-#ifndef __COMMON_H__
-#define __COMMON_H__
+#pragma once
 
-#include <assert.h>
-#include <stdlib.h>
-#include <stdio.h>
+#include <cassert>
 #include <cstdint>
-#include <string>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
+#include <string>
 
 #include <cuda_runtime.h>
 #include <NvInfer.h>
+
+#include "status.h"
+#include "cuda_utils.h"
 
 typedef unsigned char uchar;
 
 constexpr int NUM_THREADS = 512;
 
 #define CHECK_CUDA(ans) { GPUAssert((ans), __FILE__, __LINE__); }
-
 #define DIVUP(m, n) (((m) + (n)-1) / (n))
 
 inline void GPUAssert(cudaError_t code, const char *file, int line, bool abort = false) {
     if (code != cudaSuccess) {
-        fprintf(stderr, "[CUDA ERROR] %s at %s:%d\n", cudaGetErrorString(code), file, line);
+        TRT_LOG_ERROR("CUDA", "%s at %s:%d", cudaGetErrorString(code), file, line);
         if (abort) exit(code);
     }
 }
@@ -49,18 +50,16 @@ __inline__ std::string dataTypeToString(nvinfer1::DataType dataType) {
         case nvinfer1::DataType::kINT8:  return std::string("INT8 ");
         case nvinfer1::DataType::kINT32: return std::string("INT32");
         case nvinfer1::DataType::kBOOL:  return std::string("BOOL ");
-#if NV_TENSORRT_MAJOR >= 9 || (NV_TENSORRT_MAJOR == 8 && NV_TENSORRT_MINOR >= 5)
+#if NV_TENSORRT_MAJOR >= 10 || (NV_TENSORRT_MAJOR == 8 && NV_TENSORRT_MINOR >= 6)
         case nvinfer1::DataType::kUINT8: return std::string("UINT8");
-#endif
-#if NV_TENSORRT_MAJOR >= 9
         case nvinfer1::DataType::kFP8:   return std::string("FP8  ");
-        case nvinfer1::DataType::kBF16:  return std::string("BF16 ");
-        case nvinfer1::DataType::kINT64: return std::string("INT64");
 #endif
 #if NV_TENSORRT_MAJOR >= 10
+        case nvinfer1::DataType::kBF16:  return std::string("BF16 ");
+        case nvinfer1::DataType::kINT64: return std::string("INT64");
         case nvinfer1::DataType::kINT4:  return std::string("INT4 ");
 #endif
-        default: return std::string("Unknown");
+        default: return std::string("UNK  ");
     }
 }
 
@@ -71,15 +70,13 @@ __inline__ size_t dataTypeToSize(nvinfer1::DataType dataType) {
         case nvinfer1::DataType::kINT8:  return 1;
         case nvinfer1::DataType::kINT32: return 4;
         case nvinfer1::DataType::kBOOL:  return 1;
-#if NV_TENSORRT_MAJOR >= 9 || (NV_TENSORRT_MAJOR == 8 && NV_TENSORRT_MINOR >= 5)
+#if NV_TENSORRT_MAJOR >= 10 || (NV_TENSORRT_MAJOR == 8 && NV_TENSORRT_MINOR >= 6)
         case nvinfer1::DataType::kUINT8: return 1;
-#endif
-#if NV_TENSORRT_MAJOR >= 9
         case nvinfer1::DataType::kFP8:   return 1;
-        case nvinfer1::DataType::kBF16:  return 2;
-        case nvinfer1::DataType::kINT64: return 8;
 #endif
 #if NV_TENSORRT_MAJOR >= 10
+        case nvinfer1::DataType::kBF16:  return 2;
+        case nvinfer1::DataType::kINT64: return 8;
         case nvinfer1::DataType::kINT4:  return 1;
 #endif
         default: return 4;
@@ -102,20 +99,24 @@ class Logger : public nvinfer1::ILogger {
 public:
     Severity reportableSeverity;
 
-    explicit Logger(Severity severity = Severity::kWARNING)
-        : reportableSeverity(severity) {}
+    explicit Logger(Severity severity = Severity::kWARNING) : reportableSeverity(severity) {}
 
     void log(Severity severity, const char *msg) noexcept override {
         if (severity > reportableSeverity) return;
         switch (severity) {
-            case Severity::kINTERNAL_ERROR: std::cerr << "[TRT INTERNAL_ERROR] "; break;
-            case Severity::kERROR:          std::cerr << "[TRT ERROR] "; break;
-            case Severity::kWARNING:        std::cerr << "[TRT WARNING] "; break;
-            case Severity::kINFO:           std::cerr << "[TRT INFO] "; break;
-            default:                        std::cerr << "[TRT VERBOSE] "; break;
+            case Severity::kINTERNAL_ERROR:
+            case Severity::kERROR:
+                TRT_LOG_ERROR("TRT", "%s", msg);
+                break;
+            case Severity::kWARNING:
+                TRT_LOG_WARN("TRT", "%s", msg);
+                break;
+            case Severity::kINFO:
+                TRT_LOG_INFO("TRT", "%s", msg);
+                break;
+            default:
+                TRT_LOG_DEBUG("TRT", "%s", msg);
+                break;
         }
-        std::cerr << msg << std::endl;
     }
 };
-
-#endif

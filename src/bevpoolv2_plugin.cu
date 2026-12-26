@@ -131,6 +131,7 @@ __global__ void bev_pool_v2_kernel_fp16(int c, int n_intervals,
 void bev_pool_v2(int c, int n_intervals, const float* depth, const float* feat, const int* ranks_depth,
   const int* ranks_feat, const int* ranks_bev, const int* interval_starts, const int* interval_lengths, float* out,
   cudaStream_t stream) {
+  if (n_intervals <= 0 || c <= 0) return;
   if ((c & 1) == 0 && (reinterpret_cast<uintptr_t>(feat) & 7) == 0 &&
       (reinterpret_cast<uintptr_t>(out) & 7) == 0) {
     int c2 = c >> 1;
@@ -151,6 +152,7 @@ void bev_pool_v2(int c, int n_intervals, const float* depth, const float* feat, 
 void bev_pool_v2_fp16(int c, int n_intervals, const __half* depth, const __half* feat, const int* ranks_depth,
   const int* ranks_feat, const int* ranks_bev, const int* interval_starts, const int* interval_lengths, __half* out,
   cudaStream_t stream) {
+  if (n_intervals <= 0 || c <= 0) return;
   if ((c & 1) == 0 && (reinterpret_cast<uintptr_t>(feat) & 3) == 0 &&
       (reinterpret_cast<uintptr_t>(out) & 3) == 0) {
     int c2 = c >> 1;
@@ -166,8 +168,4 @@ void bev_pool_v2_fp16(int c, int n_intervals, const __half* depth, const __half*
       c, n_intervals, depth, feat, ranks_depth, ranks_feat,
       ranks_bev, interval_starts, interval_lengths, out);
   }
-}
-
-void bev_pool_v2_set_zero(int n_points, float* out, cudaStream_t stream) {
-  cudaMemsetAsync(out, 0, static_cast<size_t>(n_points) * sizeof(float), stream);
 }

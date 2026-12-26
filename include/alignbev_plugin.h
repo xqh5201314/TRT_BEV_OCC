@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#pragma once
+
 #include <NvInfer.h>
 #include <cmath>
 #include <string>
@@ -21,11 +23,8 @@
 #include <unistd.h>
 #include <iostream>
 
-namespace
-{
-static const char *ALIGN_PLUGIN_NAME {"AlignBEV"};
-static const char *ALIGN_PLUGIN_VERSION {"1"};
-} // namespace
+inline constexpr const char *ALIGN_PLUGIN_NAME = "AlignBEV";
+inline constexpr const char *ALIGN_PLUGIN_VERSION = "1";
 
 namespace nvinfer1
 {

@@ -5,10 +5,8 @@
 #include <string>
 #include <vector>
 
-namespace {
-static const char *STEREO_CV_PLUGIN_NAME{"StereoCostVolume"};
-static const char *STEREO_CV_PLUGIN_VERSION{"1"};
-} // namespace
+inline constexpr const char *STEREO_CV_PLUGIN_NAME = "StereoCostVolume";
+inline constexpr const char *STEREO_CV_PLUGIN_VERSION = "1";
 
 namespace nvinfer1 {
 
@@ -28,11 +26,6 @@ private:
     const std::string name_;
     std::string namespace_;
     StereoCostVolumeParams m_;
-    void *nhwc_buf_ = nullptr;
-    size_t nhwc_buf_bytes_ = 0;
-
-    void ensureNhwcBuffer(size_t bytes) noexcept;
-    void releaseNhwcBuffer() noexcept;
 
 public:
     StereoCostVolumePlugin() = delete;

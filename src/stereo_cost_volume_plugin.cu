@@ -679,8 +679,10 @@ void customStereoCostVolumePlugin(const PluginTensorDesc *inputDesc,
     const int D = params.depth_num;
     const int HW = H * W;
 
-    const float log_d_start = std::log(params.depth_start);
-    const float log_d_ratio = std::log((params.depth_end - 1.0f) / params.depth_start);
+    const float log_d_start = (params.sid != 0 && params.depth_start > 0.0f) ? std::log(params.depth_start) : 0.0f;
+    const float log_d_ratio = (params.sid != 0 && params.depth_start > 0.0f && params.depth_end > 1.0f)
+                                  ? std::log((params.depth_end - 1.0f) / params.depth_start)
+                                  : 0.0f;
 
     // v6 Fast Path: FP16 + C in {128, 256} + D <= 96 + NHWC scratch
     if (outputDesc[0].type == DataType::kHALF && (C == 128 || C == 256) && D <= 96 && nhwc_scratch != nullptr) {
@@ -732,8 +734,8 @@ void customStereoCostVolumePlugin(const PluginTensorDesc *inputDesc,
         return;
     }
 
-    // Generic fallback (FP32 calibration or arbitrary C / D > 96)
-    const int threads = (D <= 128) ? 128 : 256;
+    // Generic fallback (FP32 calibration or arbitrary C / D > 96, supports D up to 1024)
+    const int threads = (D <= 128) ? 128 : (D <= 256) ? 256 : (D <= 512) ? 512 : 1024;
     const int blocks = N * HW;
     const size_t smem_bytes = static_cast<size_t>(C + threads) * sizeof(float);
     if (outputDesc[0].type == DataType::kHALF) {

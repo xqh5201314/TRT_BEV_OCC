@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#pragma once
+
 #include <NvInfer.h>
 #include <cmath>
 #include <map>
@@ -22,11 +24,8 @@
 #include <vector>
 #include <iostream>
 
-namespace
-{
-static const char *GATHERBEV_PLUGIN_NAME {"GatherBEV"};
-static const char *GATHERBEV_PLUGIN_VERSION {"1"};
-} // namespace
+inline constexpr const char *GATHERBEV_PLUGIN_NAME = "GatherBEV";
+inline constexpr const char *GATHERBEV_PLUGIN_VERSION = "1";
 
 namespace nvinfer1
 {

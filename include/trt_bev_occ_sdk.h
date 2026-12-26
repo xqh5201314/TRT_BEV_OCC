@@ -1,8 +1,8 @@
 #pragma once
 
 // ============================================================================
-// TRT_BEV_OCC Production C++17 Public SDK Header
-// Clean ABI boundary: ZERO yaml-cpp, ZERO NvInfer.h, ZERO DataLoader leaks!
+// TRT_BEV_OCC v2.1 Production C++17 Public SDK Header
+// Pure C++17 ABI boundary: ZERO <cuda_runtime.h>, ZERO <NvInfer.h>, ZERO <yaml-cpp>!
 // ============================================================================
 
 #include <cstdint>
@@ -14,6 +14,12 @@
 
 namespace trt_bev_occ {
 
+#define TRT_BEV_OCC_VERSION_MAJOR 2
+#define TRT_BEV_OCC_VERSION_MINOR 1
+#define TRT_BEV_OCC_VERSION_PATCH 0
+
+TRT_BEV_OCC_API std::string GetSdkVersion();
+
 enum class SdkPixelFormat : int32_t {
     kBGRPlanar = 0,       // Contiguous [N, 3, H, W] BGR uint8
     kBGRInterleaved = 1,  // Per-camera [H, W, 3] BGR uint8
@@ -24,8 +30,15 @@ enum class SdkPixelFormat : int32_t {
 };
 
 enum class SdkSamplingMode : int32_t {
+    kAuto = -1,           // Follow model YAML config (default: Bilinear)
     kNearest = 0,
     kBilinear = 1,
+};
+
+enum class ManifestPolicy : int32_t {
+    kStrict = 0,          // Fail if .manifest.json is missing, invalid, or mismatched
+    kWarnIfMissing = 1,   // Verify if present, log warning if missing (default for legacy engines)
+    kDisabled = 2,        // Skip manifest verification
 };
 
 struct CameraCalib {
@@ -58,7 +71,7 @@ struct FrameInput {
     // Optional GPU remap LUT [num_cams, dst_h, dst_w, 2] of (src_x, src_y) for lens undistortion
     const float* undistort_lut_xy = nullptr;
 
-    // Optional dynamic camera calibrations (triggers zero-downtime LSS update when vehicle/calib changes)
+    // Optional dynamic camera calibrations (must be empty or size == num_cams)
     std::vector<CameraCalib> cam_calibs;
     EgoPose ego_pose;
     std::string scene_token;
@@ -81,11 +94,14 @@ struct Detection3D {
 };
 
 struct InferenceMetrics {
-    float preprocess_ms = 0.0f;
-    float trt_ms = 0.0f;
-    float postprocess_ms = 0.0f;
-    float total_ms = 0.0f;
+    float preprocess_ms = 0.0f;   // True GPU preprocess duration (CUDA events)
+    float trt_ms = 0.0f;          // True GPU TRT engine / graph duration
+    float postprocess_ms = 0.0f;  // True postprocess (pack + D2H / Det3D NMS / Panoptic)
+    float total_ms = 0.0f;        // End-to-end wall-clock latency
     int32_t valid_cams = 0;
+    uint64_t max_cam_skew_us = 0;
+    bool temporal_reset = false;
+    bool cuda_graph_used = false;
 };
 
 struct PerceptionOutput {
@@ -99,17 +115,52 @@ struct PerceptionOutput {
     InferenceMetrics metrics;
 };
 
+// Zero-copy GPU-resident output pointers for downstream GPU consumers (valid until next Infer call)
+struct DeviceOutputView {
+    const uint8_t* occ_labels_dev = nullptr;    // [occ_w * occ_h * occ_z] uint8 on GPU
+    const int32_t* panoptic_ids_dev = nullptr;  // [occ_w * occ_h * occ_z] int32 on GPU
+    const void* curr_bevfeat_dev = nullptr;     // Optional temporal BEV feature tensor on GPU
+    size_t curr_bevfeat_bytes = 0;
+    int32_t occ_w = 0;
+    int32_t occ_h = 0;
+    int32_t occ_z = 0;
+    std::vector<Detection3D> detections;        // Populated when HasDet3D()
+    InferenceMetrics metrics;
+};
+
+struct RuntimeHealthStats {
+    uint64_t frames_completed = 0;
+    uint64_t frames_failed = 0;
+    uint64_t temporal_resets = 0;
+    uint64_t total_dropped_cams = 0;
+    size_t gpu_mem_free_bytes = 0;
+    size_t gpu_mem_total_bytes = 0;
+    int32_t device_id = 0;
+    bool cuda_graph_enabled = true;
+    bool cuda_graph_active = false;
+    bool temporal_warm = false;
+};
+
 struct EngineConfig {
     std::string engine_path;
-    std::string model_config_path;
+    std::string model_config_path;              // Path to cfgs/*.yaml (or empty if model_config_yaml set)
+    std::string model_config_yaml;              // Optional in-memory YAML string (zero filesystem config!)
     int32_t device_id = 0;
-    bool verify_manifest = true;
+    ManifestPolicy manifest_policy = ManifestPolicy::kWarnIfMissing;
+    bool verify_manifest = true;                // Kept for source compatibility (maps to kDisabled if false)
     bool enable_cuda_graph = true;
+    SdkSamplingMode sampling_mode = SdkSamplingMode::kAuto;
+
+    // Automotive safety guards (0 = disabled)
+    uint64_t max_temporal_gap_us = 2000000ULL;  // Auto-reset 4D/Stereo history on >2s gap
+    uint64_t max_cam_skew_us = 0;               // Optional: reject/warn if camera skew exceeds threshold
+    int32_t min_valid_cams = 0;                 // Optional: fail-safe if fewer valid cameras than threshold
+
     std::vector<CameraCalib> initial_calibs;
 };
 
-// Thread-safe PIMPL production inference session (no YAML / TensorRT header exposure)
-class PerceptionEngine {
+// Thread-safe PIMPL production inference session (zero CUDA/TRT/YAML header exposure)
+class TRT_BEV_OCC_API PerceptionEngine {
 public:
     static StatusOr<std::unique_ptr<PerceptionEngine>> Create(const EngineConfig& cfg);
     ~PerceptionEngine();
@@ -119,8 +170,17 @@ public:
     PerceptionEngine(PerceptionEngine&&) noexcept;
     PerceptionEngine& operator=(PerceptionEngine&&) noexcept;
 
+    // Thread-safe synchronous inference (copies outputs to host PerceptionOutput under lock)
     Status Infer(const FrameInput& input, PerceptionOutput& output);
+
+    // Zero-copy GPU-resident inference; pass optional cudaStream_t as opaque void* (nullptr = internal stream)
+    Status InferDevice(const FrameInput& input, DeviceOutputView& view, void* cuda_stream = nullptr);
+
+    // Explicit off-hot-path calibration update (validates profile bounds before reallocating)
+    Status UpdateCalibration(const std::vector<CameraCalib>& calibs);
+
     Status ResetTemporalState();
+    RuntimeHealthStats GetHealthStats() const;
 
     bool HasDet3D() const noexcept;
     bool HasOcc() const noexcept;

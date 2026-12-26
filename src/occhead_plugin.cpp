@@ -62,9 +62,9 @@ TRTFusedOccHead::TRTFusedOccHead(const std::string &name, const void *buffer, si
     m_.in_dim = 256;
     m_.activation = OCC_ACT_SOFTPLUS;
     m_.swap_hw = 1;
-    if (length >= sizeof(m_)) {
+    if (buffer != nullptr && length >= sizeof(m_)) {
         memcpy(&m_, buffer, sizeof(m_));
-    } else if (length >= 3 * sizeof(int)) {
+    } else if (buffer != nullptr && length >= 3 * sizeof(int)) {
         memcpy(&m_, buffer, 3 * sizeof(int));
     }
 }
@@ -167,38 +167,40 @@ int32_t TRTFusedOccHead::enqueue(const PluginTensorDesc *inputDesc, const Plugin
                                  void *workspace, cudaStream_t stream) noexcept {
     (void)outputDesc;
     (void)workspace;
-    const int in_dim = inputDesc[0].dims.d[1];
-    const int H = inputDesc[0].dims.d[2];
-    const int W = inputDesc[0].dims.d[3];
+    const int B = static_cast<int>(inputDesc[0].dims.d[0]);
+    const int in_dim = static_cast<int>(inputDesc[0].dims.d[1]);
+    const int H = static_cast<int>(inputDesc[0].dims.d[2]);
+    const int W = static_cast<int>(inputDesc[0].dims.d[3]);
     const bool is_nhwc = (inputDesc[0].format == TensorFormat::kHWC8);
+    const size_t in_stride = static_cast<size_t>(in_dim) * H * W;
+    const size_t out_stride = static_cast<size_t>(H) * W * m_.num_z;
 
-    if (inputDesc[0].type == DataType::kFLOAT) {
-        launch_fused_occhead_fp32(
-            reinterpret_cast<const float *>(inputs[0]),
-            inputs[1], inputs[2], inputs[3], inputs[4],
-            (inputDesc[1].type == DataType::kHALF),
-            reinterpret_cast<int *>(outputs[0]),
-            H, W,
-            in_dim, m_.hidden_dim,
-            m_.num_z, m_.num_classes,
-            m_.activation, (m_.swap_hw != 0),
-            stream);
-        return 0;
+    for (int b = 0; b < B; ++b) {
+        if (inputDesc[0].type == DataType::kFLOAT) {
+            launch_fused_occhead_fp32(
+                reinterpret_cast<const float *>(inputs[0]) + b * in_stride,
+                inputs[1], inputs[2], inputs[3], inputs[4],
+                (inputDesc[1].type == DataType::kHALF),
+                reinterpret_cast<int *>(outputs[0]) + b * out_stride,
+                H, W, in_dim, m_.hidden_dim,
+                m_.num_z, m_.num_classes,
+                m_.activation, (m_.swap_hw != 0),
+                stream);
+        } else {
+            launch_fused_occhead_fp16(
+                reinterpret_cast<const __half *>(inputs[0]) + b * in_stride,
+                reinterpret_cast<const __half *>(inputs[1]),
+                reinterpret_cast<const __half *>(inputs[2]),
+                reinterpret_cast<const __half *>(inputs[3]),
+                reinterpret_cast<const __half *>(inputs[4]),
+                reinterpret_cast<int *>(outputs[0]) + b * out_stride,
+                H, W, in_dim, m_.hidden_dim,
+                m_.num_z, m_.num_classes,
+                m_.activation, (m_.swap_hw != 0),
+                is_nhwc, stream);
+        }
     }
-
-    launch_fused_occhead_fp16(
-        reinterpret_cast<const __half *>(inputs[0]),
-        reinterpret_cast<const __half *>(inputs[1]),
-        reinterpret_cast<const __half *>(inputs[2]),
-        reinterpret_cast<const __half *>(inputs[3]),
-        reinterpret_cast<const __half *>(inputs[4]),
-        reinterpret_cast<int *>(outputs[0]),
-        H, W,
-        in_dim, m_.hidden_dim,
-        m_.num_z, m_.num_classes,
-        m_.activation, (m_.swap_hw != 0),
-        is_nhwc, stream);
-    return 0;
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
 }
 
 void TRTFusedOccHead::destroy() noexcept { delete this; }

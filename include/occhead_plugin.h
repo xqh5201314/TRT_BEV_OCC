@@ -7,8 +7,8 @@
 
 namespace nvinfer1 {
 
-static const char *TRTFusedOccHead_PLUGIN_VERSION{"1"};
-static const char *TRTFusedOccHead_PLUGIN_NAME{"TRT_FusedOccHead"};
+inline constexpr const char *TRTFusedOccHead_PLUGIN_VERSION = "1";
+inline constexpr const char *TRTFusedOccHead_PLUGIN_NAME = "TRT_FusedOccHead";
 
 // Activation codes supported by TRTFusedOccHead
 enum OccHeadActivation : int {

@@ -43,7 +43,7 @@ GatherBEVPlugin::GatherBEVPlugin(const std::string &name, int curr_first):
 GatherBEVPlugin::GatherBEVPlugin(const std::string &name, const void *buffer, size_t length):
     name_(name){
     m_.curr_first = 1;
-    if (length >= sizeof(m_)) {
+    if (buffer != nullptr && length >= sizeof(m_)) {
         memcpy(&m_, buffer, sizeof(m_));
     }
 }
@@ -121,7 +121,7 @@ int32_t GatherBEVPlugin::enqueue(const PluginTensorDesc *inputDesc, const Plugin
     customGatherBEVPlugin(inputDesc, outputDesc,
     inputs, outputs, workspace, m_.curr_first, stream);
 
-    return 0;
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
 }
 
 void GatherBEVPlugin::destroy() noexcept {

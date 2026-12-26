@@ -39,29 +39,41 @@ __device__ __forceinline__ void cp_async_wait() {
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t &r0, uint32_t &r1, uint32_t &r2, uint32_t &r3,
                                             const void *smem_ptr) {
+#if __CUDA_ARCH__ >= 800
     unsigned addr = smem_u32addr(smem_ptr);
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
         : "r"(addr));
+#else
+    (void)smem_ptr; r0 = r1 = r2 = r3 = 0;
+#endif
 }
 
 __device__ __forceinline__ void ldmatrix_x2(uint32_t &r0, uint32_t &r1, const void *smem_ptr) {
+#if __CUDA_ARCH__ >= 800
     unsigned addr = smem_u32addr(smem_ptr);
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
         : "=r"(r0), "=r"(r1)
         : "r"(addr));
+#else
+    (void)smem_ptr; r0 = r1 = 0;
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k16_f16(uint32_t &d0, uint32_t &d1,
                                                  uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                  uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
         "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
         : "+r"(d0), "+r"(d1)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
 }
 
 // ============================================================================
@@ -539,13 +551,21 @@ void launch_mma_specialized(const __half *feat_in, const __half *w1_t, const __h
                             const __half *w2_t, const __half *b2, int *occ_out,
                             int H, int W, int swap_hw, bool is_nhwc, cudaStream_t stream) {
     constexpr size_t smem_bytes = (BM * 128 + 3 * S2_B2_STAGE) * sizeof(__half); // 44,032 B
-    static std::once_flag init_flag;
-    std::call_once(init_flag, []() {
-        cudaFuncSetAttribute(fused_occhead_mma_v2_kernel<true, IN_DIM, HIDDEN_DIM>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-        cudaFuncSetAttribute(fused_occhead_mma_v2_kernel<false, IN_DIM, HIDDEN_DIM>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-    });
+    int dev_id = 0;
+    cudaGetDevice(&dev_id);
+    if (dev_id < 0 || dev_id >= 16) dev_id = 0;
+    static std::mutex attr_mtx;
+    static bool attr_inited[16] = {false};
+    if (!attr_inited[dev_id]) {
+        std::lock_guard<std::mutex> lk(attr_mtx);
+        if (!attr_inited[dev_id]) {
+            cudaFuncSetAttribute(fused_occhead_mma_v2_kernel<true, IN_DIM, HIDDEN_DIM>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+            cudaFuncSetAttribute(fused_occhead_mma_v2_kernel<false, IN_DIM, HIDDEN_DIM>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+            attr_inited[dev_id] = true;
+        }
+    }
     const int M = H * W;
     const int grid = (M + BM - 1) / BM;
     if (is_nhwc) {

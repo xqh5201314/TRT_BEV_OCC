@@ -1,70 +1,55 @@
-/*
-3D IoU Calculation and Rotated NMS(modified from 2D NMS written by others)
-Written by Shaoshuai Shi
-All Rights Reserved 2019-2022.
-*/
 #pragma once
 
-#include <stdio.h>
-#include <thrust/count.h>
-#include <thrust/device_vector.h>
-#include <thrust/gather.h>
-#include <thrust/host_vector.h>
-#include <thrust/sequence.h>
-#include <thrust/sort.h>
-#include <thrust/transform.h>
-
+#include <cstdint>
 #include <vector>
-#include <iostream>
 #include "common.h"
 
-
-const int THREADS_PER_BLOCK = 16;
-const int THREADS_PER_BLOCK_NMS = sizeof(unsigned long long) * 8;
-const float EPS = 1e-8;
-
-class Iou3dNmsCuda {
- public:
-  Iou3dNmsCuda(const int head_x_size,
-               const int head_y_size,
-               const float nms_overlap_thresh);
-  ~Iou3dNmsCuda();
-
-  Iou3dNmsCuda(const Iou3dNmsCuda&) = delete;
-  Iou3dNmsCuda& operator=(const Iou3dNmsCuda&) = delete;
-
-  int DoIou3dNms(const int box_num_pre,
-                 const float* res_box,
-                 const int* res_sorted_indices,
-                 long* host_keep_data,
-                 float nms_thresh_override = -1.0f,
-                 cudaStream_t stream = 0);
-
- private:
-  void EnsureMaskCapacity(size_t elements);
-
-  const int head_x_size_;
-  const int head_y_size_;
-  const float nms_overlap_thresh_;
-  unsigned long long* dev_mask_ = nullptr;
-  unsigned long long* host_mask_ = nullptr;
-  size_t mask_cap_ = 0;
-};
-
-
-static const int kBoxBlockSize = 9;  
+constexpr int THREADS_PER_BLOCK = 16;
+constexpr int THREADS_PER_BLOCK_NMS = sizeof(unsigned long long) * 8;
+constexpr float EPS = 1e-8f;
+constexpr int kBoxBlockSize = 9;
 
 struct Box {
-  float x;
-  float y;
-  float z;
-  float l;
-  float w;
-  float h;
-  float r;
-  float vx = 0.0f;  // optional
-  float vy = 0.0f;  // optional
-  float score;
-  int label;
-  bool is_drop;  // for nms
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float l = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    float r = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float score = 0.0f;
+    int label = 0;
+};
+
+class Iou3dNmsCuda {
+public:
+    Iou3dNmsCuda(const int head_x_size,
+                 const int head_y_size,
+                 const float nms_overlap_thresh);
+    ~Iou3dNmsCuda();
+
+    Iou3dNmsCuda(const Iou3dNmsCuda&) = delete;
+    Iou3dNmsCuda& operator=(const Iou3dNmsCuda&) = delete;
+
+    const trt_bev_occ::Status& InitStatus() const noexcept { return init_status_; }
+
+    trt_bev_occ::Status DoIou3dNms(const int box_num_pre,
+                                   const float* res_box,
+                                   const int* res_sorted_indices,
+                                   long* host_keep_data,
+                                   int& out_num_keep,
+                                   float nms_thresh_override = -1.0f,
+                                   cudaStream_t stream = 0);
+
+private:
+    trt_bev_occ::Status EnsureMaskCapacity(size_t elements);
+
+    const float nms_overlap_thresh_;
+    trt_bev_occ::Status init_status_ = trt_bev_occ::Status::Ok();
+    trt_bev_occ::CudaDeviceBuffer dev_mask_;
+    trt_bev_occ::CudaPinnedBuffer host_mask_;
+    size_t mask_cap_ = 0;
+    cudaEvent_t sync_ev_ = nullptr;
 };

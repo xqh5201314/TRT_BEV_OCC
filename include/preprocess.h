@@ -1,12 +1,8 @@
-#ifndef __PREPROCESS_H__
-#define __PREPROCESS_H__
+#pragma once
 
 #include <cstdint>
 #include "common.h"
-
-void convert_RGBHWC_to_BGRCHW(uchar *input, uchar *output,
-                              int channels, int height, int width,
-                              cudaStream_t stream = 0);
+#include "status.h"
 
 void convert_RGBHWC_to_BGRCHW_batch(const uchar *input, uchar *output,
                                     int n_img, int height, int width,
@@ -30,27 +26,19 @@ enum class PixelFormat : int32_t {
 
 constexpr int kMaxSensorCams = 12;
 
-// Device-resident per-camera descriptor for zero-copy vehicle sensor ingress
 struct SensorBatchInput {
     PixelFormat format = PixelFormat::kBGRPlanar;
     int num_cams = 6;
     int src_h = 900;
     int src_w = 1600;
-    int src_y_offset = 0;  // Non-zero when top rows were skipped (ROI JPEG decode)
+    int src_y_offset = 0;
 
-    // Per-camera GPU pointers (or plane0=Y, plane1=UV for NV12).
-    // If plane0[k] == nullptr for k > 0 and format == kBGRPlanar, assumes contiguous [N,3,H,W] at plane0[0].
     const uint8_t* plane0[kMaxSensorCams] = {nullptr};
     const uint8_t* plane1[kMaxSensorCams] = {nullptr};
-    int pitch0[kMaxSensorCams] = {0};  // Row stride in bytes (0 = tight default)
-    int pitch1[kMaxSensorCams] = {0};  // UV row stride in bytes for NV12 (0 = tight default)
+    int pitch0[kMaxSensorCams] = {0};
+    int pitch1[kMaxSensorCams] = {0};
 
-    // 1 = camera valid, 0 = dropped/offline camera (outputs normalized 0.0 cleanly)
     uint8_t valid_mask[kMaxSensorCams] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-
-    // Optional precomputed per-output-pixel source coordinate LUT on GPU:
-    // shape [num_cams, dst_h, dst_w, 2] storing (src_x, src_y) float32 pairs.
-    // Fuses camera lens undistortion (Brown-Conrady / Kannala-Brandt fisheye) + resize + crop in 1 kernel!
     const float* undistort_lut_xy = nullptr;
 };
 
@@ -64,17 +52,15 @@ public:
         const SamplingMode sampling_mode = SamplingMode::kBilinear
     );
 
-    void DoPreprocess(const uchar *inputs);
-    void DoPreprocess(const uchar *inputs, void *outputs, cudaStream_t stream = 0, int src_y_offset = 0);
+    trt_bev_occ::Status DoPreprocess(const uchar *inputs, void *outputs,
+                                     cudaStream_t stream = 0, int src_y_offset = 0);
 
-    // Production zero-copy sensor ingress supporting NV12 / UYVY / BGR / RGB / RGBA + valid_mask + undistort LUT
-    void DoPreprocessSensor(const SensorBatchInput &batch, void *outputs, cudaStream_t stream = 0);
+    trt_bev_occ::Status DoPreprocessSensor(const SensorBatchInput &batch, void *outputs,
+                                           cudaStream_t stream = 0);
 
-    ~PreprocessGPU();
+    ~PreprocessGPU() = default;
 
 public:
-    float* mean = nullptr;
-    float* std = nullptr;
     float mean_host[3];
     float std_host[3];
     int n_img;
@@ -87,7 +73,4 @@ public:
     float offset_w;
     float resize_radio;
     SamplingMode sampling_mode;
-    float* imgs_dev_processed = nullptr;
 };
-
-#endif

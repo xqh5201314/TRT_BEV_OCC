@@ -1,9 +1,10 @@
 #pragma once
 
 // ============================================================================
-// TRT_BEV_OCC Zero-Python Pure-C++ Visualizer (zlib-only lossless PNG output)
-// Renders 6-camera surround mosaic (with 3D box projection), BEV Det3D + LiDAR
-// + GT overlay, BEV Occupancy / Panoptic map, and shaded 3D isometric voxels.
+// TRT_BEV_OCC v2.1 Zero-Python Pure-C++ Visualizer (zlib-only lossless PNG output)
+// Renders 1..12 camera surround mosaic (with Liang-Barsky 3D box projection),
+// BEV Det3D + LiDAR + GT overlay, BEV Occupancy / Panoptic map, Joint Det3D+OCC,
+// and shaded 3D isometric voxels. Pure C++17 header — zero OpenCV / CUDA / Python!
 // ============================================================================
 
 #include <cstdint>
@@ -26,6 +27,7 @@ struct VisCameraImage {
     int width = 0;
     int height = 0;
     // Pointer to planar BGR [3, H, W] (planar_bgr=true) OR interleaved RGB/BGR [H, W, 3]
+    // nullptr renders a "CAM OFFLINE" badge tile cleanly.
     const uint8_t* data = nullptr;
     bool planar_bgr = true;
     bool is_bgr = true;
@@ -45,13 +47,14 @@ struct VisualizerOptions {
     float occ_z_max = 5.4f;
     uint8_t occ_free_label = 17;
     float infer_ms = 0.0f;
+    int png_compression_level = 6;   // zlib level 0..9 (1 = fast batch, 6 = default balanced)
     bool draw_cam_boxes = true;
     bool draw_velocity = true;
     bool draw_legend = true;
 };
 
 struct VisSceneInput {
-    std::vector<VisCameraImage> cameras;        // Optional 6-cam views
+    std::vector<VisCameraImage> cameras;        // Optional 1..12 camera views
     std::vector<Detection3D> pred_boxes;        // Ego-frame predicted 3D boxes
     std::vector<Detection3D> gt_boxes;          // Optional ego-frame GT boxes (dashed)
     std::vector<Point3f> lidar_points;          // Optional ego-frame LiDAR points
@@ -65,22 +68,29 @@ struct VisSceneInput {
 };
 
 // Lossless RGB PNG writer (uses only zlib — zero OpenCV / Python dependency)
-Status WritePngRgb(const std::string& output_path, int width, int height,
-                   const uint8_t* rgb_interleaved);
+TRT_BEV_OCC_API Status WritePngRgb(const std::string& output_path, int width, int height,
+                                   const uint8_t* rgb_interleaved,
+                                   int compression_level = 6);
 
-// Render unified perception dashboard (auto-selects Det3D / OCC / Panoptic / Joint layout)
-Status RenderPerceptionPng(const VisSceneInput& scene,
-                           const VisualizerOptions& opts,
-                           const std::string& output_path);
+// Render unified perception dashboard into an in-memory interleaved RGB buffer
+TRT_BEV_OCC_API Status RenderPerceptionRgb(const VisSceneInput& scene,
+                                           const VisualizerOptions& opts,
+                                           std::vector<uint8_t>& out_rgb,
+                                           int& out_w, int& out_h);
+
+// Render unified perception dashboard PNG (auto-selects Det3D / OCC / Panoptic / Joint layout)
+TRT_BEV_OCC_API Status RenderPerceptionPng(const VisSceneInput& scene,
+                                           const VisualizerOptions& opts,
+                                           const std::string& output_path);
 
 // Load nuScenes binary LiDAR sweep (float32 x 5 or x 4) and optionally transform lidar->ego
-Status LoadLidarBin(const std::string& bin_path,
-                    std::vector<Point3f>& out_points,
-                    const float* lidar2ego_quat_wxyz = nullptr,
-                    const float* lidar2ego_trans_xyz = nullptr,
-                    int floats_per_point = 5);
+TRT_BEV_OCC_API Status LoadLidarBin(const std::string& bin_path,
+                                    std::vector<Point3f>& out_points,
+                                    const float* lidar2ego_quat_wxyz = nullptr,
+                                    const float* lidar2ego_trans_xyz = nullptr,
+                                    int floats_per_point = 5);
 
 // Load ego-frame boxes from whitespace-separated txt: x y z l w h yaw [vx vy] score label
-Status LoadBoxesTxt(const std::string& txt_path, std::vector<Detection3D>& out_boxes);
+TRT_BEV_OCC_API Status LoadBoxesTxt(const std::string& txt_path, std::vector<Detection3D>& out_boxes);
 
 }  // namespace trt_bev_occ

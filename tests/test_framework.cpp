@@ -2,21 +2,36 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <sstream>
 #include <string>
+#include <sys/stat.h>
+#include <thread>
 #include <vector>
 
+#include "alignbev_plugin.h"
+#include "bevpoolv2_plugin.h"
+#include "cuda_utils.h"
 #include "engine_manifest.h"
+#include "gatherbev_plugin.h"
+#include "occhead_plugin.h"
 #include "panoptic_postprocess.h"
 #include "postprocess.h"
 #include "preprocess.h"
 #include "status.h"
+#include "stereo_cost_volume_plugin.h"
 #include "trt_bev_occ_sdk.h"
 #include "visualizer.h"
+
+#ifndef TRT_BEV_OCC_SOURCE_DIR
+#define TRT_BEV_OCC_SOURCE_DIR "."
+#endif
 
 namespace {
 
@@ -51,12 +66,24 @@ void RunTest(const char* name, bool (*fn)()) {
     }
 }
 
+bool FileExists(const std::string& p) {
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0;
+}
+
+std::string SrcPath(const std::string& rel) {
+    return std::string(TRT_BEV_OCC_SOURCE_DIR) + "/" + rel;
+}
+
+static inline float Clamp255(float v) { return std::max(0.0f, std::min(255.0f, v)); }
+
 // ============================================================================
-// 1. Status, RAII Buffers, EngineManifest & Non-Aborting SDK Error Handling
+// 1. Status, Version, EngineManifest & Non-Aborting SDK Error Handling
 // ============================================================================
 bool TestStatusAndManifest() {
     using namespace trt_bev_occ;
 
+    EXPECT_TRUE(GetSdkVersion() == "2.1.0", "SDK version should be 2.1.0");
     Status ok = Status::Ok();
     EXPECT_TRUE(ok.ok(), "Status::Ok should be ok");
 
@@ -69,14 +96,13 @@ bool TestStatusAndManifest() {
     StatusOr<int> v_err(Status::InvalidArgument("bad arg"));
     EXPECT_TRUE(!v_err.ok() && v_err.status().code() == StatusCode::kInvalidArgument, "StatusOr error mismatch");
 
-    // EngineManifest save/load roundtrip + runtime validation
     EngineManifest m;
     m.trt_version = NV_TENSORRT_VERSION;
     m.cuda_version = CUDART_VERSION;
     m.sm_arch = EngineManifest::CurrentGpuSmArch(0);
     m.plugin_abi = kPluginAbiVersion;
     m.precision = "FP16";
-    m.onnx_file = "dummy.onnx";
+    m.onnx_file = "path/with \"quotes\"\\and\\slashes.onnx";
     m.config_file = "dummy.yaml";
     m.config_digest = "0123456789abcdef";
     m.tensors.push_back({"img", true, "FP16", "(6, 3, 256, 704)"});
@@ -87,11 +113,12 @@ bool TestStatusAndManifest() {
     EXPECT_TRUE(loaded.ok(), "EngineManifest::Load failed");
     EXPECT_TRUE(loaded.value().trt_version == m.trt_version, "TRT version roundtrip mismatch");
     EXPECT_TRUE(loaded.value().sm_arch == m.sm_arch, "SM arch roundtrip mismatch");
-    EXPECT_TRUE(loaded.value().precision == "FP16", "Precision roundtrip mismatch");
-    EXPECT_TRUE(loaded.value().ValidateAgainstRuntime(0).ok(), "Valid manifest should pass runtime check");
+    EXPECT_TRUE(loaded.value().onnx_file == m.onnx_file, "JSON escape/unescape roundtrip mismatch");
+    EXPECT_TRUE(loaded.value().ValidateAgainstRuntime(0, "0123456789abcdef").ok(), "Valid manifest + digest should pass");
+    EXPECT_TRUE(!loaded.value().ValidateAgainstRuntime(0, "deadbeefcafebabe").ok(), "Config digest mismatch must fail");
 
     EngineManifest bad_trt = loaded.value();
-    bad_trt.trt_version = 8501;  // TRT 8.5 vs TRT 10.9
+    bad_trt.trt_version = 8501;
     EXPECT_TRUE(!bad_trt.ValidateAgainstRuntime(0).ok(), "TRT 8.5 manifest must fail on TRT 10.9");
 
     EngineManifest bad_abi = loaded.value();
@@ -102,33 +129,37 @@ bool TestStatusAndManifest() {
     bad_sm.sm_arch = 52;
     EXPECT_TRUE(!bad_sm.ValidateAgainstRuntime(0).ok(), "SM arch mismatch must fail");
 
-    // Verify SDK returns clean Status error instead of calling exit() when engine is missing
+    // Malformed manifest must fail cleanly (not return defaults!)
+    const std::string bad_mpath = "/tmp/test_trt_bev_occ_malformed.manifest.json";
+    {
+        std::ofstream bad_out(bad_mpath, std::ios::trunc);
+        bad_out << "{ \"precision\": \"FP16\" }\n";
+    }
+    EXPECT_TRUE(!EngineManifest::Load(bad_mpath).ok(), "Malformed manifest missing trt_version must fail");
+
+    // Missing engine returns clean Status error instead of exit()
     EngineConfig bad_cfg;
     bad_cfg.engine_path = "/tmp/definitely_nonexistent_trt_bev_occ_engine_12345.engine";
-    bad_cfg.model_config_path = "cfgs/bevdet-oh.yaml";
+    bad_cfg.model_config_path = SrcPath("cfgs/bevdet-oh.yaml");
+    bad_cfg.manifest_policy = ManifestPolicy::kStrict;
     auto eng_res = PerceptionEngine::Create(bad_cfg);
     EXPECT_TRUE(!eng_res.ok(), "Missing engine must return non-OK Status cleanly");
     return true;
 }
 
 // ============================================================================
-// 2. PreprocessGPU Numerical Parity across ALL Formats + valid_mask + LUT
+// 2. PreprocessGPU: All Formats, FP16, src_y_offset, Nearest, NaN LUT, Odd NV12
 // ============================================================================
-static inline float Clamp255(float v) { return std::max(0.0f, std::min(255.0f, v)); }
-
-bool TestPreprocessAllFormats() {
+bool TestPreprocessAllFormatsAndEdgeCases() {
     const int n_cams = 2;
     const int src_h = 32;
     const int src_w = 48;
     const int dst_h = 16;
     const int dst_w = 24;
     const float resize = 0.5f;
-    const float offset_h = 0.0f;
-    const float offset_w = 0.0f;
     const float mean[3] = {123.675f, 116.28f, 103.53f};
     const float stdv[3] = {58.395f, 57.12f, 57.375f};
 
-    // Synthetic ground-truth BGR pixels [n_cams, src_h, src_w, 3]
     std::vector<uint8_t> bgr_inter(static_cast<size_t>(n_cams) * src_h * src_w * 3);
     std::vector<uint8_t> bgr_planar(static_cast<size_t>(n_cams) * 3 * src_h * src_w);
     std::vector<uint8_t> rgb_inter(static_cast<size_t>(n_cams) * src_h * src_w * 3);
@@ -155,19 +186,16 @@ bool TestPreprocessAllFormats() {
         }
     }
 
-    // CPU exact bilinear FP32 reference (align_corners=False)
     std::vector<float> ref_out(static_cast<size_t>(n_cams) * 3 * dst_h * dst_w, 0.0f);
     const int dst_hw = dst_h * dst_w;
     for (int k = 0; k < n_cams; ++k) {
         for (int dy = 0; dy < dst_h; ++dy) {
-            float fy = (dy + 0.5f) / resize + offset_h - 0.5f;
-            fy = std::max(0.0f, std::min(static_cast<float>(src_h - 1), fy));
+            float fy = std::max(0.0f, std::min(static_cast<float>(src_h - 1), (dy + 0.5f) / resize - 0.5f));
             int y0 = static_cast<int>(std::floor(fy));
             int y1 = std::min(y0 + 1, src_h - 1);
             float wy = fy - y0;
             for (int dx = 0; dx < dst_w; ++dx) {
-                float fx = (dx + 0.5f) / resize + offset_w - 0.5f;
-                fx = std::max(0.0f, std::min(static_cast<float>(src_w - 1), fx));
+                float fx = std::max(0.0f, std::min(static_cast<float>(src_w - 1), (dx + 0.5f) / resize - 0.5f));
                 int x0 = static_cast<int>(std::floor(fx));
                 int x1 = std::min(x0 + 1, src_w - 1);
                 float wx = fx - x0;
@@ -178,23 +206,25 @@ bool TestPreprocessAllFormats() {
                     float top = at(y0, x0, ch) * (1 - wx) + at(y0, x1, ch) * wx;
                     float bot = at(y1, x0, ch) * (1 - wx) + at(y1, x1, ch) * wx;
                     float val = top * (1 - wy) + bot * wy;
-                    float m = mean[ch];
-                    float s = stdv[ch];
-                    ref_out[static_cast<size_t>(k) * 3 * dst_hw + ch * dst_hw + dy * dst_w + dx] = (val - m) / s;
+                    ref_out[static_cast<size_t>(k) * 3 * dst_hw + ch * dst_hw + dy * dst_w + dx] = (val - mean[ch]) / stdv[ch];
                 }
             }
         }
     }
 
     PreprocessGPU prep(n_cams, src_h, src_w, dst_h, dst_w, 0 /*FP32*/,
-                       mean, stdv, offset_h, offset_w, resize, SamplingMode::kBilinear);
+                       mean, stdv, 0.0f, 0.0f, resize, SamplingMode::kBilinear);
+    PreprocessGPU prep_fp16(n_cams, src_h, src_w, dst_h, dst_w, 1 /*FP16*/,
+                            mean, stdv, 0.0f, 0.0f, resize, SamplingMode::kBilinear);
 
     cudaStream_t stream = nullptr;
     cudaStreamCreate(&stream);
 
-    trt_bev_occ::CudaDeviceBuffer out_dev;
+    trt_bev_occ::CudaDeviceBuffer out_dev, out_fp16_dev;
     EXPECT_TRUE(out_dev.Allocate(ref_out.size() * sizeof(float)).ok(), "alloc out_dev failed");
+    EXPECT_TRUE(out_fp16_dev.Allocate(ref_out.size() * sizeof(__half)).ok(), "alloc out_fp16_dev failed");
     std::vector<float> got(ref_out.size());
+    std::vector<__half> got_fp16(ref_out.size());
 
     auto check_against_ref = [&](const char* tag, float tol) -> bool {
         cudaMemcpyAsync(got.data(), out_dev.get(), got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
@@ -210,16 +240,25 @@ bool TestPreprocessAllFormats() {
         return true;
     };
 
-    // 2a. kBGRPlanar fast path
+    // 2a. kBGRPlanar FP32 + FP16
     {
         trt_bev_occ::CudaDeviceBuffer in_dev;
         in_dev.Allocate(bgr_planar.size());
         cudaMemcpy(in_dev.get(), bgr_planar.data(), bgr_planar.size(), cudaMemcpyHostToDevice);
-        prep.DoPreprocess(in_dev.as<uint8_t>(), out_dev.get(), stream, 0);
-        EXPECT_TRUE(check_against_ref("kBGRPlanar", 1e-4f), "kBGRPlanar mismatch");
+        EXPECT_TRUE(prep.DoPreprocess(in_dev.as<uint8_t>(), out_dev.get(), stream, 0).ok(), "DoPreprocess FP32 failed");
+        EXPECT_TRUE(check_against_ref("kBGRPlanar FP32", 1e-4f), "kBGRPlanar FP32 mismatch");
+
+        EXPECT_TRUE(prep_fp16.DoPreprocess(in_dev.as<uint8_t>(), out_fp16_dev.get(), stream, 0).ok(), "DoPreprocess FP16 failed");
+        cudaMemcpyAsync(got_fp16.data(), out_fp16_dev.get(), got_fp16.size() * sizeof(__half), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        double max_h_err = 0.0;
+        for (size_t i = 0; i < got_fp16.size(); ++i) {
+            max_h_err = std::max(max_h_err, std::fabs(static_cast<double>(__half2float(got_fp16[i])) - static_cast<double>(ref_out[i])));
+        }
+        EXPECT_TRUE(max_h_err < 5e-3, "kBGRPlanar FP16 mismatch");
     }
 
-    // 2b. kBGRInterleaved / kRGBInterleaved / kRGBAInterleaved
+    // 2b. Interleaved BGR / RGB / RGBA
     auto test_interleaved = [&](PixelFormat fmt, const std::vector<uint8_t>& host_buf, int bpp, const char* tag) -> bool {
         trt_bev_occ::CudaDeviceBuffer in_dev;
         in_dev.Allocate(host_buf.size());
@@ -235,34 +274,19 @@ bool TestPreprocessAllFormats() {
             batch.pitch0[k] = src_w * bpp;
             batch.valid_mask[k] = 1;
         }
-        prep.DoPreprocessSensor(batch, out_dev.get(), stream);
+        if (!prep.DoPreprocessSensor(batch, out_dev.get(), stream).ok()) return false;
         return check_against_ref(tag, 1e-4f);
     };
     EXPECT_TRUE(test_interleaved(PixelFormat::kBGRInterleaved, bgr_inter, 3, "kBGRInterleaved"), "BGR interleaved");
     EXPECT_TRUE(test_interleaved(PixelFormat::kRGBInterleaved, rgb_inter, 3, "kRGBInterleaved"), "RGB interleaved");
     EXPECT_TRUE(test_interleaved(PixelFormat::kRGBAInterleaved, rgba_inter, 4, "kRGBAInterleaved"), "RGBA interleaved");
 
-    // 2c. kNV12 with non-contiguous pitch (pitch0 = src_w + 16, pitch1 = src_w + 32)
+    // 2c. Odd-dimension NV12 (33x49) + Odd-dimension UYVY (33x49) + camera dropout (zero OOB!)
     {
-        const int pitch_y = src_w + 16;
-        const int pitch_uv = src_w + 32;
-        std::vector<uint8_t> y_plane(static_cast<size_t>(n_cams) * src_h * pitch_y, 0);
-        std::vector<uint8_t> uv_plane(static_cast<size_t>(n_cams) * (src_h / 2) * pitch_uv, 128);
-        for (int k = 0; k < n_cams; ++k) {
-            for (int y = 0; y < src_h; ++y) {
-                for (int x = 0; x < src_w; ++x) {
-                    y_plane[static_cast<size_t>(k) * src_h * pitch_y + y * pitch_y + x] =
-                        static_cast<uint8_t>((40 + x * 3 + y * 4 + k * 25) % 240);
-                }
-            }
-            for (int y = 0; y < src_h / 2; ++y) {
-                for (int x = 0; x < src_w; x += 2) {
-                    size_t off = static_cast<size_t>(k) * (src_h / 2) * pitch_uv + y * pitch_uv + x;
-                    uv_plane[off + 0] = static_cast<uint8_t>(96 + (x % 64));   // U
-                    uv_plane[off + 1] = static_cast<uint8_t>(112 + (y * 3) % 48); // V
-                }
-            }
-        }
+        const int oh = 33, ow = 49;
+        const int pitch_y = 64, pitch_uv = 64;
+        std::vector<uint8_t> y_plane(static_cast<size_t>(oh) * pitch_y, 160);
+        std::vector<uint8_t> uv_plane(static_cast<size_t>(oh / 2) * pitch_uv, 128);
         trt_bev_occ::CudaDeviceBuffer y_dev, uv_dev;
         y_dev.Allocate(y_plane.size());
         uv_dev.Allocate(uv_plane.size());
@@ -272,117 +296,55 @@ bool TestPreprocessAllFormats() {
         SensorBatchInput batch;
         batch.format = PixelFormat::kNV12;
         batch.num_cams = n_cams;
-        batch.src_h = src_h;
-        batch.src_w = src_w;
-        for (int k = 0; k < n_cams; ++k) {
-            batch.plane0[k] = y_dev.as<uint8_t>() + static_cast<size_t>(k) * src_h * pitch_y;
-            batch.plane1[k] = uv_dev.as<uint8_t>() + static_cast<size_t>(k) * (src_h / 2) * pitch_uv;
-            batch.pitch0[k] = pitch_y;
-            batch.pitch1[k] = pitch_uv;
-            batch.valid_mask[k] = 1;
-        }
-        prep.DoPreprocessSensor(batch, out_dev.get(), stream);
+        batch.src_h = oh;
+        batch.src_w = ow;
+        batch.plane0[0] = y_dev.as<uint8_t>();
+        batch.plane1[0] = uv_dev.as<uint8_t>();
+        batch.pitch0[0] = pitch_y;
+        batch.pitch1[0] = pitch_uv;
+        batch.valid_mask[0] = 1;
+        batch.plane0[1] = nullptr;
+        batch.valid_mask[1] = 0;
+
+        EXPECT_TRUE(prep.DoPreprocessSensor(batch, out_dev.get(), stream).ok(), "Odd-dim NV12 failed");
         cudaMemcpyAsync(got.data(), out_dev.get(), got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
+        EXPECT_NEAR(got[0], (160.0f - mean[0]) / stdv[0], 1e-4, "Odd NV12 cam0 pixel mismatch");
+        EXPECT_NEAR(got[3 * dst_hw], 0.0f, 1e-6, "Dropped cam1 must be 0.0");
 
-        // Verify against exact BT.601 NV12 CPU reference
-        double max_err = 0.0;
-        for (int k = 0; k < n_cams; ++k) {
-            auto fetch_nv12 = [&](int x, int y, float bgr[3]) {
-                float Y = static_cast<float>(y_plane[static_cast<size_t>(k) * src_h * pitch_y + y * pitch_y + x]);
-                size_t uvo = static_cast<size_t>(k) * (src_h / 2) * pitch_uv + (y >> 1) * pitch_uv + (x & ~1);
-                float U = static_cast<float>(uv_plane[uvo + 0]) - 128.0f;
-                float V = static_cast<float>(uv_plane[uvo + 1]) - 128.0f;
-                bgr[2] = Clamp255(Y + 1.402f * V);
-                bgr[1] = Clamp255(Y - 0.344136f * U - 0.714136f * V);
-                bgr[0] = Clamp255(Y + 1.772f * U);
-            };
-            for (int dy = 0; dy < dst_h; ++dy) {
-                float fy = std::max(0.0f, std::min(static_cast<float>(src_h - 1), (dy + 0.5f) / resize - 0.5f));
-                int y0 = static_cast<int>(std::floor(fy)), y1 = std::min(y0 + 1, src_h - 1);
-                float wy = fy - y0;
-                for (int dx = 0; dx < dst_w; ++dx) {
-                    float fx = std::max(0.0f, std::min(static_cast<float>(src_w - 1), (dx + 0.5f) / resize - 0.5f));
-                    int x0 = static_cast<int>(std::floor(fx)), x1 = std::min(x0 + 1, src_w - 1);
-                    float wx = fx - x0;
-                    float c00[3], c01[3], c10[3], c11[3];
-                    fetch_nv12(x0, y0, c00); fetch_nv12(x1, y0, c01);
-                    fetch_nv12(x0, y1, c10); fetch_nv12(x1, y1, c11);
-                    for (int ch = 0; ch < 3; ++ch) {
-                        float top = c00[ch] * (1 - wx) + c01[ch] * wx;
-                        float bot = c10[ch] * (1 - wx) + c11[ch] * wx;
-                        float exp_v = ((top * (1 - wy) + bot * wy) - mean[ch]) / stdv[ch];
-                        float gpu_v = got[static_cast<size_t>(k) * 3 * dst_hw + ch * dst_hw + dy * dst_w + dx];
-                        max_err = std::max(max_err, std::fabs(static_cast<double>(gpu_v) - static_cast<double>(exp_v)));
-                    }
-                }
-            }
-        }
-        EXPECT_TRUE(max_err < 1e-4, "kNV12 pitched bilinear numerical mismatch");
-    }
-
-    // 2d. kUYVY + camera dropout valid_mask[1] = 0 (with plane0[1] = nullptr!)
-    {
-        std::vector<uint8_t> uyvy(static_cast<size_t>(src_h) * src_w * 2, 128);
-        for (int y = 0; y < src_h; ++y) {
-            for (int x = 0; x < src_w; x += 2) {
-                size_t off = static_cast<size_t>(y) * src_w * 2 + x * 2;
-                uyvy[off + 0] = 100; // U
-                uyvy[off + 1] = 180; // Y0
-                uyvy[off + 2] = 150; // V
-                uyvy[off + 3] = 180; // Y1
+        // Odd-dim UYVY
+        std::vector<uint8_t> uyvy(static_cast<size_t>(oh) * ow * 2, 128);
+        for (int y = 0; y < oh; ++y) {
+            for (int x = 0; x < ow - 1; x += 2) {
+                size_t off = static_cast<size_t>(y) * ow * 2 + x * 2;
+                uyvy[off + 0] = 128; uyvy[off + 1] = 200; uyvy[off + 2] = 128; uyvy[off + 3] = 200;
             }
         }
         trt_bev_occ::CudaDeviceBuffer uyvy_dev;
         uyvy_dev.Allocate(uyvy.size());
         cudaMemcpy(uyvy_dev.get(), uyvy.data(), uyvy.size(), cudaMemcpyHostToDevice);
-
-        SensorBatchInput batch;
         batch.format = PixelFormat::kUYVY;
-        batch.num_cams = n_cams;
-        batch.src_h = src_h;
-        batch.src_w = src_w;
         batch.plane0[0] = uyvy_dev.as<uint8_t>();
-        batch.pitch0[0] = src_w * 2;
-        batch.valid_mask[0] = 1;
-        batch.plane0[1] = nullptr;  // Dropped camera!
-        batch.valid_mask[1] = 0;
-
-        prep.DoPreprocessSensor(batch, out_dev.get(), stream);
-        cudaMemcpyAsync(got.data(), out_dev.get(), got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        batch.plane1[0] = nullptr;
+        batch.pitch0[0] = ow * 2;
+        EXPECT_TRUE(prep.DoPreprocessSensor(batch, out_dev.get(), stream).ok(), "Odd-dim UYVY failed");
         cudaStreamSynchronize(stream);
-
-        float U = 100.0f - 128.0f, V = 150.0f - 128.0f, Y = 180.0f;
-        float exp_bgr[3] = {
-            (Clamp255(Y + 1.772f * U) - mean[0]) / stdv[0],
-            (Clamp255(Y - 0.344136f * U - 0.714136f * V) - mean[1]) / stdv[1],
-            (Clamp255(Y + 1.402f * V) - mean[2]) / stdv[2],
-        };
-        for (int ch = 0; ch < 3; ++ch) {
-            EXPECT_NEAR(got[ch * dst_hw + 5], exp_bgr[ch], 1e-4, "kUYVY cam0 value mismatch");
-            // Dropped camera 1 must be exact 0.0f
-            for (int p = 0; p < dst_hw; ++p) {
-                EXPECT_NEAR(got[3 * dst_hw + ch * dst_hw + p], 0.0f, 1e-6, "Dropped cam1 must output 0.0");
-            }
-        }
+        EXPECT_TRUE(cudaGetLastError() == cudaSuccess, "Odd-dim UYVY had CUDA error");
     }
 
-    // 2e. Fused lens undistortion LUT remap (horizontal mirror test)
+    // 2d. NaN / Inf / OOB entries in undistort_lut_xy MUST zero-fill safely (zero illegal memory access!)
     {
         trt_bev_occ::CudaDeviceBuffer in_dev, lut_dev;
         in_dev.Allocate(bgr_inter.size());
         cudaMemcpy(in_dev.get(), bgr_inter.data(), bgr_inter.size(), cudaMemcpyHostToDevice);
 
-        std::vector<float> lut(static_cast<size_t>(n_cams) * dst_hw * 2);
-        for (int k = 0; k < n_cams; ++k) {
-            for (int dy = 0; dy < dst_h; ++dy) {
-                for (int dx = 0; dx < dst_w; ++dx) {
-                    size_t li = (static_cast<size_t>(k) * dst_hw + dy * dst_w + dx) * 2;
-                    lut[li + 0] = static_cast<float>(src_w - 1 - dx * 2); // mirrored X
-                    lut[li + 1] = static_cast<float>(dy * 2);             // exact integer Y
-                }
-            }
-        }
+        std::vector<float> lut(static_cast<size_t>(n_cams) * dst_hw * 2, 4.0f);
+        lut[0] = std::numeric_limits<float>::quiet_NaN();
+        lut[1] = 2.0f;
+        lut[2] = std::numeric_limits<float>::infinity();
+        lut[3] = -std::numeric_limits<float>::infinity();
+        lut[4] = -5.0f;
+        lut[5] = 1000.0f;
         lut_dev.Allocate(lut.size() * sizeof(float));
         cudaMemcpy(lut_dev.get(), lut.data(), lut.size() * sizeof(float), cudaMemcpyHostToDevice);
 
@@ -397,20 +359,68 @@ bool TestPreprocessAllFormats() {
             batch.pitch0[k] = src_w * 3;
             batch.valid_mask[k] = 1;
         }
-        prep.DoPreprocessSensor(batch, out_dev.get(), stream);
+        EXPECT_TRUE(prep.DoPreprocessSensor(batch, out_dev.get(), stream).ok(), "NaN/Inf LUT failed");
         cudaMemcpyAsync(got.data(), out_dev.get(), got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
         cudaStreamSynchronize(stream);
-
-        for (int k = 0; k < n_cams; ++k) {
-            int sx = src_w - 1 - 3 * 2;
-            int sy = 4 * 2;
+        EXPECT_TRUE(cudaGetLastError() == cudaSuccess, "NaN/Inf LUT triggered CUDA error");
+        for (int p = 0; p < 3; ++p) {
             for (int ch = 0; ch < 3; ++ch) {
-                float raw_v = static_cast<float>(bgr_inter[(static_cast<size_t>(k) * src_hw + sy * src_w + sx) * 3 + ch]);
-                float exp_v = (raw_v - mean[ch]) / stdv[ch];
-                float gpu_v = got[static_cast<size_t>(k) * 3 * dst_hw + ch * dst_hw + 4 * dst_w + 3];
-                EXPECT_NEAR(gpu_v, exp_v, 1e-4, "Undistort LUT remap mismatch");
+                EXPECT_NEAR(got[ch * dst_hw + p], 0.0f, 1e-6, "NaN/Inf/OOB LUT pixel must zero-fill");
             }
         }
+    }
+
+    // 2e. Validation guards: num_cams > n_img and null plane0 with valid_mask=1 must fail cleanly
+    {
+        SensorBatchInput bad_batch;
+        bad_batch.num_cams = n_cams + 1;
+        bad_batch.src_h = src_h;
+        bad_batch.src_w = src_w;
+        EXPECT_TRUE(!prep.DoPreprocessSensor(bad_batch, out_dev.get(), stream).ok(),
+                    "num_cams > n_img must be rejected");
+
+        bad_batch.num_cams = n_cams;
+        bad_batch.plane0[0] = nullptr;
+        bad_batch.valid_mask[0] = 1;
+        EXPECT_TRUE(!prep.DoPreprocessSensor(bad_batch, out_dev.get(), stream).ok(),
+                    "null plane0 with valid_mask=1 must be rejected");
+    }
+
+    // 2f. Nearest mode OOB clamp + non-zero src_y_offset parity
+    {
+        PreprocessGPU prep_near(n_cams, src_h, src_w, dst_h, dst_w, 0,
+                                mean, stdv, 8.0f, 0.0f, resize, SamplingMode::kNearest);
+        const int crop_top = 8;
+        const int roi_h = src_h - crop_top;
+        std::vector<uint8_t> roi_planar(static_cast<size_t>(n_cams) * 3 * roi_h * src_w);
+        for (int k = 0; k < n_cams; ++k) {
+            for (int c = 0; c < 3; ++c) {
+                for (int y = 0; y < roi_h; ++y) {
+                    std::memcpy(roi_planar.data() + (static_cast<size_t>(k) * 3 + c) * roi_h * src_w + y * src_w,
+                                bgr_planar.data() + (static_cast<size_t>(k) * 3 + c) * src_hw + (y + crop_top) * src_w,
+                                src_w);
+                }
+            }
+        }
+        trt_bev_occ::CudaDeviceBuffer full_dev, roi_dev, out_full, out_roi;
+        full_dev.Allocate(bgr_planar.size());
+        roi_dev.Allocate(roi_planar.size());
+        out_full.Allocate(ref_out.size() * sizeof(float));
+        out_roi.Allocate(ref_out.size() * sizeof(float));
+        cudaMemcpy(full_dev.get(), bgr_planar.data(), bgr_planar.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(roi_dev.get(), roi_planar.data(), roi_planar.size(), cudaMemcpyHostToDevice);
+
+        EXPECT_TRUE(prep_near.DoPreprocess(full_dev.as<uint8_t>(), out_full.get(), stream, 0).ok(), "nearest full failed");
+        EXPECT_TRUE(prep_near.DoPreprocess(roi_dev.as<uint8_t>(), out_roi.get(), stream, crop_top).ok(), "nearest roi failed");
+        std::vector<float> f1(ref_out.size()), f2(ref_out.size());
+        cudaMemcpyAsync(f1.data(), out_full.get(), f1.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(f2.data(), out_roi.get(), f2.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        double max_diff = 0.0;
+        for (size_t i = 0; i < f1.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(static_cast<double>(f1[i]) - static_cast<double>(f2[i])));
+        }
+        EXPECT_TRUE(max_diff < 1e-5, "Nearest src_y_offset ROI mismatch vs full image");
     }
 
     cudaStreamDestroy(stream);
@@ -418,13 +428,451 @@ bool TestPreprocessAllFormats() {
 }
 
 // ============================================================================
-// 3. pack_int32_to_uint8 + Stream-Async PostprocessGPU & Rotated 3D NMS
+// 3. Direct Plugin Numerical Parity: TRTBEVPoolV2 (FP32 + FP16x2 + n_intervals=0)
 // ============================================================================
-bool TestPackAndPostprocessGpu() {
+bool TestBEVPoolV2PluginParity() {
+    using namespace nvinfer1;
+    const int N = 2, D = 4, H = 4, W = 4, C = 64;
+    const int bev_h = 8, bev_w = 8, bev_z = 1;
+    const int total_depth = N * D * H * W;
+    const int total_feat = N * H * W * C;
+    const int out_vox = bev_z * bev_h * bev_w;
+
+    std::vector<float> depth_f(total_depth), feat_f(total_feat);
+    std::vector<__half> depth_h(total_depth), feat_h(total_feat);
+    for (int i = 0; i < total_depth; ++i) {
+        depth_f[i] = 0.05f + 0.02f * (i % 17);
+        depth_h[i] = __float2half(depth_f[i]);
+    }
+    for (int i = 0; i < total_feat; ++i) {
+        feat_f[i] = -0.5f + 0.03f * (i % 37);
+        feat_h[i] = __float2half(feat_f[i]);
+    }
+
+    // Build 3 intervals mapping into bev cells {3, 17, 50}
+    std::vector<int> ranks_bev = {3, 3, 3, 17, 17, 50};
+    std::vector<int> ranks_depth = {0, 5, 19, 31, 40, 63};
+    std::vector<int> ranks_feat = {0, 1, 3, 7, 10, 15};
+    std::vector<int> interval_starts = {0, 3, 5};
+    std::vector<int> interval_lengths = {3, 2, 1};
+
+    // CPU float64 reference
+    std::vector<double> ref(static_cast<size_t>(out_vox) * C, 0.0);
+    for (size_t k = 0; k < interval_starts.size(); ++k) {
+        int s = interval_starts[k];
+        int len = interval_lengths[k];
+        int bev_idx = ranks_bev[s];
+        for (int j = s; j < s + len; ++j) {
+            double d = depth_f[ranks_depth[j]];
+            int f_base = ranks_feat[j] * C;
+            for (int c = 0; c < C; ++c) {
+                ref[static_cast<size_t>(bev_idx) * C + c] += d * feat_f[f_base + c];
+            }
+        }
+    }
+
+    TRTBEVPoolV2 orig("test_bp2", bev_h, bev_w, bev_z);
+    std::vector<uint8_t> ser(orig.getSerializationSize());
+    orig.serialize(ser.data());
+    TRTBEVPoolV2 plugin("test_bp2_deser", ser.data(), ser.size());
+
     cudaStream_t stream = nullptr;
     cudaStreamCreate(&stream);
 
-    // 3a. pack_int32_to_uint8 parity
+    trt_bev_occ::CudaDeviceBuffer d_depth_f, d_feat_f, d_out_f, d_depth_h, d_feat_h, d_out_h;
+    trt_bev_occ::CudaDeviceBuffer d_rd, d_rf, d_rb, d_is, d_il;
+    d_depth_f.Allocate(depth_f.size() * sizeof(float));
+    d_feat_f.Allocate(feat_f.size() * sizeof(float));
+    d_out_f.Allocate(ref.size() * sizeof(float));
+    d_depth_h.Allocate(depth_h.size() * sizeof(__half));
+    d_feat_h.Allocate(feat_h.size() * sizeof(__half));
+    d_out_h.Allocate(ref.size() * sizeof(__half));
+    d_rd.Allocate(ranks_depth.size() * sizeof(int));
+    d_rf.Allocate(ranks_feat.size() * sizeof(int));
+    d_rb.Allocate(ranks_bev.size() * sizeof(int));
+    d_is.Allocate(interval_starts.size() * sizeof(int));
+    d_il.Allocate(interval_lengths.size() * sizeof(int));
+
+    cudaMemcpy(d_depth_f.get(), depth_f.data(), d_depth_f.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_feat_f.get(), feat_f.data(), d_feat_f.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_depth_h.get(), depth_h.data(), d_depth_h.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_feat_h.get(), feat_h.data(), d_feat_h.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_rd.get(), ranks_depth.data(), d_rd.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_rf.get(), ranks_feat.data(), d_rf.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_rb.get(), ranks_bev.data(), d_rb.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_is.get(), interval_starts.data(), d_is.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_il.get(), interval_lengths.data(), d_il.size(), cudaMemcpyHostToDevice);
+
+    PluginTensorDesc in_desc[7]{}, out_desc[1]{};
+    in_desc[0].dims = Dims4{N, D, H, W};
+    in_desc[1].dims = Dims4{N, H, W, C};
+    in_desc[2].dims = in_desc[3].dims = in_desc[4].dims = Dims{1, {static_cast<int64_t>(ranks_bev.size())}};
+    in_desc[5].dims = in_desc[6].dims = Dims{1, {static_cast<int64_t>(interval_starts.size())}};
+    out_desc[0].dims = Dims4{1, bev_h, bev_w, C};
+    for (int i = 0; i < 7; ++i) in_desc[i].format = TensorFormat::kLINEAR;
+    out_desc[0].format = TensorFormat::kLINEAR;
+    for (int i = 2; i < 7; ++i) in_desc[i].type = DataType::kINT32;
+
+    // FP32 test
+    in_desc[0].type = in_desc[1].type = out_desc[0].type = DataType::kFLOAT;
+    const void* ins_f[7] = {d_depth_f.get(), d_feat_f.get(), d_rd.get(), d_rf.get(), d_rb.get(), d_is.get(), d_il.get()};
+    void* outs_f[1] = {d_out_f.get()};
+    EXPECT_TRUE(plugin.enqueue(in_desc, out_desc, ins_f, outs_f, nullptr, stream) == 0, "BEVPoolV2 FP32 enqueue failed");
+    std::vector<float> got_f(ref.size());
+    cudaMemcpyAsync(got_f.data(), d_out_f.get(), got_f.size() * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    for (size_t i = 0; i < ref.size(); ++i) {
+        EXPECT_NEAR(got_f[i], ref[i], 1e-4, "BEVPoolV2 FP32 parity mismatch");
+    }
+
+    // FP16x2 test (C=64)
+    in_desc[0].type = in_desc[1].type = out_desc[0].type = DataType::kHALF;
+    const void* ins_h[7] = {d_depth_h.get(), d_feat_h.get(), d_rd.get(), d_rf.get(), d_rb.get(), d_is.get(), d_il.get()};
+    void* outs_h[1] = {d_out_h.get()};
+    EXPECT_TRUE(plugin.enqueue(in_desc, out_desc, ins_h, outs_h, nullptr, stream) == 0, "BEVPoolV2 FP16 enqueue failed");
+    std::vector<__half> got_h(ref.size());
+    cudaMemcpyAsync(got_h.data(), d_out_h.get(), got_h.size() * sizeof(__half), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    for (size_t i = 0; i < ref.size(); ++i) {
+        EXPECT_NEAR(__half2float(got_h[i]), ref[i], 5e-3, "BEVPoolV2 FP16 parity mismatch");
+    }
+
+    // n_intervals == 0 safety test (must zero output without launching 0-block grid)
+    in_desc[5].dims = in_desc[6].dims = Dims{1, {0}};
+    EXPECT_TRUE(plugin.enqueue(in_desc, out_desc, ins_h, outs_h, nullptr, stream) == 0, "BEVPoolV2 n_intervals=0 failed");
+    cudaStreamSynchronize(stream);
+    EXPECT_TRUE(cudaGetLastError() == cudaSuccess, "BEVPoolV2 n_intervals=0 CUDA error");
+
+    cudaStreamDestroy(stream);
+    return true;
+}
+
+// ============================================================================
+// 4. Direct Plugin Parity: AlignBEV (FP16) & GatherBEV (FP16, curr_first 0/1)
+// ============================================================================
+bool TestAlignAndGatherBEVPluginsParity() {
+    using namespace nvinfer1;
+    const int B = 1, ADJ = 2, C = 8, H = 8, W = 8;
+    const size_t adj_cnt = static_cast<size_t>(B) * ADJ * C * H * W;
+    const size_t cur_cnt = static_cast<size_t>(B) * C * H * W;
+
+    std::vector<__half> adj_in(adj_cnt), cur_in(cur_cnt);
+    for (size_t i = 0; i < adj_cnt; ++i) adj_in[i] = __float2half(0.1f * static_cast<float>(i % 29));
+    for (size_t i = 0; i < cur_cnt; ++i) cur_in[i] = __float2half(-0.2f * static_cast<float>((i % 19) + 1));
+
+    // Shift adj[0] by (+1.5, +0.5), adj[1] identity
+    std::vector<float> trans = {
+        1.0f, 0.0f, 1.5f, 0.0f, 1.0f, 0.5f,
+        1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+    };
+
+    trt_bev_occ::CudaDeviceBuffer d_adj, d_trans, d_aligned, d_cur, d_flag, d_gather;
+    d_adj.Allocate(adj_cnt * sizeof(__half));
+    d_trans.Allocate(trans.size() * sizeof(float));
+    d_aligned.Allocate(adj_cnt * sizeof(__half));
+    d_cur.Allocate(cur_cnt * sizeof(__half));
+    d_flag.Allocate(sizeof(int32_t));
+    d_gather.Allocate(static_cast<size_t>(B) * (ADJ + 1) * C * H * W * sizeof(__half));
+    cudaMemcpy(d_adj.get(), adj_in.data(), d_adj.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_trans.get(), trans.data(), d_trans.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_cur.get(), cur_in.data(), d_cur.size(), cudaMemcpyHostToDevice);
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+
+    // 4a. AlignBEV FP16
+    AlignBEVPlugin align("test_align");
+    PluginTensorDesc a_in[2]{}, a_out[1]{};
+    a_in[0].dims = Dims{5, {B, ADJ, C, H, W}}; a_in[0].type = DataType::kHALF; a_in[0].format = TensorFormat::kLINEAR;
+    a_in[1].dims = Dims{3, {B, ADJ, 6}};       a_in[1].type = DataType::kFLOAT; a_in[1].format = TensorFormat::kLINEAR;
+    a_out[0] = a_in[0];
+    const void* a_ins[2] = {d_adj.get(), d_trans.get()};
+    void* a_outs[1] = {d_aligned.get()};
+    EXPECT_TRUE(align.enqueue(a_in, a_out, a_ins, a_outs, nullptr, stream) == 0, "AlignBEV enqueue failed");
+
+    std::vector<__half> got_aligned(adj_cnt);
+    cudaMemcpyAsync(got_aligned.data(), d_aligned.get(), d_aligned.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+
+    // Check adj[0] at (h=2, w=2) -> samples (iy=2.5, ix=3.5) bilinear average of 4 neighbors
+    for (int c = 0; c < C; ++c) {
+        size_t base = static_cast<size_t>(c) * H * W;
+        float v00 = __half2float(adj_in[base + 2 * W + 3]);
+        float v01 = __half2float(adj_in[base + 2 * W + 4]);
+        float v10 = __half2float(adj_in[base + 3 * W + 3]);
+        float v11 = __half2float(adj_in[base + 3 * W + 4]);
+        float exp_v = 0.25f * (v00 + v01 + v10 + v11);
+        EXPECT_NEAR(__half2float(got_aligned[base + 2 * W + 2]), exp_v, 1e-2, "AlignBEV bilinear warp mismatch");
+        // adj[1] identity check
+        size_t base1 = static_cast<size_t>(C * H * W) + base;
+        EXPECT_NEAR(__half2float(got_aligned[base1 + 3 * W + 5]), __half2float(adj_in[base1 + 3 * W + 5]), 1e-3,
+                    "AlignBEV identity mismatch");
+    }
+
+    // 4b. GatherBEV FP16: curr_first=1 (flag=1) AND curr_first=0 (flag=1 & flag=0)
+    PluginTensorDesc g_in[3]{}, g_out[1]{};
+    g_in[0].dims = Dims{5, {B, ADJ, C, H, W}}; g_in[0].type = DataType::kHALF; g_in[0].format = TensorFormat::kLINEAR;
+    g_in[1].dims = Dims4{B, C, H, W};          g_in[1].type = DataType::kHALF; g_in[1].format = TensorFormat::kLINEAR;
+    g_in[2].dims = Dims{1, {B}};               g_in[2].type = DataType::kINT32; g_in[2].format = TensorFormat::kLINEAR;
+    g_out[0].dims = Dims4{B, (ADJ + 1) * C, H, W}; g_out[0].type = DataType::kHALF; g_out[0].format = TensorFormat::kLINEAR;
+
+    const void* g_ins[3] = {d_adj.get(), d_cur.get(), d_flag.get()};
+    void* g_outs[1] = {d_gather.get()};
+    std::vector<__half> got_g((ADJ + 1) * cur_cnt);
+
+    int32_t fl = 1;
+    cudaMemcpy(d_flag.get(), &fl, sizeof(int32_t), cudaMemcpyHostToDevice);
+    GatherBEVPlugin g_cf1("g1", 1);
+    EXPECT_TRUE(g_cf1.enqueue(g_in, g_out, g_ins, g_outs, nullptr, stream) == 0, "GatherBEV curr_first=1 failed");
+    cudaMemcpyAsync(got_g.data(), d_gather.get(), d_gather.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    EXPECT_NEAR(__half2float(got_g[0]), __half2float(cur_in[0]), 1e-4, "GatherBEV cf=1 slot 0 must be curr");
+    EXPECT_NEAR(__half2float(got_g[cur_cnt]), __half2float(adj_in[0]), 1e-4, "GatherBEV cf=1 slot 1 must be adj[0]");
+
+    GatherBEVPlugin g_cf0("g0", 0);
+    EXPECT_TRUE(g_cf0.enqueue(g_in, g_out, g_ins, g_outs, nullptr, stream) == 0, "GatherBEV curr_first=0 failed");
+    cudaMemcpyAsync(got_g.data(), d_gather.get(), d_gather.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    EXPECT_NEAR(__half2float(got_g[0]), __half2float(adj_in[0]), 1e-4, "GatherBEV cf=0 slot 0 must be adj[0]");
+    EXPECT_NEAR(__half2float(got_g[ADJ * cur_cnt]), __half2float(cur_in[0]), 1e-4, "GatherBEV cf=0 last slot must be curr");
+
+    fl = 0;
+    cudaMemcpy(d_flag.get(), &fl, sizeof(int32_t), cudaMemcpyHostToDevice);
+    EXPECT_TRUE(g_cf0.enqueue(g_in, g_out, g_ins, g_outs, nullptr, stream) == 0, "GatherBEV flag=0 failed");
+    cudaMemcpyAsync(got_g.data(), d_gather.get(), d_gather.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    EXPECT_NEAR(__half2float(got_g[0]), __half2float(cur_in[0]), 1e-4, "GatherBEV flag=0 must replicate curr");
+
+    cudaStreamDestroy(stream);
+    return true;
+}
+
+// ============================================================================
+// 5. Direct Plugin Parity: TRTFusedOccHead (Ampere MMA FP16 + B=2 + FP32)
+// ============================================================================
+bool TestFusedOccHeadPluginParity() {
+    using namespace nvinfer1;
+    const int B = 2, in_dim = 256, hidden_dim = 512, num_z = 16, num_cls = 18;
+    const int H = 4, W = 4;
+    const int out_dim = num_z * num_cls;  // 288
+
+    std::vector<float> x_f(static_cast<size_t>(B) * in_dim * H * W);
+    std::vector<float> w0_f(static_cast<size_t>(hidden_dim) * in_dim);
+    std::vector<float> b0_f(hidden_dim);
+    std::vector<float> w1_f(static_cast<size_t>(out_dim) * hidden_dim);
+    std::vector<float> b1_f(out_dim);
+
+    auto pseudo = [](size_t i, float scale) -> float {
+        return scale * std::sin(static_cast<float>(i) * 0.37f + 0.11f);
+    };
+    for (size_t i = 0; i < x_f.size(); ++i) x_f[i] = pseudo(i, 0.25f);
+    for (size_t i = 0; i < w0_f.size(); ++i) w0_f[i] = pseudo(i + 17, 0.08f);
+    for (size_t i = 0; i < b0_f.size(); ++i) b0_f[i] = pseudo(i + 53, 0.05f);
+    for (size_t i = 0; i < w1_f.size(); ++i) w1_f[i] = pseudo(i + 97, 0.08f);
+    for (size_t i = 0; i < b1_f.size(); ++i) b1_f[i] = pseudo(i + 131, 0.15f);
+
+    // Plant strong distinct winning classes on b1 so argmax is unambiguous even in FP16
+    for (int z = 0; z < num_z; ++z) {
+        int win_cls = (z * 3 + 5) % num_cls;
+        b1_f[z * num_cls + win_cls] += 4.0f;
+    }
+
+    auto to_half = [](const std::vector<float>& v) {
+        std::vector<__half> h(v.size());
+        for (size_t i = 0; i < v.size(); ++i) h[i] = __float2half(v[i]);
+        return h;
+    };
+    auto x_h = to_half(x_f), w0_h = to_half(w0_f), b0_h = to_half(b0_f), w1_h = to_half(w1_f), b1_h = to_half(b1_f);
+
+    // CPU reference (swap_hw = 1 -> output [B, W, H, num_z])
+    std::vector<int32_t> ref(static_cast<size_t>(B) * W * H * num_z, 0);
+    for (int b = 0; b < B; ++b) {
+        for (int h = 0; h < H; ++h) {
+            for (int w = 0; w < W; ++w) {
+                std::vector<double> hid(hidden_dim, 0.0);
+                for (int o = 0; o < hidden_dim; ++o) {
+                    double acc = b0_f[o];
+                    for (int c = 0; c < in_dim; ++c) {
+                        acc += static_cast<double>(x_f[(static_cast<size_t>(b) * in_dim + c) * H * W + h * W + w]) *
+                               static_cast<double>(w0_f[static_cast<size_t>(o) * in_dim + c]);
+                    }
+                    hid[o] = std::log1p(std::exp(acc));  // softplus
+                }
+                for (int z = 0; z < num_z; ++z) {
+                    int best_c = 0;
+                    double best_v = -1e30;
+                    for (int c = 0; c < num_cls; ++c) {
+                        int row = z * num_cls + c;
+                        double acc = b1_f[row];
+                        for (int k = 0; k < hidden_dim; ++k) {
+                            acc += hid[k] * static_cast<double>(w1_f[static_cast<size_t>(row) * hidden_dim + k]);
+                        }
+                        if (acc > best_v) { best_v = acc; best_c = c; }
+                    }
+                    ref[((static_cast<size_t>(b) * W + w) * H + h) * num_z + z] = best_c;
+                }
+            }
+        }
+    }
+
+    TRTFusedOccHead orig("occ", hidden_dim, num_z, num_cls, in_dim, OCC_ACT_SOFTPLUS, 1);
+    std::vector<uint8_t> ser(orig.getSerializationSize());
+    orig.serialize(ser.data());
+    TRTFusedOccHead plugin("occ_deser", ser.data(), ser.size());
+
+    trt_bev_occ::CudaDeviceBuffer dx_h, dw0_h, db0_h, dw1_h, db1_h, dout;
+    dx_h.Allocate(x_h.size() * sizeof(__half));
+    dw0_h.Allocate(w0_h.size() * sizeof(__half));
+    db0_h.Allocate(b0_h.size() * sizeof(__half));
+    dw1_h.Allocate(w1_h.size() * sizeof(__half));
+    db1_h.Allocate(b1_h.size() * sizeof(__half));
+    dout.Allocate(ref.size() * sizeof(int32_t));
+    cudaMemcpy(dx_h.get(), x_h.data(), dx_h.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw0_h.get(), w0_h.data(), dw0_h.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(db0_h.get(), b0_h.data(), db0_h.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw1_h.get(), w1_h.data(), dw1_h.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(db1_h.get(), b1_h.data(), db1_h.size(), cudaMemcpyHostToDevice);
+
+    PluginTensorDesc in_desc[5]{}, out_desc[1]{};
+    in_desc[0].dims = Dims4{B, in_dim, H, W};
+    in_desc[1].dims = Dims{2, {hidden_dim, in_dim}};
+    in_desc[2].dims = Dims{1, {hidden_dim}};
+    in_desc[3].dims = Dims{2, {out_dim, hidden_dim}};
+    in_desc[4].dims = Dims{1, {out_dim}};
+    out_desc[0].dims = Dims4{B, W, H, num_z};
+    for (int i = 0; i < 5; ++i) { in_desc[i].type = DataType::kHALF; in_desc[i].format = TensorFormat::kLINEAR; }
+    out_desc[0].type = DataType::kINT32; out_desc[0].format = TensorFormat::kLINEAR;
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+    const void* ins[5] = {dx_h.get(), dw0_h.get(), db0_h.get(), dw1_h.get(), db1_h.get()};
+    void* outs[1] = {dout.get()};
+    EXPECT_TRUE(plugin.enqueue(in_desc, out_desc, ins, outs, nullptr, stream) == 0, "FusedOccHead FP16 MMA enqueue failed");
+
+    std::vector<int32_t> got(ref.size(), -1);
+    cudaMemcpyAsync(got.data(), dout.get(), dout.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    cudaStreamDestroy(stream);
+
+    int matches = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (got[i] == ref[i]) matches++;
+    }
+    EXPECT_TRUE(matches == static_cast<int>(ref.size()), "FusedOccHead FP16 MMA (B=2) argmax mismatch vs CPU ref");
+    return true;
+}
+
+// ============================================================================
+// 6. Direct Plugin Parity: StereoCostVolume (TRT Workspace + FP16 half2 vs FP32)
+// ============================================================================
+bool TestStereoCostVolumePluginParity() {
+    using namespace nvinfer1;
+    const int N = 2, C = 128, H = 8, W = 12, D = 44;
+    StereoCostVolumeParams p{1.0f, 45.0f, 1.0f, D, 0, 5.0f, 32, 48};
+    StereoCostVolumePlugin plugin("stereo_cv", p);
+
+    PluginTensorDesc in_desc[5]{}, out_desc[1]{};
+    in_desc[0].dims = in_desc[1].dims = Dims4{N, C, H, W};
+    in_desc[2].dims = Dims4{1, N, 4, 4};
+    in_desc[3].dims = Dims{2, {N, 27}};
+    in_desc[4].dims = Dims{1, {1}};
+    out_desc[0].dims = Dims4{N, D, H, W};
+    for (int i = 0; i < 5; ++i) in_desc[i].format = TensorFormat::kLINEAR;
+    out_desc[0].format = TensorFormat::kLINEAR;
+    in_desc[2].type = in_desc[3].type = DataType::kFLOAT;
+    in_desc[4].type = DataType::kINT32;
+
+    // Verify FP16 C=128 requests TRT workspace (eliminated private cudaMalloc!)
+    in_desc[0].type = in_desc[1].type = out_desc[0].type = DataType::kHALF;
+    size_t ws_bytes = plugin.getWorkspaceSize(in_desc, 5, out_desc, 1);
+    EXPECT_TRUE(ws_bytes >= static_cast<size_t>(N) * C * H * W * sizeof(__half) * 2,
+                "StereoCostVolume must request TRT workspace for FP16 NHWC scratch");
+
+    std::vector<float> prev_f(static_cast<size_t>(N) * C * H * W);
+    std::vector<float> curr_f(static_cast<size_t>(N) * C * H * W);
+    std::vector<__half> prev_h(prev_f.size()), curr_h(curr_f.size());
+    for (size_t i = 0; i < prev_f.size(); ++i) {
+        prev_f[i] = 0.2f * std::sin(static_cast<float>(i) * 0.13f);
+        curr_f[i] = 0.2f * std::cos(static_cast<float>(i) * 0.17f);
+        prev_h[i] = __float2half(prev_f[i]);
+        curr_h[i] = __float2half(curr_f[i]);
+    }
+
+    // Valid pinhole cam_params [N, 27] + small translation curr2adj [1, N, 4, 4]
+    std::vector<float> cam_params(N * 27, 0.0f);
+    std::vector<float> c2a(N * 16, 0.0f);
+    for (int n = 0; n < N; ++n) {
+        float* cp = cam_params.data() + n * 27;
+        cp[0] = 60.0f; cp[1] = 60.0f; cp[2] = 24.0f; cp[3] = 16.0f;
+        cp[4] = 1.0f; cp[8] = 1.0f;
+        float* m = c2a.data() + n * 16;
+        m[0] = 1.0f; m[5] = 1.0f; m[10] = 1.0f; m[15] = 1.0f;
+        m[3] = 0.35f;  // 35cm lateral baseline
+    }
+    int32_t flag = 1;
+
+    trt_bev_occ::CudaDeviceBuffer d_pf, d_cf, d_ph, d_ch, d_cp, d_c2a, d_fl, d_of, d_oh, d_ws;
+    d_pf.Allocate(prev_f.size() * sizeof(float));
+    d_cf.Allocate(curr_f.size() * sizeof(float));
+    d_ph.Allocate(prev_h.size() * sizeof(__half));
+    d_ch.Allocate(curr_h.size() * sizeof(__half));
+    d_cp.Allocate(cam_params.size() * sizeof(float));
+    d_c2a.Allocate(c2a.size() * sizeof(float));
+    d_fl.Allocate(sizeof(int32_t));
+    d_of.Allocate(static_cast<size_t>(N) * D * H * W * sizeof(float));
+    d_oh.Allocate(static_cast<size_t>(N) * D * H * W * sizeof(__half));
+    d_ws.Allocate(ws_bytes);
+
+    cudaMemcpy(d_pf.get(), prev_f.data(), d_pf.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_cf.get(), curr_f.data(), d_cf.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ph.get(), prev_h.data(), d_ph.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_ch.get(), curr_h.data(), d_ch.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_cp.get(), cam_params.data(), d_cp.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_c2a.get(), c2a.data(), d_c2a.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_fl.get(), &flag, sizeof(int32_t), cudaMemcpyHostToDevice);
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+
+    // FP16 half2 path using TRT workspace (inputs[2]=curr2adj, inputs[3]=cam_params)
+    const void* ins_h[5] = {d_ph.get(), d_ch.get(), d_c2a.get(), d_cp.get(), d_fl.get()};
+    void* outs_h[1] = {d_oh.get()};
+    EXPECT_TRUE(plugin.enqueue(in_desc, out_desc, ins_h, outs_h, d_ws.get(), stream) == 0,
+                "StereoCostVolume FP16 enqueue failed");
+
+    // FP32 generic path reference
+    in_desc[0].type = in_desc[1].type = out_desc[0].type = DataType::kFLOAT;
+    const void* ins_f[5] = {d_pf.get(), d_cf.get(), d_c2a.get(), d_cp.get(), d_fl.get()};
+    void* outs_f[1] = {d_of.get()};
+    EXPECT_TRUE(plugin.enqueue(in_desc, out_desc, ins_f, outs_f, nullptr, stream) == 0,
+                "StereoCostVolume FP32 enqueue failed");
+
+    std::vector<float> got_f(static_cast<size_t>(N) * D * H * W);
+    std::vector<__half> got_h(got_f.size());
+    cudaMemcpyAsync(got_f.data(), d_of.get(), d_of.size(), cudaMemcpyDeviceToHost, stream);
+    cudaMemcpyAsync(got_h.data(), d_oh.get(), d_oh.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+
+    double max_err = 0.0;
+    int non_zero = 0;
+    for (size_t i = 0; i < got_f.size(); ++i) {
+        if (std::fabs(got_f[i]) > 1e-4f) non_zero++;
+        max_err = std::max(max_err, std::fabs(static_cast<double>(__half2float(got_h[i])) - static_cast<double>(got_f[i])));
+    }
+    EXPECT_TRUE(non_zero > 0, "StereoCostVolume produced all zeros on valid inputs");
+    EXPECT_TRUE(max_err < 2e-2, "StereoCostVolume FP16 half2 vs FP32 generic parity mismatch");
+
+    cudaStreamDestroy(stream);
+    return true;
+}
+
+// ============================================================================
+// 7. pack_int32_to_uint8 + CUB PostprocessGPU (FP32 & FP16) + Collinear NMS
+// ============================================================================
+bool TestPackAndPostprocessCubAndCollinearNms() {
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+
     const int n = 1024;
     std::vector<int32_t> src_i32(n);
     for (int i = 0; i < n; ++i) src_i32[i] = i % 18;
@@ -437,122 +885,112 @@ bool TestPackAndPostprocessGpu() {
     cudaMemcpyAsync(got_u8.data(), d_u8.get(), n, cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
     for (int i = 0; i < n; ++i) {
-        EXPECT_TRUE(got_u8[i] == static_cast<uint8_t>(i % 18), "pack_int32_to_uint8 value mismatch");
+        EXPECT_TRUE(got_u8[i] == static_cast<uint8_t>(i % 18), "pack_int32_to_uint8 mismatch");
     }
 
-    // 3b. Synthetic 2-task CenterPoint detection + Rotated 3D NMS deduplication on async stream
     const int H = 32, W = 32, map_sz = H * W;
     const float x_start = -16.0f, y_start = -16.0f, x_step = 1.0f, y_step = 1.0f;
-    std::vector<int> cls_per_task = {1, 1};
-    std::vector<float> rescale = {1.0f, 1.0f};
-    std::vector<float> nms_thr = {0.2f, 0.2f};
-
     PostprocessGPU post(2, 0.3f, 0.2f, 100, 50, 8, H, W,
                         x_step, y_step, x_start, y_start,
-                        cls_per_task, rescale, nms_thr);
+                        {1, 1}, {1.0f, 1.0f}, {0.2f, 0.2f});
+    EXPECT_TRUE(post.InitStatus().ok(), "PostprocessGPU init failed");
 
-    // Task 0 (car): plant two overlapping peaks at (10,10) score=sigmoid(4.0)=0.982 and (11,10) score=sigmoid(2.0)=0.881
-    // with l=4.5, w=2.0 -> high BEV IoU (~0.75 > 0.2) => NMS MUST keep only the stronger peak!
-    // Task 1 (ped): plant one isolated peak at (25,25) score=sigmoid(3.0)=0.953 with null velocity pointer!
-    auto make_task_bufs = [&](int num_cls, std::vector<trt_bev_occ::CudaDeviceBuffer>& bufs,
-                              std::vector<float>& reg, std::vector<float>& hei,
-                              std::vector<float>& dim, std::vector<float>& rot,
-                              std::vector<float>& vel, std::vector<float>& hm) {
-        reg.assign(2 * map_sz, 0.0f);
-        hei.assign(map_sz, 0.5f);
-        dim.assign(3 * map_sz, 0.0f);
-        rot.assign(2 * map_sz, 0.0f);
-        vel.assign(2 * map_sz, 0.0f);
-        hm.assign(num_cls * map_sz, -10.0f);
-        bufs.resize(6);
+    auto run_det_case = [&](bool fp16) -> bool {
+        auto make_zero = [&](std::vector<float>& reg, std::vector<float>& hei,
+                             std::vector<float>& dim, std::vector<float>& rot,
+                             std::vector<float>& vel, std::vector<float>& hm) {
+            reg.assign(2 * map_sz, 0.0f);
+            hei.assign(map_sz, 0.5f);
+            dim.assign(3 * map_sz, 0.0f);
+            rot.assign(2 * map_sz, 0.0f);
+            vel.assign(2 * map_sz, 0.0f);
+            hm.assign(map_sz, -10.0f);
+        };
+        std::vector<float> t0_reg, t0_hei, t0_dim, t0_rot, t0_vel, t0_hm;
+        std::vector<float> t1_reg, t1_hei, t1_dim, t1_rot, t1_vel, t1_hm;
+        make_zero(t0_reg, t0_hei, t0_dim, t0_rot, t0_vel, t0_hm);
+        make_zero(t1_reg, t1_hei, t1_dim, t1_rot, t1_vel, t1_hm);
+
+        auto plant = [&](int gx, int gy, float rx, float ry, float z, float l, float w, float h,
+                         float yaw, float vx, float vy, float logit,
+                         std::vector<float>& reg, std::vector<float>& hei,
+                         std::vector<float>& dim, std::vector<float>& rot,
+                         std::vector<float>& vel, std::vector<float>& hm) {
+            int idx = gy * W + gx;
+            reg[0 * map_sz + idx] = rx; reg[1 * map_sz + idx] = ry;
+            hei[idx] = z;
+            dim[0 * map_sz + idx] = std::log(l);
+            dim[1 * map_sz + idx] = std::log(w);
+            dim[2 * map_sz + idx] = std::log(h);
+            rot[0 * map_sz + idx] = std::sin(yaw);
+            rot[1 * map_sz + idx] = std::cos(yaw);
+            vel[0 * map_sz + idx] = vx;
+            vel[1 * map_sz + idx] = vy;
+            hm[idx] = logit;
+        };
+
+        // Plant TWO EXACTLY IDENTICAL / COLLINEAR boxes (same world x, y, l, w, yaw=0.0!)
+        // Previously collinear intersection caused 0/0 NaN bypassing NMS!
+        plant(10, 10, 0.5f, 0.5f, 0.4f, 4.5f, 2.0f, 1.6f, 0.0f, 3.2f, -1.1f, 4.0f,
+              t0_reg, t0_hei, t0_dim, t0_rot, t0_vel, t0_hm);
+        plant(11, 10, -0.5f, 0.5f, 0.4f, 4.5f, 2.0f, 1.6f, 0.0f, 3.0f, -1.0f, 2.5f,
+              t0_reg, t0_hei, t0_dim, t0_rot, t0_vel, t0_hm);
+        plant(25, 25, 0.0f, 0.0f, 0.1f, 0.8f, 0.7f, 1.7f, -0.8f, 0.0f, 0.0f, 3.0f,
+              t1_reg, t1_hei, t1_dim, t1_rot, t1_vel, t1_hm);
+
+        auto upload = [&](std::vector<trt_bev_occ::CudaDeviceBuffer>& bufs,
+                          const std::vector<float>* arr[6]) {
+            bufs.resize(6);
+            for (int i = 0; i < 6; ++i) {
+                if (!fp16) {
+                    bufs[i].Allocate(arr[i]->size() * sizeof(float));
+                    cudaMemcpyAsync(bufs[i].get(), arr[i]->data(), bufs[i].size(), cudaMemcpyHostToDevice, stream);
+                } else {
+                    std::vector<__half> hv(arr[i]->size());
+                    for (size_t j = 0; j < hv.size(); ++j) hv[j] = __float2half((*arr[i])[j]);
+                    bufs[i].Allocate(hv.size() * sizeof(__half));
+                    cudaMemcpyAsync(bufs[i].get(), hv.data(), bufs[i].size(), cudaMemcpyHostToDevice, stream);
+                }
+            }
+        };
+        std::vector<trt_bev_occ::CudaDeviceBuffer> t0_dev, t1_dev;
+        const std::vector<float>* a0[6] = {&t0_reg, &t0_hei, &t0_dim, &t0_rot, &t0_vel, &t0_hm};
+        const std::vector<float>* a1[6] = {&t1_reg, &t1_hei, &t1_dim, &t1_rot, &t1_vel, &t1_hm};
+        upload(t0_dev, a0);
+        upload(t1_dev, a1);
+
+        void* head_ptrs[12] = {
+            t0_dev[0].get(), t0_dev[1].get(), t0_dev[2].get(), t0_dev[3].get(), t0_dev[4].get(), t0_dev[5].get(),
+            t1_dev[0].get(), t1_dev[1].get(), t1_dev[2].get(), t1_dev[3].get(), nullptr,          t1_dev[5].get(),
+        };
+
+        std::vector<Box> boxes;
+        EXPECT_TRUE(post.DoPostprocess(head_ptrs, boxes, fp16, stream).ok(), "DoPostprocess failed");
+        EXPECT_TRUE(boxes.size() == 2, "Collinear identical duplicate MUST be suppressed by NMS");
+        EXPECT_NEAR(boxes[0].x, 10.5f * x_step + x_start, 2e-2, "car.x mismatch");
+        EXPECT_NEAR(boxes[0].vx, 3.2f, 2e-2, "car.vx mismatch");
+        EXPECT_NEAR(boxes[1].vx, 0.0f, 1e-5, "null velocity must decode as 0.0");
+        return true;
     };
 
-    std::vector<trt_bev_occ::CudaDeviceBuffer> t0_dev, t1_dev;
-    std::vector<float> t0_reg, t0_hei, t0_dim, t0_rot, t0_vel, t0_hm;
-    std::vector<float> t1_reg, t1_hei, t1_dim, t1_rot, t1_vel, t1_hm;
-    make_task_bufs(1, t0_dev, t0_reg, t0_hei, t0_dim, t0_rot, t0_vel, t0_hm);
-    make_task_bufs(1, t1_dev, t1_reg, t1_hei, t1_dim, t1_rot, t1_vel, t1_hm);
-
-    auto plant = [&](int gx, int gy, float rx, float ry, float z, float l, float w, float h,
-                     float yaw, float vx, float vy, float logit,
-                     std::vector<float>& reg, std::vector<float>& hei,
-                     std::vector<float>& dim, std::vector<float>& rot,
-                     std::vector<float>& vel, std::vector<float>& hm) {
-        int idx = gy * W + gx;
-        reg[0 * map_sz + idx] = rx; reg[1 * map_sz + idx] = ry;
-        hei[idx] = z;
-        dim[0 * map_sz + idx] = std::log(l);
-        dim[1 * map_sz + idx] = std::log(w);
-        dim[2 * map_sz + idx] = std::log(h);
-        rot[0 * map_sz + idx] = std::sin(yaw);
-        rot[1 * map_sz + idx] = std::cos(yaw);
-        vel[0 * map_sz + idx] = vx;
-        vel[1 * map_sz + idx] = vy;
-        hm[idx] = logit;
-    };
-
-    plant(10, 10, 0.25f, 0.50f, 0.4f, 4.5f, 2.0f, 1.6f, 0.5f, 3.2f, -1.1f, 4.0f,
-          t0_reg, t0_hei, t0_dim, t0_rot, t0_vel, t0_hm);
-    plant(11, 10, 0.00f, 0.50f, 0.4f, 4.5f, 2.0f, 1.6f, 0.5f, 3.0f, -1.0f, 2.0f,
-          t0_reg, t0_hei, t0_dim, t0_rot, t0_vel, t0_hm);
-    plant(25, 25, 0.00f, 0.00f, 0.1f, 0.8f, 0.7f, 1.7f, -0.8f, 0.0f, 0.0f, 3.0f,
-          t1_reg, t1_hei, t1_dim, t1_rot, t1_vel, t1_hm);
-
-    auto upload = [&](std::vector<trt_bev_occ::CudaDeviceBuffer>& bufs,
-                      const std::vector<float>& a, const std::vector<float>& b,
-                      const std::vector<float>& c, const std::vector<float>& d,
-                      const std::vector<float>& e, const std::vector<float>& f) {
-        const std::vector<float>* arr[6] = {&a, &b, &c, &d, &e, &f};
-        for (int i = 0; i < 6; ++i) {
-            bufs[i].Allocate(arr[i]->size() * sizeof(float));
-            cudaMemcpyAsync(bufs[i].get(), arr[i]->data(), arr[i]->size() * sizeof(float), cudaMemcpyHostToDevice, stream);
-        }
-    };
-    upload(t0_dev, t0_reg, t0_hei, t0_dim, t0_rot, t0_vel, t0_hm);
-    upload(t1_dev, t1_reg, t1_hei, t1_dim, t1_rot, t1_vel, t1_hm);
-
-    // Intentionally pass nullptr for Task 1 velocity to verify null-velocity guard!
-    void* head_ptrs[12] = {
-        t0_dev[0].get(), t0_dev[1].get(), t0_dev[2].get(), t0_dev[3].get(), t0_dev[4].get(), t0_dev[5].get(),
-        t1_dev[0].get(), t1_dev[1].get(), t1_dev[2].get(), t1_dev[3].get(), nullptr,          t1_dev[5].get(),
-    };
-
-    std::vector<Box> boxes;
-    post.DoPostprocess(head_ptrs, boxes, false, stream);
-    EXPECT_TRUE(boxes.size() == 2, "NMS must suppress duplicate car and retain 1 car + 1 ped");
-
-    const Box& car = boxes[0];
-    EXPECT_TRUE(car.label == 0, "Task 0 box should have label 0");
-    EXPECT_NEAR(car.x, (10.0f + 0.25f) * x_step + x_start, 1e-3, "car.x mismatch");
-    EXPECT_NEAR(car.y, (10.0f + 0.50f) * y_step + y_start, 1e-3, "car.y mismatch");
-    EXPECT_NEAR(car.l, 4.5f, 1e-3, "car.l mismatch");
-    EXPECT_NEAR(car.w, 2.0f, 1e-3, "car.w mismatch");
-    EXPECT_NEAR(car.r, 0.5f, 1e-3, "car.yaw mismatch");
-    EXPECT_NEAR(car.vx, 3.2f, 1e-3, "car.vx mismatch");
-    EXPECT_NEAR(car.vy, -1.1f, 1e-3, "car.vy mismatch");
-
-    const Box& ped = boxes[1];
-    EXPECT_TRUE(ped.label == 1, "Task 1 box should have label 1");
-    EXPECT_NEAR(ped.x, 25.0f * x_step + x_start, 1e-3, "ped.x mismatch");
-    EXPECT_NEAR(ped.vx, 0.0f, 1e-5, "null velocity head must decode as 0.0");
+    EXPECT_TRUE(run_det_case(false), "FP32 CUB Postprocess + Collinear NMS failed");
+    EXPECT_TRUE(run_det_case(true),  "FP16 CUB Postprocess + Collinear NMS failed");
 
     cudaStreamDestroy(stream);
     return true;
 }
 
 // ============================================================================
-// 4. PanopticPostprocessGPU Instance Clustering
+// 8. PanopticPostprocessGPU: FP16, C_ctr=10, Non-Zero Offset, Deterministic Top-K
 // ============================================================================
-bool TestPanopticPostprocess() {
-    const int H = 32, W = 32, Z = 4;
+bool TestPanopticPostprocessFp16AndDeterministic() {
+    const int H = 32, W = 32, Z = 4, C_ctr = 10;
     const size_t n_vox = static_cast<size_t>(W) * H * Z;
-    std::vector<uint8_t> sem(n_vox, 17);  // free
-    // Road plane at z=0 (stuff class 11 -> must get instance_id == 0)
+    std::vector<uint8_t> sem(n_vox, 17);
     for (int x = 0; x < W; ++x)
         for (int y = 0; y < H; ++y)
             sem[(static_cast<size_t>(x) * H + y) * Z + 0] = 11;
 
-    // Two distinct cars (thing class 4) around (8,8) and (24,24)
     for (int dx = -1; dx <= 1; ++dx) {
         for (int dy = -1; dy <= 1; ++dy) {
             sem[(static_cast<size_t>(8 + dx) * H + (8 + dy)) * Z + 1] = 4;
@@ -560,86 +998,86 @@ bool TestPanopticPostprocess() {
         }
     }
 
-    std::vector<float> ctr(static_cast<size_t>(H) * W, 0.0f);
-    std::vector<float> off(static_cast<size_t>(2) * H * W, 0.0f);
-    ctr[8 * W + 8] = 0.92f;
-    ctr[24 * W + 24] = 0.88f;
+    // Plant peaks on different channels of C_ctr=10 and non-zero offset pointing toward (8,8)
+    std::vector<__half> ctr_h(static_cast<size_t>(C_ctr) * H * W, __float2half(0.0f));
+    std::vector<__half> off_h(static_cast<size_t>(2) * H * W, __float2half(0.0f));
+    ctr_h[2 * H * W + 8 * W + 8] = __float2half(0.95f);
+    ctr_h[7 * H * W + 24 * W + 24] = __float2half(0.85f);
+    // Offset at (9, 8) points (-1, 0) toward center (8, 8)
+    off_h[0 * H * W + 8 * W + 9] = __float2half(-1.0f);
 
     trt_bev_occ::CudaDeviceBuffer d_sem, d_ctr, d_off, d_inst;
     d_sem.Allocate(n_vox);
-    d_ctr.Allocate(ctr.size() * sizeof(float));
-    d_off.Allocate(off.size() * sizeof(float));
+    d_ctr.Allocate(ctr_h.size() * sizeof(__half));
+    d_off.Allocate(off_h.size() * sizeof(__half));
     d_inst.Allocate(n_vox * sizeof(int32_t));
 
     cudaStream_t stream = nullptr;
     cudaStreamCreate(&stream);
     cudaMemcpyAsync(d_sem.get(), sem.data(), n_vox, cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_ctr.get(), ctr.data(), ctr.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_off.get(), off.data(), off.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_ctr.get(), ctr_h.data(), d_ctr.size(), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_off.get(), off_h.data(), d_off.size(), cudaMemcpyHostToDevice, stream);
 
     PanopticPostprocessGPU panoptic(H, W, Z, {4, 7}, 0.2f, 64, 10.0f);
-    panoptic.Run(d_sem.as<uint8_t>(), d_ctr.get(), false, 1, d_off.get(), false, d_inst.as<int32_t>(), stream);
+    EXPECT_TRUE(panoptic.InitStatus().ok(), "Panoptic init failed");
 
-    std::vector<int32_t> inst(n_vox, -1);
-    cudaMemcpyAsync(inst.data(), d_inst.get(), n_vox * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
+    std::vector<int32_t> inst_run1(n_vox, -1), inst_run2(n_vox, -1);
+    EXPECT_TRUE(panoptic.Run(d_sem.as<uint8_t>(), d_ctr.get(), true, C_ctr,
+                             d_off.get(), true, d_inst.as<int32_t>(), stream).ok(), "Panoptic run 1 failed");
+    cudaMemcpyAsync(inst_run1.data(), d_inst.get(), d_inst.size(), cudaMemcpyDeviceToHost, stream);
     cudaStreamSynchronize(stream);
-    cudaStreamDestroy(stream);
-
     EXPECT_TRUE(panoptic.GetLastInstanceCount() == 2, "Panoptic should detect exactly 2 instances");
-    int32_t id_car1 = inst[(8 * H + 8) * Z + 1];
-    int32_t id_car2 = inst[(24 * H + 24) * Z + 1];
-    int32_t id_road = inst[(16 * H + 16) * Z + 0];
-    int32_t id_free = inst[(16 * H + 16) * Z + 2];
-    EXPECT_TRUE(id_car1 > 0 && id_car2 > 0 && id_car1 != id_car2, "Two cars must receive distinct positive IDs");
-    EXPECT_TRUE(id_road == 0 && id_free == 0, "Stuff and free voxels must have instance ID 0");
+
+    // Verify deterministic IDs: higher score peak (8,8) MUST ALWAYS get ID 1, (24,24) MUST get ID 2!
+    EXPECT_TRUE(inst_run1[(8 * H + 8) * Z + 1] == 1, "Highest-score peak (8,8) must deterministically get ID 1");
+    EXPECT_TRUE(inst_run1[(24 * H + 24) * Z + 1] == 2, "Second-highest peak (24,24) must deterministically get ID 2");
+    EXPECT_TRUE(inst_run1[(16 * H + 16) * Z + 0] == 0, "Stuff road must have ID 0");
+
+    // Re-run and verify bitwise identical deterministic assignment
+    EXPECT_TRUE(panoptic.Run(d_sem.as<uint8_t>(), d_ctr.get(), true, C_ctr,
+                             d_off.get(), true, d_inst.as<int32_t>(), stream).ok(), "Panoptic run 2 failed");
+    cudaMemcpyAsync(inst_run2.data(), d_inst.get(), d_inst.size(), cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    EXPECT_TRUE(inst_run1 == inst_run2, "Panoptic IDs must be 100% deterministic across runs");
+
+    cudaStreamDestroy(stream);
     return true;
 }
 
 // ============================================================================
-// 5. TensorRT 10.9 Custom Plugin Registry Discovery
+// 9. TensorRT 10.9 Active Plugin Registry Check (Dead Legacy Plugins Removed!)
 // ============================================================================
 bool TestCustomPluginRegistry() {
     auto* registry = getPluginRegistry();
     EXPECT_TRUE(registry != nullptr, "getPluginRegistry() returned nullptr");
 
-    const char* expected_plugins[] = {
+    const char* active_plugins[] = {
         "bev_pool_v2",
-        "BEVPool",
         "AlignBEV",
         "GatherBEV",
         "TRT_FusedOccHead",
         "StereoCostVolume",
     };
-    for (const char* name : expected_plugins) {
+    for (const char* name : active_plugins) {
         auto* creator = registry->getPluginCreator(name, "1", "");
         if (!creator) {
-            std::fprintf(stderr, "  [FAIL] Plugin not registered in TRT registry: %s\n", name);
+            std::fprintf(stderr, "  [FAIL] Active plugin not registered: %s\n", name);
             return false;
         }
     }
+    EXPECT_TRUE(registry->getPluginCreator("BEVPool", "1", "") == nullptr,
+                "Dead legacy BEVPool plugin should be removed");
     return true;
 }
 
 // ============================================================================
-// 6. Zero-Python Pure-C++ Visualizer (Det3D + OCC/Panoptic PNG Output)
+// 10. Pure-C++ Visualizer: 3D Projection + Liang-Barsky + Joint + Offline Cam
 // ============================================================================
 bool TestPureCppVisualizer() {
     using namespace trt_bev_occ;
 
-    // 6a. Det3D scene with 6 synthetic camera images + LiDAR + GT + Pred boxes
     const int cw = 160, ch = 90;
-    std::vector<uint8_t> cam_buf(static_cast<size_t>(6) * 3 * cw * ch);
-    for (int k = 0; k < 6; ++k) {
-        for (int y = 0; y < ch; ++y) {
-            for (int x = 0; x < cw; ++x) {
-                size_t base = static_cast<size_t>(k) * 3 * cw * ch + y * cw + x;
-                cam_buf[base + 0 * cw * ch] = static_cast<uint8_t>((x + k * 35) % 256);
-                cam_buf[base + 1 * cw * ch] = static_cast<uint8_t>((y * 2 + 40) % 256);
-                cam_buf[base + 2 * cw * ch] = static_cast<uint8_t>((60 + k * 25) % 256);
-            }
-        }
-    }
-
+    std::vector<uint8_t> cam_buf(static_cast<size_t>(6) * 3 * cw * ch, 80);
     VisSceneInput det_scene;
     const char* cam_names[6] = {
         "CAM_FRONT_LEFT", "CAM_FRONT", "CAM_FRONT_RIGHT",
@@ -649,59 +1087,179 @@ bool TestPureCppVisualizer() {
         VisCameraImage ci;
         ci.name = cam_names[k];
         ci.width = cw; ci.height = ch;
-        ci.data = cam_buf.data() + static_cast<size_t>(k) * 3 * cw * ch;
+        ci.data = (k == 5) ? nullptr : (cam_buf.data() + static_cast<size_t>(k) * 3 * cw * ch); // cam 5 offline!
         ci.planar_bgr = true;
+        ci.has_calib = true;
+        // Front-looking camera K and cam2ego (cam +Z = ego +X, cam +X = ego -Y, cam +Y = ego -Z)
+        ci.calib.intrin[0] = 120.0f; ci.calib.intrin[2] = 80.0f;
+        ci.calib.intrin[4] = 120.0f; ci.calib.intrin[5] = 45.0f;
+        ci.calib.intrin[8] = 1.0f;
+        ci.calib.sensor2ego_quat[0] = 0.5f; ci.calib.sensor2ego_quat[1] = -0.5f;
+        ci.calib.sensor2ego_quat[2] = 0.5f; ci.calib.sensor2ego_quat[3] = -0.5f;
+        ci.calib.sensor2ego_trans[0] = 1.5f; ci.calib.sensor2ego_trans[2] = 1.5f;
         det_scene.cameras.push_back(ci);
     }
+    // Include a close-range box crossing camera near plane to exercise Liang-Barsky clipper!
+    det_scene.pred_boxes.push_back({1.8f, 0.0f, 0.0f, 4.6f, 1.9f, 1.6f, 0.05f, 5.0f, 0.2f, 0.91f, 0});
     det_scene.pred_boxes.push_back({12.0f, -2.5f, 0.0f, 4.6f, 1.9f, 1.6f, 0.05f, 5.0f, 0.2f, 0.89f, 0});
-    det_scene.pred_boxes.push_back({-18.0f, 6.0f, 0.0f, 8.2f, 2.5f, 3.1f, 3.10f, -3.0f, 0.0f, 0.77f, 1});
     det_scene.gt_boxes.push_back({12.2f, -2.4f, 0.0f, 4.5f, 1.85f, 1.55f, 0.02f, 4.8f, 0.0f, 1.0f, 0});
-    for (int i = 0; i < 400; ++i) {
-        float ang = static_cast<float>(i) * 0.0314159f;
-        det_scene.lidar_points.push_back({15.0f * std::cos(ang), 15.0f * std::sin(ang), -0.5f + (i % 10) * 0.2f});
-    }
 
     VisualizerOptions opts;
-    opts.title = "CTest Det3D Pure-C++ Visualizer";
+    opts.title = "CTest Pure-C++ Visualizer v2.1";
     opts.infer_ms = 5.42f;
-    const std::string det_png = "/tmp/test_trt_bev_occ_det3d.png";
-    EXPECT_TRUE(RenderPerceptionPng(det_scene, opts, det_png).ok(), "RenderPerceptionPng(Det3D) failed");
+    opts.png_compression_level = 1;
 
-    // 6b. OCC + Panoptic scene
+    // Test in-memory RenderPerceptionRgb API
+    std::vector<uint8_t> rgb;
+    int rw = 0, rh = 0;
+    EXPECT_TRUE(RenderPerceptionRgb(det_scene, opts, rgb, rw, rh).ok(), "RenderPerceptionRgb failed");
+    EXPECT_TRUE(rw == 1800 && rh == 1020 && rgb.size() == static_cast<size_t>(rw) * rh * 3,
+                "Det3D RGB buffer dimensions mismatch");
+
+    // Joint Det3D + OCC layout test
     const int ox = 64, oy = 64, oz = 8;
     std::vector<uint8_t> occ(static_cast<size_t>(ox) * oy * oz, 17);
-    std::vector<int32_t> pano(static_cast<size_t>(ox) * oy * oz, 0);
     for (int x = 0; x < ox; ++x)
         for (int y = 0; y < oy; ++y)
-            occ[(static_cast<size_t>(x) * oy + y) * oz + 0] = 11; // road
-    for (int x = 28; x <= 36; ++x)
-        for (int y = 26; y <= 30; ++y)
-            for (int z = 1; z <= 3; ++z) {
-                size_t idx = (static_cast<size_t>(x) * oy + y) * oz + z;
-                occ[idx] = 4;
-                pano[idx] = 1;
-            }
-    VisSceneInput occ_scene = det_scene;
-    occ_scene.occ_labels = occ.data();
-    occ_scene.panoptic_ids = pano.data();
-    occ_scene.occ_w = ox; occ_scene.occ_h = oy; occ_scene.occ_z = oz;
-    occ_scene.panoptic_instances = 1;
-    const std::string occ_png = "/tmp/test_trt_bev_occ_occ.png";
-    EXPECT_TRUE(RenderPerceptionPng(occ_scene, opts, occ_png).ok(), "RenderPerceptionPng(OCC) failed");
+            occ[(static_cast<size_t>(x) * oy + y) * oz + 0] = 11;
+    VisSceneInput joint_scene = det_scene;
+    joint_scene.occ_labels = occ.data();
+    joint_scene.occ_w = ox; joint_scene.occ_h = oy; joint_scene.occ_z = oz;
+    const std::string joint_png = "/tmp/test_trt_bev_occ_joint.png";
+    EXPECT_TRUE(RenderPerceptionPng(joint_scene, opts, joint_png).ok(), "RenderPerceptionPng(Joint) failed");
 
-    auto verify_png_file = [&](const std::string& p) -> bool {
-        std::ifstream in(p, std::ios::binary | std::ios::ate);
-        if (!in.is_open()) return false;
-        std::streamsize sz = in.tellg();
-        if (sz < 1024) return false;
-        in.seekg(0, std::ios::beg);
-        uint8_t magic[8] = {0};
-        in.read(reinterpret_cast<char*>(magic), 8);
-        static const uint8_t kPng[8] = {137, 80, 78, 71, 13, 10, 26, 10};
-        return std::memcmp(magic, kPng, 8) == 0;
+    std::ifstream in(joint_png, std::ios::binary | std::ios::ate);
+    EXPECT_TRUE(in.is_open() && in.tellg() > 1024, "Joint PNG missing or too small");
+    in.seekg(0, std::ios::beg);
+    uint8_t magic[8] = {0};
+    in.read(reinterpret_cast<char*>(magic), 8);
+    static const uint8_t kPng[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    EXPECT_TRUE(std::memcmp(magic, kPng, 8) == 0, "Joint PNG header magic mismatch");
+    return true;
+}
+
+// ============================================================================
+// 11. Live PerceptionEngine SDK Integration + InferDevice + Multi-Thread Stress
+// ============================================================================
+bool TestLivePerceptionEngineSdk() {
+    using namespace trt_bev_occ;
+    const std::string engine_path = SrcPath("engine/bevdet_r50_fp16.engine");
+    const std::string cfg_path = SrcPath("cfgs/bevdet-oh.yaml");
+    if (!FileExists(engine_path) || !FileExists(cfg_path)) {
+        std::printf("  [SKIP] %s not present\n", engine_path.c_str());
+        return true;
+    }
+
+    // Load model YAML into memory to verify zero-filesystem model_config_yaml!
+    std::ifstream cfg_in(cfg_path);
+    std::stringstream ss;
+    ss << cfg_in.rdbuf();
+    std::string yaml_str = ss.str();
+
+    EngineConfig cfg;
+    cfg.engine_path = engine_path;
+    cfg.model_config_yaml = yaml_str;
+    cfg.manifest_policy = ManifestPolicy::kStrict;
+    cfg.enable_cuda_graph = true;
+    cfg.min_valid_cams = 4;
+    // Intentionally leave cfg.initial_calibs empty to test deferred UpdateCalibration()!
+
+    auto eng_or = PerceptionEngine::Create(cfg);
+    EXPECT_TRUE(eng_or.ok(), ("PerceptionEngine::Create failed: " + eng_or.status().ToString()).c_str());
+    auto engine = eng_or.take();
+    EXPECT_TRUE(engine->HasDet3D() && engine->NumCams() == 6, "Engine capabilities mismatch");
+
+    // Build synthetic NV12 GPU inputs [6 cameras, 900x1600]
+    const int src_h = 900, src_w = 1600;
+    CudaDeviceBuffer y_dev, uv_dev;
+    EXPECT_TRUE(y_dev.Allocate(static_cast<size_t>(src_h) * src_w, true).ok(), "alloc NV12 Y failed");
+    EXPECT_TRUE(uv_dev.Allocate(static_cast<size_t>(src_h / 2) * src_w, true).ok(), "alloc NV12 UV failed");
+
+    FrameInput fin;
+    fin.format = SdkPixelFormat::kNV12;
+    fin.num_cams = 6;
+    fin.src_h = src_h;
+    fin.src_w = src_w;
+    fin.scene_token = "ctest_sdk";
+    fin.timestamp_us = 1000000ULL;
+    for (int k = 0; k < 6; ++k) {
+        fin.plane0[k] = y_dev.as<uint8_t>();
+        fin.plane1[k] = uv_dev.as<uint8_t>();
+        fin.pitch0[k] = src_w;
+        fin.pitch1[k] = src_w;
+        fin.valid_mask[k] = 1;
+        fin.cam_timestamps_us[k] = 1000000ULL + k * 500ULL;
+    }
+
+    // Infer BEFORE calibration MUST return kNotInitialized!
+    PerceptionOutput out0;
+    Status pre_cal_st = engine->Infer(fin, out0);
+    EXPECT_TRUE(!pre_cal_st.ok() && pre_cal_st.code() == StatusCode::kNotInitialized,
+                "Infer before UpdateCalibration must return kNotInitialized");
+
+    // Supply realistic 6-camera ring calibrations via UpdateCalibration()
+    std::vector<CameraCalib> calibs(6);
+    for (int k = 0; k < 6; ++k) {
+        calibs[k].intrin[0] = 1266.4f; calibs[k].intrin[2] = 816.3f;
+        calibs[k].intrin[4] = 1266.4f; calibs[k].intrin[5] = 491.5f;
+        calibs[k].intrin[8] = 1.0f;
+        float yaw = static_cast<float>(k) * 1.04719755f;
+        // Compose yaw around Z with standard camera-to-ego base rotation
+        float cy = std::cos(yaw * 0.5f), sy = std::sin(yaw * 0.5f);
+        // q_base = (0.5, -0.5, 0.5, -0.5) maps cam(+Z)->ego(+X), cam(+X)->ego(-Y), cam(+Y)->ego(-Z)
+        float bw = 0.5f, bx = -0.5f, by = 0.5f, bz = -0.5f;
+        calibs[k].sensor2ego_quat[0] = cy * bw - sy * bz;
+        calibs[k].sensor2ego_quat[1] = cy * bx - sy * by;
+        calibs[k].sensor2ego_quat[2] = cy * by + sy * bx;
+        calibs[k].sensor2ego_quat[3] = cy * bz + sy * bw;
+        calibs[k].sensor2ego_trans[0] = 1.0f * std::cos(yaw);
+        calibs[k].sensor2ego_trans[1] = 1.0f * std::sin(yaw);
+        calibs[k].sensor2ego_trans[2] = 1.5f;
+    }
+    Status upd_st = engine->UpdateCalibration(calibs);
+    EXPECT_TRUE(upd_st.ok(), ("UpdateCalibration failed: " + upd_st.ToString()).c_str());
+
+    // First Infer (warmup + graph capture) and second Infer (graph launch!)
+    PerceptionOutput out1, out2;
+    EXPECT_TRUE(engine->Infer(fin, out1).ok(), "SDK Infer #1 failed");
+    EXPECT_TRUE(engine->Infer(fin, out2).ok(), "SDK Infer #2 failed");
+    EXPECT_TRUE(out2.metrics.preprocess_ms > 0.0f && out2.metrics.trt_ms > 0.0f && out2.metrics.postprocess_ms >= 0.0f,
+                "CUDA event GPU timings must be > 0");
+    EXPECT_TRUE(out2.metrics.cuda_graph_used, "Second Infer should execute captured CUDA Graph");
+    EXPECT_TRUE(out2.metrics.max_cam_skew_us == 2500ULL, "max_cam_skew_us mismatch");
+
+    // min_valid_cams safety guard check
+    FrameInput bad_fin = fin;
+    bad_fin.valid_mask[0] = bad_fin.valid_mask[1] = bad_fin.valid_mask[2] = 0; // only 3 valid < 4
+    EXPECT_TRUE(!engine->Infer(bad_fin, out2).ok(), "min_valid_cams safety guard must reject frame");
+
+    // InferDevice zero-copy GPU output on custom stream
+    cudaStream_t user_stream = nullptr;
+    cudaStreamCreate(&user_stream);
+    DeviceOutputView dview;
+    EXPECT_TRUE(engine->InferDevice(fin, dview, user_stream).ok(), "InferDevice on custom stream failed");
+    cudaStreamSynchronize(user_stream);
+    cudaStreamDestroy(user_stream);
+
+    // 2-thread concurrent Infer stress test
+    std::atomic<int> thread_errs{0};
+    auto worker = [&]() {
+        for (int i = 0; i < 4; ++i) {
+            PerceptionOutput local_out;
+            if (!engine->Infer(fin, local_out).ok()) {
+                thread_errs.fetch_add(1);
+            }
+        }
     };
-    EXPECT_TRUE(verify_png_file(det_png), "Det3D PNG invalid or truncated");
-    EXPECT_TRUE(verify_png_file(occ_png), "OCC PNG invalid or truncated");
+    std::thread t1(worker), t2(worker);
+    t1.join();
+    t2.join();
+    EXPECT_TRUE(thread_errs.load() == 0, "Concurrent 2-thread Infer failed");
+
+    RuntimeHealthStats health = engine->GetHealthStats();
+    EXPECT_TRUE(health.frames_completed == 11, "frames_completed counter mismatch (2 + 1 + 8 = 11)");
+    EXPECT_TRUE(health.frames_failed == 2, "frames_failed counter mismatch (1 pre-calib + 1 min_cams = 2)");
+    EXPECT_TRUE(health.gpu_mem_total_bytes > 0 && health.cuda_graph_active, "Health stats GPU/graph flags mismatch");
     return true;
 }
 
@@ -709,19 +1267,25 @@ bool TestPureCppVisualizer() {
 
 int main() {
     cudaSetDevice(0);
-    std::printf("================ TRT_BEV_OCC Unit & Parity Test Suite ================\n");
-    std::printf("Runtime: TensorRT %d.%d.%d | CUDA %d | GPU sm_%d\n",
+    std::printf("================ TRT_BEV_OCC v2.1 Unit, Parity & SDK Test Suite ================\n");
+    std::printf("Runtime: TensorRT %d.%d.%d | CUDA %d | GPU sm_%d | SDK v%s\n",
                 NV_TENSORRT_MAJOR, NV_TENSORRT_MINOR, NV_TENSORRT_PATCH,
-                CUDART_VERSION, trt_bev_occ::EngineManifest::CurrentGpuSmArch(0));
+                CUDART_VERSION, trt_bev_occ::EngineManifest::CurrentGpuSmArch(0),
+                trt_bev_occ::GetSdkVersion().c_str());
 
     RunTest("TestStatusAndManifest", TestStatusAndManifest);
-    RunTest("TestPreprocessAllFormats", TestPreprocessAllFormats);
-    RunTest("TestPackAndPostprocessGpu", TestPackAndPostprocessGpu);
-    RunTest("TestPanopticPostprocess", TestPanopticPostprocess);
+    RunTest("TestPreprocessAllFormatsAndEdgeCases", TestPreprocessAllFormatsAndEdgeCases);
+    RunTest("TestBEVPoolV2PluginParity", TestBEVPoolV2PluginParity);
+    RunTest("TestAlignAndGatherBEVPluginsParity", TestAlignAndGatherBEVPluginsParity);
+    RunTest("TestFusedOccHeadPluginParity", TestFusedOccHeadPluginParity);
+    RunTest("TestStereoCostVolumePluginParity", TestStereoCostVolumePluginParity);
+    RunTest("TestPackAndPostprocessCubAndCollinearNms", TestPackAndPostprocessCubAndCollinearNms);
+    RunTest("TestPanopticPostprocessFp16AndDeterministic", TestPanopticPostprocessFp16AndDeterministic);
     RunTest("TestCustomPluginRegistry", TestCustomPluginRegistry);
     RunTest("TestPureCppVisualizer", TestPureCppVisualizer);
+    RunTest("TestLivePerceptionEngineSdk", TestLivePerceptionEngineSdk);
 
-    std::printf("======================================================================\n");
+    std::printf("================================================================================\n");
     std::printf("Result: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

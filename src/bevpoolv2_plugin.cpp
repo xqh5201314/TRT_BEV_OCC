@@ -52,7 +52,10 @@ TRTBEVPoolV2::TRTBEVPoolV2(const std::string &name, int output_height, int outpu
 
 TRTBEVPoolV2::TRTBEVPoolV2(const std::string &name, const void *buffer, size_t length):
     name_(name){
-    memcpy(&m_, buffer, sizeof(m_));
+    memset(&m_, 0, sizeof(m_));
+    if (buffer != nullptr && length >= sizeof(m_)) {
+        memcpy(&m_, buffer, sizeof(m_));
+    }
 }
 
 TRTBEVPoolV2::~TRTBEVPoolV2(){
@@ -188,7 +191,7 @@ int TRTBEVPoolV2::enqueue(const nvinfer1::PluginTensorDesc *inputDesc,
             break;
     }
 
-  return 0;
+  return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
 }
 
 void TRTBEVPoolV2::destroy() noexcept {
@@ -256,8 +259,6 @@ TRTBEVPoolV2Creator::~TRTBEVPoolV2Creator() {
 
 IPluginV2DynamicExt *TRTBEVPoolV2Creator::createPlugin(const char *name, 
                                     const PluginFieldCollection *fc) noexcept {
-    const PluginField *fields = fc->fields;
-
     int output_height = -1;
     int output_width = -1;
     int output_z = -1;

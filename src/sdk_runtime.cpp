@@ -1,9 +1,73 @@
 #include "trt_bev_occ_sdk.h"
 #include "bevdet.h"
 
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 
 namespace trt_bev_occ {
+
+std::string GetSdkVersion() {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%d.%d.%d",
+                  TRT_BEV_OCC_VERSION_MAJOR, TRT_BEV_OCC_VERSION_MINOR, TRT_BEV_OCC_VERSION_PATCH);
+    return std::string(buf);
+}
+
+FrameworkLogger& FrameworkLogger::Instance() {
+    static FrameworkLogger inst;
+    return inst;
+}
+
+void FrameworkLogger::SetLevel(LogLevel lvl) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    level_ = lvl;
+}
+
+LogLevel FrameworkLogger::GetLevel() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return level_;
+}
+
+void FrameworkLogger::SetCallback(LogCallback cb) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    callback_ = std::move(cb);
+}
+
+void FrameworkLogger::Log(LogLevel lvl, const char* tag, const char* msg) {
+    LogCallback cb;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (static_cast<int>(lvl) > static_cast<int>(level_)) return;
+        cb = callback_;
+    }
+    const char* safe_tag = tag ? tag : "TRT_BEV_OCC";
+    const char* safe_msg = msg ? msg : "";
+    if (cb) {
+        cb(lvl, safe_tag, safe_msg);
+        return;
+    }
+    const char* lvl_str = "INFO";
+    FILE* out = stdout;
+    switch (lvl) {
+        case LogLevel::kError: lvl_str = "ERROR"; out = stderr; break;
+        case LogLevel::kWarn:  lvl_str = "WARN";  out = stderr; break;
+        case LogLevel::kInfo:  lvl_str = "INFO";  out = stdout; break;
+        case LogLevel::kDebug: lvl_str = "DEBUG"; out = stdout; break;
+    }
+    std::fprintf(out, "[%s][%s] %s\n", lvl_str, safe_tag, safe_msg);
+}
+
+void FrameworkLogger::Logf(LogLevel lvl, const char* tag, const char* fmt, ...) {
+    if (static_cast<int>(lvl) > static_cast<int>(GetLevel())) return;
+    char buf[1024];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    Log(lvl, tag, buf);
+}
 
 struct PerceptionEngine::Impl {
     std::unique_ptr<BEVDet> core;
@@ -12,15 +76,19 @@ struct PerceptionEngine::Impl {
 
 namespace {
 
-void FillCalibsFromSdk(const std::vector<CameraCalib>& calibs, int expected_n,
-                       std::vector<Eigen::Matrix3f>& intrin,
-                       std::vector<Eigen::Quaternion<float>>& rots,
-                       std::vector<Eigen::Translation3f>& trans) {
-    int n = expected_n > 0 ? expected_n : static_cast<int>(calibs.size());
-    intrin.resize(n, Eigen::Matrix3f::Identity());
-    rots.resize(n, Eigen::Quaternion<float>::Identity());
-    trans.resize(n, Eigen::Translation3f(0.f, 0.f, 0.f));
-    for (int i = 0; i < n && i < static_cast<int>(calibs.size()); ++i) {
+Status FillCalibsFromSdk(const std::vector<CameraCalib>& calibs, int expected_n,
+                         std::vector<Eigen::Matrix3f>& intrin,
+                         std::vector<Eigen::Quaternion<float>>& rots,
+                         std::vector<Eigen::Translation3f>& trans) {
+    if (static_cast<int>(calibs.size()) != expected_n) {
+        return Status::InvalidArgument(
+            "CameraCalib vector size (" + std::to_string(calibs.size()) +
+            ") != expected num_cams (" + std::to_string(expected_n) + ")");
+    }
+    intrin.resize(expected_n);
+    rots.resize(expected_n);
+    trans.resize(expected_n);
+    for (int i = 0; i < expected_n; ++i) {
         const auto& c = calibs[i];
         Eigen::Matrix3f K;
         K << c.intrin[0], c.intrin[1], c.intrin[2],
@@ -31,58 +99,22 @@ void FillCalibsFromSdk(const std::vector<CameraCalib>& calibs, int expected_n,
                                            c.sensor2ego_quat[2], c.sensor2ego_quat[3]);
         trans[i] = Eigen::Translation3f(c.sensor2ego_trans[0], c.sensor2ego_trans[1], c.sensor2ego_trans[2]);
     }
+    return Status::Ok();
 }
 
-}  // namespace
-
-PerceptionEngine::PerceptionEngine(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
-PerceptionEngine::~PerceptionEngine() = default;
-PerceptionEngine::PerceptionEngine(PerceptionEngine&&) noexcept = default;
-PerceptionEngine& PerceptionEngine::operator=(PerceptionEngine&&) noexcept = default;
-
-StatusOr<std::unique_ptr<PerceptionEngine>> PerceptionEngine::Create(const EngineConfig& cfg) {
-    if (cfg.engine_path.empty() || cfg.model_config_path.empty()) {
-        return Status::InvalidArgument("EngineConfig requires non-empty engine_path and model_config_path");
+Status BuildSensorInputs(const FrameInput& input, int expected_ncams,
+                         SensorBatchInput& sb, camParams& param) {
+    if (input.num_cams <= 0 || input.num_cams > FrameInput::kMaxCams || input.num_cams != expected_ncams) {
+        return Status::InvalidArgument(
+            "FrameInput::num_cams (" + std::to_string(input.num_cams) +
+            ") does not match engine num_cams (" + std::to_string(expected_ncams) + ")");
+    }
+    if (!input.cam_calibs.empty() && static_cast<int>(input.cam_calibs.size()) != input.num_cams) {
+        return Status::InvalidArgument(
+            "FrameInput::cam_calibs size (" + std::to_string(input.cam_calibs.size()) +
+            ") must be empty or equal to num_cams (" + std::to_string(input.num_cams) + ")");
     }
 
-    int ncams = static_cast<int>(cfg.initial_calibs.size());
-    if (ncams == 0) {
-        try {
-            YAML::Node mcfg = YAML::LoadFile(cfg.model_config_path);
-            ncams = mcfg["data_config"]["Ncams"].as<int>();
-        } catch (const std::exception& e) {
-            return Status::IoError("Cannot load model_config_path: " + std::string(e.what()));
-        }
-    }
-
-    std::vector<Eigen::Matrix3f> intrin;
-    std::vector<Eigen::Quaternion<float>> rots;
-    std::vector<Eigen::Translation3f> trans;
-    FillCalibsFromSdk(cfg.initial_calibs, ncams, intrin, rots, trans);
-
-    YAML::Node runtime_cfg;
-    runtime_cfg["is_load_input_from_torch"] = false;
-    runtime_cfg["is_result_save"] = false;
-    runtime_cfg["debug_in_from_torch_path"] = "";
-    runtime_cfg["debug_file_save_path"] = "";
-
-    auto impl = std::make_unique<Impl>();
-    impl->device_id = cfg.device_id;
-    impl->core = std::make_unique<BEVDet>(
-        cfg.model_config_path, ncams, intrin, rots, trans,
-        cfg.engine_path, runtime_cfg, cfg.device_id, cfg.verify_manifest);
-    if (!impl->core->InitStatus().ok()) {
-        return impl->core->InitStatus();
-    }
-    return std::unique_ptr<PerceptionEngine>(new PerceptionEngine(std::move(impl)));
-}
-
-Status PerceptionEngine::Infer(const FrameInput& input, PerceptionOutput& output) {
-    if (!impl_ || !impl_->core) {
-        return Status::NotInitialized("PerceptionEngine not initialized");
-    }
-
-    SensorBatchInput sb;
     sb.format = static_cast<PixelFormat>(input.format);
     sb.num_cams = input.num_cams;
     sb.src_h = input.src_h;
@@ -90,17 +122,14 @@ Status PerceptionEngine::Infer(const FrameInput& input, PerceptionOutput& output
     sb.src_y_offset = input.src_y_offset;
     sb.undistort_lut_xy = input.undistort_lut_xy;
 
-    int valid_cnt = 0;
     for (int k = 0; k < FrameInput::kMaxCams && k < kMaxSensorCams; ++k) {
         sb.plane0[k] = input.plane0[k];
         sb.plane1[k] = input.plane1[k];
         sb.pitch0[k] = input.pitch0[k];
         sb.pitch1[k] = input.pitch1[k];
         sb.valid_mask[k] = input.valid_mask[k];
-        if (k < input.num_cams && input.valid_mask[k]) valid_cnt++;
     }
 
-    camParams param;
     param.N_img = input.num_cams;
     param.scene_token = input.scene_token;
     param.timestamp = input.timestamp_us;
@@ -111,59 +140,109 @@ Status PerceptionEngine::Infer(const FrameInput& input, PerceptionOutput& output
         input.ego_pose.ego2global_trans[0], input.ego_pose.ego2global_trans[1],
         input.ego_pose.ego2global_trans[2]);
     if (!input.cam_calibs.empty()) {
-        FillCalibsFromSdk(input.cam_calibs, input.num_cams,
-                          param.cams_intrin, param.cams2ego_rot, param.cams2ego_trans);
+        TRT_RETURN_IF_ERROR(FillCalibsFromSdk(input.cam_calibs, input.num_cams,
+                                              param.cams_intrin, param.cams2ego_rot, param.cams2ego_trans));
     }
-
-    std::vector<Box> raw_boxes;
-    float pre_ms = 0.0f, trt_ms = 0.0f, post_ms = 0.0f;
-    TRT_RETURN_IF_ERROR(impl_->core->DoInferSensor(sb, param, raw_boxes, &pre_ms, &trt_ms, &post_ms));
-
-    output.detections.clear();
-    output.detections.reserve(raw_boxes.size());
-    for (const auto& b : raw_boxes) {
-        Detection3D d;
-        d.x = b.x; d.y = b.y; d.z = b.z;
-        d.l = b.l; d.w = b.w; d.h = b.h;
-        d.yaw = b.r; d.vx = b.vx; d.vy = b.vy;
-        d.score = b.score; d.label = b.label;
-        output.detections.push_back(d);
-    }
-
-    if (impl_->core->IsPredOcc() && impl_->core->GetOccLabelHost()) {
-        size_t nvox = impl_->core->GetOccVoxelNum();
-        output.occ_labels.resize(nvox);
-        std::memcpy(output.occ_labels.data(), impl_->core->GetOccLabelHost(), nvox * sizeof(uint8_t));
-        output.occ_w = impl_->core->GetBevW();
-        output.occ_h = impl_->core->GetBevH();
-        output.occ_z = impl_->core->GetOccZ();
-    } else {
-        output.occ_labels.clear();
-        output.occ_w = output.occ_h = output.occ_z = 0;
-    }
-
-    if (impl_->core->IsPredPanoptic() && impl_->core->GetPanopticInstHost()) {
-        size_t nvox = impl_->core->GetOccVoxelNum();
-        output.panoptic_ids.resize(nvox);
-        std::memcpy(output.panoptic_ids.data(), impl_->core->GetPanopticInstHost(), nvox * sizeof(int32_t));
-        output.num_instances = impl_->core->GetLastPanopticInstances();
-    } else {
-        output.panoptic_ids.clear();
-        output.num_instances = 0;
-    }
-
-    output.metrics.preprocess_ms = pre_ms;
-    output.metrics.trt_ms = trt_ms;
-    output.metrics.postprocess_ms = post_ms;
-    output.metrics.total_ms = pre_ms + trt_ms + post_ms;
-    output.metrics.valid_cams = valid_cnt;
     return Status::Ok();
+}
+
+}  // namespace
+
+PerceptionEngine::PerceptionEngine(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+PerceptionEngine::~PerceptionEngine() = default;
+PerceptionEngine::PerceptionEngine(PerceptionEngine&&) noexcept = default;
+PerceptionEngine& PerceptionEngine::operator=(PerceptionEngine&&) noexcept = default;
+
+StatusOr<std::unique_ptr<PerceptionEngine>> PerceptionEngine::Create(const EngineConfig& cfg) {
+    if (cfg.engine_path.empty()) {
+        return Status::InvalidArgument("EngineConfig requires non-empty engine_path");
+    }
+    if (cfg.model_config_path.empty() && cfg.model_config_yaml.empty()) {
+        return Status::InvalidArgument("EngineConfig requires model_config_path or model_config_yaml");
+    }
+
+    int ncams = 0;
+    try {
+        YAML::Node mcfg = !cfg.model_config_yaml.empty()
+                              ? YAML::Load(cfg.model_config_yaml)
+                              : YAML::LoadFile(cfg.model_config_path);
+        if (!mcfg["data_config"] || !mcfg["data_config"]["Ncams"]) {
+            return Status::InvalidArgument("Model config missing data_config.Ncams");
+        }
+        ncams = mcfg["data_config"]["Ncams"].as<int>();
+    } catch (const std::exception& e) {
+        return Status::IoError("Cannot load model config: " + std::string(e.what()));
+    }
+
+    std::vector<Eigen::Matrix3f> intrin;
+    std::vector<Eigen::Quaternion<float>> rots;
+    std::vector<Eigen::Translation3f> trans;
+    const bool has_init_calibs = !cfg.initial_calibs.empty();
+    if (has_init_calibs) {
+        Status cst = FillCalibsFromSdk(cfg.initial_calibs, ncams, intrin, rots, trans);
+        if (!cst.ok()) return cst;
+    }
+
+    BEVDetRuntimeOptions opts;
+    opts.device_id = cfg.device_id;
+    opts.manifest_policy = cfg.verify_manifest ? cfg.manifest_policy : ManifestPolicy::kDisabled;
+    opts.enable_cuda_graph = cfg.enable_cuda_graph;
+    opts.sampling_mode = cfg.sampling_mode;
+    opts.model_config_yaml = cfg.model_config_yaml;
+    opts.max_temporal_gap_us = cfg.max_temporal_gap_us;
+    opts.max_cam_skew_us = cfg.max_cam_skew_us;
+    opts.min_valid_cams = cfg.min_valid_cams;
+    opts.has_initial_calibs = has_init_calibs;
+    opts.is_result_save = false;
+
+    auto impl = std::make_unique<Impl>();
+    impl->device_id = cfg.device_id;
+    impl->core = std::make_unique<BEVDet>(
+        cfg.model_config_path, ncams, std::move(intrin), std::move(rots), std::move(trans),
+        cfg.engine_path, opts);
+    if (!impl->core->InitStatus().ok()) {
+        return impl->core->InitStatus();
+    }
+    return std::unique_ptr<PerceptionEngine>(new PerceptionEngine(std::move(impl)));
+}
+
+Status PerceptionEngine::Infer(const FrameInput& input, PerceptionOutput& output) {
+    if (!impl_ || !impl_->core) {
+        return Status::NotInitialized("PerceptionEngine not initialized");
+    }
+    SensorBatchInput sb;
+    camParams param;
+    TRT_RETURN_IF_ERROR(BuildSensorInputs(input, impl_->core->GetNumCams(), sb, param));
+    return impl_->core->DoInferSensor(sb, param, input.cam_timestamps_us, &output, nullptr, nullptr);
+}
+
+Status PerceptionEngine::InferDevice(const FrameInput& input, DeviceOutputView& view, void* cuda_stream) {
+    if (!impl_ || !impl_->core) {
+        return Status::NotInitialized("PerceptionEngine not initialized");
+    }
+    SensorBatchInput sb;
+    camParams param;
+    TRT_RETURN_IF_ERROR(BuildSensorInputs(input, impl_->core->GetNumCams(), sb, param));
+    return impl_->core->DoInferSensor(
+        sb, param, input.cam_timestamps_us, nullptr, &view, static_cast<cudaStream_t>(cuda_stream));
+}
+
+Status PerceptionEngine::UpdateCalibration(const std::vector<CameraCalib>& calibs) {
+    if (!impl_ || !impl_->core) {
+        return Status::NotInitialized("PerceptionEngine not initialized");
+    }
+    return impl_->core->UpdateCalibration(calibs);
 }
 
 Status PerceptionEngine::ResetTemporalState() {
     if (!impl_ || !impl_->core) return Status::NotInitialized("PerceptionEngine not initialized");
     impl_->core->ResetTemporalState();
     return Status::Ok();
+}
+
+RuntimeHealthStats PerceptionEngine::GetHealthStats() const {
+    if (!impl_ || !impl_->core) return RuntimeHealthStats{};
+    return impl_->core->GetHealthStats();
 }
 
 bool PerceptionEngine::HasDet3D() const noexcept { return impl_ && impl_->core && impl_->core->IsPredDet3D(); }

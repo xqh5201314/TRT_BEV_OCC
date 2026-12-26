@@ -1,18 +1,20 @@
 #pragma once
 
+#include <cstdint>
+
 #if defined(__has_include)
-#if __has_include(<nvtx3/nvToolsExt.h>)
-#define TRT_BEV_OCC_HAS_NVTX3 1
-#include <nvtx3/nvToolsExt.h>
-#endif
+#  if __has_include(<nvtx3/nvToolsExt.h>)
+#    include <nvtx3/nvToolsExt.h>
+#    define TRT_BEV_OCC_HAVE_NVTX3 1
+#  endif
 #endif
 
 namespace trt_bev_occ {
 
 class ScopedNvtxRange {
 public:
-    explicit ScopedNvtxRange(const char* name, uint32_t argb = 0xFF2EA8F2u) noexcept {
-#ifdef TRT_BEV_OCC_HAS_NVTX3
+    explicit ScopedNvtxRange(const char* name, uint32_t argb = 0xFF2B7CE9u) noexcept {
+#ifdef TRT_BEV_OCC_HAVE_NVTX3
         nvtxEventAttributes_t attr{};
         attr.version = NVTX_VERSION;
         attr.size = NVTX_EVENT_ATTRIB_STRUCT_SIZE;
@@ -28,7 +30,7 @@ public:
     }
 
     ~ScopedNvtxRange() noexcept {
-#ifdef TRT_BEV_OCC_HAS_NVTX3
+#ifdef TRT_BEV_OCC_HAVE_NVTX3
         nvtxRangePop();
 #endif
     }
@@ -39,7 +41,8 @@ public:
 
 }  // namespace trt_bev_occ
 
-#define TRT_NVTX_CONCAT_IMPL(a, b) a##b
-#define TRT_NVTX_CONCAT(a, b) TRT_NVTX_CONCAT_IMPL(a, b)
+#define TRT_NVTX_CONCAT_INNER(a, b) a##b
+#define TRT_NVTX_CONCAT(a, b) TRT_NVTX_CONCAT_INNER(a, b)
 #define TRT_NVTX_SCOPE(name) ::trt_bev_occ::ScopedNvtxRange TRT_NVTX_CONCAT(_nvtx_scope_, __LINE__)(name)
-#define TRT_NVTX_SCOPE_COLOR(name, argb) ::trt_bev_occ::ScopedNvtxRange TRT_NVTX_CONCAT(_nvtx_scope_, __LINE__)(name, argb)
+#define TRT_NVTX_SCOPE_COLOR(name, argb) \
+    ::trt_bev_occ::ScopedNvtxRange TRT_NVTX_CONCAT(_nvtx_scope_, __LINE__)(name, argb)

@@ -18,39 +18,18 @@ REGISTER_TENSORRT_PLUGIN(StereoCostVolumePluginCreator);
 PluginFieldCollection StereoCostVolumePluginCreator::fc_{};
 std::vector<PluginField> StereoCostVolumePluginCreator::attr_;
 
-void StereoCostVolumePlugin::ensureNhwcBuffer(size_t bytes) noexcept {
-    if (bytes == 0 || (nhwc_buf_ != nullptr && nhwc_buf_bytes_ >= bytes)) return;
-    releaseNhwcBuffer();
-    if (cudaMalloc(&nhwc_buf_, bytes) == cudaSuccess) {
-        nhwc_buf_bytes_ = bytes;
-    } else {
-        nhwc_buf_ = nullptr;
-        nhwc_buf_bytes_ = 0;
-    }
-}
-
-void StereoCostVolumePlugin::releaseNhwcBuffer() noexcept {
-    if (nhwc_buf_ != nullptr) {
-        cudaFree(nhwc_buf_);
-        nhwc_buf_ = nullptr;
-        nhwc_buf_bytes_ = 0;
-    }
-}
-
 StereoCostVolumePlugin::StereoCostVolumePlugin(const std::string &name, const StereoCostVolumeParams &params)
     : name_(name), m_(params) {}
 
 StereoCostVolumePlugin::StereoCostVolumePlugin(const std::string &name, const void *buffer, size_t length)
     : name_(name) {
     memset(&m_, 0, sizeof(m_));
-    if (length >= sizeof(m_)) {
+    if (buffer != nullptr && length >= sizeof(m_)) {
         memcpy(&m_, buffer, sizeof(m_));
     }
 }
 
-StereoCostVolumePlugin::~StereoCostVolumePlugin() {
-    releaseNhwcBuffer();
-}
+StereoCostVolumePlugin::~StereoCostVolumePlugin() {}
 
 IPluginV2DynamicExt *StereoCostVolumePlugin::clone() const noexcept {
     auto *p = new StereoCostVolumePlugin(name_, m_);
@@ -99,40 +78,32 @@ bool StereoCostVolumePlugin::supportsFormatCombination(int32_t pos, const Plugin
 
 void StereoCostVolumePlugin::configurePlugin(const DynamicPluginTensorDesc *in, int32_t nbInputs,
                                              const DynamicPluginTensorDesc *out, int32_t nbOutputs) noexcept {
-    if (nbInputs > 0 && in[0].desc.dims.nbDims == 4) {
-        const auto &d = in[0].desc.dims;
-        if (d.d[0] > 0 && d.d[1] > 0 && d.d[2] > 0 && d.d[3] > 0) {
-            size_t elem_sz = (in[0].desc.type == DataType::kHALF) ? 2 : 4;
-            size_t one_tensor = static_cast<size_t>(d.d[0]) * d.d[1] * d.d[2] * d.d[3] * elem_sz;
-            // Align each NHWC buffer to 256 bytes; need 2 tensors (prev_nhwc + curr_nhwc)
-            size_t aligned = (one_tensor + 255) & ~static_cast<size_t>(255);
-            ensureNhwcBuffer(aligned * 2);
-        }
-    }
+    (void)in; (void)nbInputs; (void)out; (void)nbOutputs;
 }
 
 size_t StereoCostVolumePlugin::getWorkspaceSize(const PluginTensorDesc *inputs, int32_t nbInputs,
                                                 const PluginTensorDesc *outputs, int32_t nbOutputs) const noexcept {
-    return 0;
+    (void)outputs; (void)nbOutputs;
+    if (nbInputs <= 0 || inputs[0].dims.nbDims != 4) return 0;
+    const auto &d = inputs[0].dims;
+    if (d.d[0] <= 0 || d.d[1] <= 0 || d.d[2] <= 0 || d.d[3] <= 0) return 0;
+    if (inputs[0].type != DataType::kHALF) return 0;
+    if ((d.d[1] != 128 && d.d[1] != 256) || m_.depth_num > 96) return 0;
+    size_t one_tensor = static_cast<size_t>(d.d[0]) * d.d[1] * d.d[2] * d.d[3] * sizeof(uint16_t);
+    size_t aligned = (one_tensor + 255) & ~static_cast<size_t>(255);
+    return aligned * 2;
 }
 
 int32_t StereoCostVolumePlugin::enqueue(const PluginTensorDesc *inputDesc, const PluginTensorDesc *outputDesc,
                                         const void *const *inputs, void *const *outputs,
                                         void *workspace, cudaStream_t stream) noexcept {
-    const auto &d = inputDesc[0].dims;
-    size_t elem_sz = (inputDesc[0].type == DataType::kHALF) ? 2 : 4;
-    size_t one_tensor = static_cast<size_t>(d.d[0]) * d.d[1] * d.d[2] * d.d[3] * elem_sz;
-    size_t aligned = (one_tensor + 255) & ~static_cast<size_t>(255);
-    if (nhwc_buf_ == nullptr || nhwc_buf_bytes_ < aligned * 2) {
-        ensureNhwcBuffer(aligned * 2);
-    }
-    customStereoCostVolumePlugin(inputDesc, outputDesc, inputs, outputs, nhwc_buf_, m_, stream);
-    return 0;
+    customStereoCostVolumePlugin(inputDesc, outputDesc, inputs, outputs, workspace, m_, stream);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : 1;
 }
 
 void StereoCostVolumePlugin::destroy() noexcept { delete this; }
 int32_t StereoCostVolumePlugin::initialize() noexcept { return 0; }
-void StereoCostVolumePlugin::terminate() noexcept { releaseNhwcBuffer(); }
+void StereoCostVolumePlugin::terminate() noexcept {}
 size_t StereoCostVolumePlugin::getSerializationSize() const noexcept { return sizeof(m_); }
 void StereoCostVolumePlugin::serialize(void *buffer) const noexcept { memcpy(buffer, &m_, sizeof(m_)); }
 void StereoCostVolumePlugin::setPluginNamespace(const char *pluginNamespace) noexcept { namespace_ = pluginNamespace; }

@@ -32,7 +32,10 @@ AlignBEVPlugin::AlignBEVPlugin(const std::string &name):
 
 AlignBEVPlugin::AlignBEVPlugin(const std::string &name, const void *buffer, size_t length):
     name_(name){
-    memcpy(&m_, buffer, sizeof(m_));
+    memset(&m_, 0, sizeof(m_));
+    if (buffer != nullptr && length >= sizeof(m_)) {
+        memcpy(&m_, buffer, sizeof(m_));
+    }
 }
 
 AlignBEVPlugin::~AlignBEVPlugin(){

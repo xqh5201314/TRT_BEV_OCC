@@ -1,33 +1,30 @@
-#include <iostream>
-#include <cstdio>
-#include <cstring>
 #include <algorithm>
-#include <fstream>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <numeric>
 #include <cuda_fp16.h>
-
-#include <thrust/sort.h>
-#include <thrust/functional.h>
 
 #include "bevdet.h"
 #include "nvtx_utils.h"
 
 #include "alignbev_plugin.h"
-#include "bevpool_plugin.h"
 #include "bevpoolv2_plugin.h"
-#include "preprocess_plugin.h"
 #include "gatherbev_plugin.h"
 #include "occhead_plugin.h"
 #include "stereo_cost_volume_plugin.h"
-#include "debug.h"
 
 using std::chrono::duration;
-using std::chrono::high_resolution_clock;
+using std::chrono::steady_clock;
 using trt_bev_occ::EngineManifest;
-using trt_bev_occ::FrameworkLogger;
-using trt_bev_occ::LogLevel;
+using trt_bev_occ::ManifestPolicy;
+using trt_bev_occ::ScopedCudaDevice;
+using trt_bev_occ::SdkSamplingMode;
 using trt_bev_occ::Status;
+using trt_bev_occ::StatusFromCuda;
 using trt_bev_occ::TrtUniquePtr;
 
 namespace {
@@ -55,9 +52,52 @@ void PrintDim(const nvinfer1::Dims& dim) {
     }
 }
 
-struct DummyProfiler : public nvinfer1::IProfiler {
-    void reportLayerTime(const char*, float) noexcept override {}
-};
+bool IsFiniteMatrix3f(const Eigen::Matrix3f& m) {
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            if (!std::isfinite(m(r, c))) return false;
+    return true;
+}
+
+bool IsFiniteVec3f(const Eigen::Vector3f& v) {
+    return std::isfinite(v.x()) && std::isfinite(v.y()) && std::isfinite(v.z());
+}
+
+bool ValidateAndNormalizeQuat(const Eigen::Quaternion<float>& q_in, Eigen::Quaternion<float>& q_out) {
+    if (!std::isfinite(q_in.w()) || !std::isfinite(q_in.x()) ||
+        !std::isfinite(q_in.y()) || !std::isfinite(q_in.z())) {
+        return false;
+    }
+    float n = q_in.norm();
+    if (!(n > 1e-6f)) return false;
+    q_out = Eigen::Quaternion<float>(q_in.w() / n, q_in.x() / n, q_in.y() / n, q_in.z() / n);
+    return true;
+}
+
+template <typename T>
+void SaveArrayTxt(const std::string& path, const T* data, size_t n) {
+    if (!data || n == 0) return;
+    std::ofstream out(path, std::ios::out | std::ios::trunc);
+    if (!out.is_open()) {
+        TRT_LOG_WARN("BEVDet", "Cannot open output txt file: %s", path.c_str());
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        out << static_cast<long long>(data[i]) << '\n';
+    }
+}
+
+BEVDetRuntimeOptions OptionsFromLegacyYaml(YAML::Node& config, int device_id, bool verify_manifest) {
+    BEVDetRuntimeOptions opts;
+    opts.device_id = device_id;
+    opts.manifest_policy = verify_manifest ? ManifestPolicy::kWarnIfMissing : ManifestPolicy::kDisabled;
+    opts.has_initial_calibs = true;
+    opts.is_result_save = config["is_result_save"] ? config["is_result_save"].as<bool>() : false;
+    opts.debug_file_save_path = config["debug_file_save_path"]
+                                    ? config["debug_file_save_path"].as<std::string>()
+                                    : "c++_output/";
+    return opts;
+}
 
 struct LayerProfiler : public nvinfer1::IProfiler {
     struct Entry {
@@ -88,69 +128,98 @@ BEVDet::BEVDet(const std::string &config_file, int n_img,
                std::vector<Eigen::Quaternion<float>> _cams2ego_rot,
                std::vector<Eigen::Translation3f> _cams2ego_trans,
                const std::string &engine_file,
-               YAML::Node &config,
-               int device_id,
-               bool verify_manifest)
-    : device_id_(device_id),
+               const BEVDetRuntimeOptions &opts)
+    : opts_(opts),
+      device_id_(opts.device_id),
+      is_result_save(opts.is_result_save),
+      debug_file_save_path(opts.debug_file_save_path),
       cams_intrin(std::move(_cams_intrin)),
       cams2ego_rot(std::move(_cams2ego_rot)),
       cams2ego_trans(std::move(_cams2ego_trans)) {
+    InitializeInternal(config_file, n_img, engine_file);
+}
+
+BEVDet::BEVDet(const std::string &config_file, int n_img,
+               std::vector<Eigen::Matrix3f> _cams_intrin,
+               std::vector<Eigen::Quaternion<float>> _cams2ego_rot,
+               std::vector<Eigen::Translation3f> _cams2ego_trans,
+               const std::string &engine_file,
+               YAML::Node &config,
+               int device_id,
+               bool verify_manifest)
+    : BEVDet(config_file, n_img,
+             std::move(_cams_intrin), std::move(_cams2ego_rot), std::move(_cams2ego_trans),
+             engine_file, OptionsFromLegacyYaml(config, device_id, verify_manifest)) {}
+
+void BEVDet::InitializeInternal(const std::string &config_file, int n_img,
+                                const std::string &engine_file) {
     TRT_NVTX_SCOPE("BEVDet::Init");
 
-    cudaError_t dev_err = cudaSetDevice(device_id_);
-    if (dev_err != cudaSuccess) {
-        init_status_ = Status::CudaError(dev_err, __FILE__, __LINE__);
+    ScopedCudaDevice dev_guard(device_id_);
+    if (!dev_guard.status().ok()) {
+        init_status_ = dev_guard.status();
         return;
     }
-
-    is_load_input_from_torch = config["is_load_input_from_torch"] ? config["is_load_input_from_torch"].as<bool>() : false;
-    is_result_save = config["is_result_save"] ? config["is_result_save"].as<bool>() : false;
-    debug_file_save_path = config["debug_file_save_path"] ? config["debug_file_save_path"].as<std::string>() : "c++_output/";
-    debug_in_from_torch_path = config["debug_in_from_torch_path"] ? config["debug_in_from_torch_path"].as<std::string>() : "";
 
     init_status_ = InitParams(config_file);
     if (!init_status_.ok()) return;
 
-    if (n_img != N_img || static_cast<int>(cams_intrin.size()) != N_img ||
-        static_cast<int>(cams2ego_rot.size()) != N_img ||
-        static_cast<int>(cams2ego_trans.size()) != N_img) {
+    if (n_img != N_img) {
         init_status_ = Status::InvalidArgument(
             "Camera count mismatch: model expects " + std::to_string(N_img) +
             " cameras, got " + std::to_string(n_img));
         return;
     }
 
-    auto start = high_resolution_clock::now();
     std::vector<int> ranks_bev_vec, ranks_depth_vec, ranks_feat_vec;
     std::vector<int> interval_starts_vec, interval_lengths_vec;
 
-    if (!is_load_input_from_torch) {
-        InitViewTransformer(ranks_bev_vec, ranks_depth_vec, ranks_feat_vec,
-                            interval_starts_vec, interval_lengths_vec);
+    if (opts_.has_initial_calibs) {
+        if (static_cast<int>(cams_intrin.size()) != N_img ||
+            static_cast<int>(cams2ego_rot.size()) != N_img ||
+            static_cast<int>(cams2ego_trans.size()) != N_img) {
+            init_status_ = Status::InvalidArgument(
+                "Initial calibration vector size mismatch: expected " + std::to_string(N_img));
+            return;
+        }
+        for (int i = 0; i < N_img; ++i) {
+            Eigen::Quaternion<float> qn;
+            if (!IsFiniteMatrix3f(cams_intrin[i]) ||
+                std::fabs(cams_intrin[i].determinant()) <= 1e-6f ||
+                !ValidateAndNormalizeQuat(cams2ego_rot[i], qn) ||
+                !IsFiniteVec3f(cams2ego_trans[i].translation())) {
+                init_status_ = Status::InvalidArgument(
+                    "Invalid initial camera calibration for cam " + std::to_string(i));
+                return;
+            }
+            cams2ego_rot[i] = qn;
+        }
+        auto t0 = steady_clock::now();
+        init_status_ = ComputeViewTransformer(
+            cams_intrin, cams2ego_rot, cams2ego_trans,
+            ranks_bev_vec, ranks_depth_vec, ranks_feat_vec,
+            interval_starts_vec, interval_lengths_vec,
+            valid_feat_num, unique_bev_num);
+        if (!init_status_.ok()) return;
+        auto t1 = steady_clock::now();
+        TRT_LOG_INFO("BEVDet", "InitViewTransformer: %.3f ms (valid_feat=%d, unique_bev=%d)",
+                     duration<double, std::milli>(t1 - t0).count(), valid_feat_num, unique_bev_num);
+        calib_initialized_ = true;
     } else {
-        valid_feat_num = 302255;
-        unique_bev_num = 22092;
-        ranks_bev_vec.resize(valid_feat_num);
-        ranks_depth_vec.resize(valid_feat_num);
-        ranks_feat_vec.resize(valid_feat_num);
-        interval_starts_vec.resize(unique_bev_num);
-        interval_lengths_vec.resize(unique_bev_num);
-        ReadPtrTxt(debug_in_from_torch_path + "params_for_lss/ranks_bev.txt", ranks_bev_vec.data(), valid_feat_num);
-        ReadPtrTxt(debug_in_from_torch_path + "params_for_lss/ranks_depth.txt", ranks_depth_vec.data(), valid_feat_num);
-        ReadPtrTxt(debug_in_from_torch_path + "params_for_lss/ranks_feat.txt", ranks_feat_vec.data(), valid_feat_num);
-        ReadPtrTxt(debug_in_from_torch_path + "params_for_lss/interval_starts.txt", interval_starts_vec.data(), unique_bev_num);
-        ReadPtrTxt(debug_in_from_torch_path + "params_for_lss/interval_lengths.txt", interval_lengths_vec.data(), unique_bev_num);
+        cams_intrin.assign(N_img, Eigen::Matrix3f::Identity());
+        cams2ego_rot.assign(N_img, Eigen::Quaternion<float>::Identity());
+        cams2ego_trans.assign(N_img, Eigen::Translation3f(0.f, 0.f, 0.f));
+        calib_initialized_ = false;
     }
-    auto end = high_resolution_clock::now();
-    printf("InitViewTransformer cost time : %.4lf ms\n", duration<double, std::milli>(end - start).count());
 
-    init_status_ = InitEngine(engine_file, verify_manifest);
+    init_status_ = InitEngine(engine_file);
     if (!init_status_.ok()) return;
 
     init_status_ = MallocDeviceMemory();
     if (!init_status_.ok()) return;
 
-    BindAllTensorAddresses();
+    init_status_ = BindAllTensorAddresses();
+    if (!init_status_.ok()) return;
 
     if (pred_det3d) {
         int det_h = bev_h;
@@ -166,15 +235,19 @@ BEVDet::BEVDet(const std::string &config_file, int n_img,
         }
         float det_x_step = (x_end - x_start) / static_cast<float>(det_w);
         float det_y_step = (y_end - y_start) / static_cast<float>(det_h);
-        printf("[BEVDet] Det3D Head: %zu tasks, %d classes, grid=%dx%d (step=%.3f,%.3f), dtype=%s\n",
-               class_num_pre_task.size(), class_num, det_h, det_w, det_x_step, det_y_step,
-               det3d_output_fp16 ? "FP16" : "FP32");
+        TRT_LOG_INFO("BEVDet", "Det3D Head: %zu tasks, %d classes, grid=%dx%d (step=%.3f,%.3f), dtype=%s",
+                     class_num_pre_task.size(), class_num, det_h, det_w, det_x_step, det_y_step,
+                     det3d_output_fp16 ? "FP16" : "FP32");
         postprocess_ptr = std::make_unique<PostprocessGPU>(
             class_num, score_thresh, nms_overlap_thresh,
             nms_pre_maxnum, nms_post_maxnum, down_sample,
             det_h, det_w, det_x_step, det_y_step, x_start,
             y_start, class_num_pre_task, nms_rescale_factor,
             nms_thr_per_task);
+        if (!postprocess_ptr->InitStatus().ok()) {
+            init_status_ = postprocess_ptr->InitStatus();
+            return;
+        }
     }
 
     if (buffer_map.count("img")) {
@@ -189,11 +262,21 @@ BEVDet::BEVDet(const std::string &config_file, int n_img,
     }
 
     preprocess_ptr->type_int = static_cast<int>(trt_engine->getTensorDataType(img_tensor_name_.c_str()));
-    cudaError_t serr = cudaStreamCreateWithFlags(&infer_stream, cudaStreamNonBlocking);
-    if (serr != cudaSuccess) {
-        init_status_ = Status::CudaError(serr, __FILE__, __LINE__);
-        return;
-    }
+
+    auto create_cuda_objs = [&]() -> Status {
+        TRT_RETURN_IF_CUDA_ERROR(cudaStreamCreateWithFlags(&infer_stream, cudaStreamNonBlocking));
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventCreate(&ev_pre0_));
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventCreate(&ev_pre1_));
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventCreate(&ev_trt1_));
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventCreate(&ev_post1_));
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventCreateWithFlags(&ev_sync_, cudaEventDisableTiming | cudaEventBlockingSync));
+        for (int s = 0; s < 2; ++s) {
+            TRT_RETURN_IF_CUDA_ERROR(cudaEventCreateWithFlags(&staging_done_ev_[s], cudaEventDisableTiming | cudaEventBlockingSync));
+        }
+        return Status::Ok();
+    };
+    init_status_ = create_cuda_objs();
+    if (!init_status_.ok()) return;
 
     if (pred_occ) {
         if (buffer_map.count("cls_occ_label")) {
@@ -209,8 +292,10 @@ BEVDet::BEVDet(const std::string &config_file, int n_img,
         } else {
             occ_voxel_num = static_cast<size_t>(bev_h) * static_cast<size_t>(bev_w) * static_cast<size_t>(occ_z);
         }
-        CHECK_CUDA(cudaMalloc((void**)&occ_label_u8_dev, occ_voxel_num * sizeof(uint8_t)));
-        CHECK_CUDA(cudaMallocHost((void**)&occ_label_u8_host, occ_voxel_num * sizeof(uint8_t)));
+        init_status_ = occ_label_u8_dev_.Reserve(occ_voxel_num * sizeof(uint8_t), true);
+        if (!init_status_.ok()) return;
+        init_status_ = occ_label_u8_host_.Reserve(occ_voxel_num * sizeof(uint8_t));
+        if (!init_status_.ok()) return;
     }
 
     if (pred_panoptic && pred_occ && buffer_map.count("inst_center") && buffer_map.count("inst_offset")) {
@@ -220,42 +305,78 @@ BEVDet::BEVDet(const std::string &config_file, int n_img,
             panoptic_center_thresh,
             panoptic_max_instances,
             panoptic_max_assign_dist);
-        CHECK_CUDA(cudaMalloc((void**)&occ_inst_id_dev, occ_voxel_num * sizeof(int32_t)));
-        CHECK_CUDA(cudaMallocHost((void**)&occ_inst_id_host, occ_voxel_num * sizeof(int32_t)));
+        if (!panoptic_post_ptr->InitStatus().ok()) {
+            init_status_ = panoptic_post_ptr->InitStatus();
+            return;
+        }
+        init_status_ = occ_inst_id_dev_.Reserve(occ_voxel_num * sizeof(int32_t), true);
+        if (!init_status_.ok()) return;
+        init_status_ = occ_inst_id_host_.Reserve(occ_voxel_num * sizeof(int32_t));
+        if (!init_status_.ok()) return;
     }
 
     if (use_adj && buffer_map.count("curr_bevfeat")) {
         adj_frame_ptr = std::make_unique<adjFrame>(
             adj_num, trt_buffers_[buffer_map["curr_bevfeat"]].size());
-        transforms_pinned_.Reserve(static_cast<size_t>(std::max(1, adj_num)) * transform_size * sizeof(float));
-        flag_pinned_.Reserve(sizeof(int32_t));
+        if (!adj_frame_ptr->InitStatus().ok()) {
+            init_status_ = adj_frame_ptr->InitStatus();
+            return;
+        }
+        for (int s = 0; s < 2; ++s) {
+            init_status_ = transforms_pinned_[s].Reserve(
+                static_cast<size_t>(std::max(1, adj_num)) * transform_size * sizeof(float));
+            if (!init_status_.ok()) return;
+            init_status_ = flag_pinned_[s].Reserve(sizeof(int32_t));
+            if (!init_status_.ok()) return;
+        }
     }
     if (use_stereo && buffer_map.count("curr_stereo_feat")) {
         stereo_frame_ptr = std::make_unique<adjFrame>(
             1, trt_buffers_[buffer_map["curr_stereo_feat"]].size());
-        stereo_trans_pinned_.Reserve(static_cast<size_t>(N_img) * 16 * sizeof(float));
+        if (!stereo_frame_ptr->InitStatus().ok()) {
+            init_status_ = stereo_frame_ptr->InitStatus();
+            return;
+        }
+        for (int s = 0; s < 2; ++s) {
+            init_status_ = stereo_trans_pinned_[s].Reserve(static_cast<size_t>(N_img) * 16 * sizeof(float));
+            if (!init_status_.ok()) return;
+        }
     }
 
     if (buffer_map.count("cam_params") || buffer_map.count("mlp_input")) {
-        int cp_idx = buffer_map.count("cam_params") ? buffer_map["cam_params"] : buffer_map["mlp_input"];
-        cam_params_pinned_.Reserve(static_cast<size_t>(N_img * cam_params_size) * sizeof(float));
-        InitCamParams(cams2ego_rot, cams2ego_trans, cams_intrin);
-        CHECK_CUDA(cudaMemcpy(trt_buffers_[cp_idx].data(), cam_params_pinned_.data(),
-                              std::min(trt_buffers_[cp_idx].size(), cam_params_pinned_.size()),
-                              cudaMemcpyHostToDevice));
+        init_status_ = cam_params_pinned_.Reserve(static_cast<size_t>(N_img * cam_params_size) * sizeof(float));
+        if (!init_status_.ok()) return;
+        if (calib_initialized_) {
+            int cp_idx = buffer_map.count("cam_params") ? buffer_map["cam_params"] : buffer_map["mlp_input"];
+            InitCamParams(cams2ego_rot, cams2ego_trans, cams_intrin);
+            cudaError_t cerr = cudaMemcpy(trt_buffers_[cp_idx].data(), cam_params_pinned_.data(),
+                                          std::min(trt_buffers_[cp_idx].size(), cam_params_pinned_.size()),
+                                          cudaMemcpyHostToDevice);
+            if (cerr != cudaSuccess) {
+                init_status_ = StatusFromCuda(cerr, __FILE__, __LINE__);
+                return;
+            }
+        }
     }
 
-    auto upload_lss = [&](const std::string& name, const std::vector<int>& vec) {
-        if (buffer_map.count(name) && !vec.empty()) {
-            CHECK_CUDA(cudaMemcpy(trt_buffers_[buffer_map[name]].data(), vec.data(),
-                                  vec.size() * sizeof(int), cudaMemcpyHostToDevice));
-        }
-    };
-    upload_lss("ranks_bev", ranks_bev_vec);
-    upload_lss("ranks_depth", ranks_depth_vec);
-    upload_lss("ranks_feat", ranks_feat_vec);
-    upload_lss("interval_starts", interval_starts_vec);
-    upload_lss("interval_lengths", interval_lengths_vec);
+    if (calib_initialized_) {
+        auto upload_lss = [&](const std::string& name, const std::vector<int>& vec) -> Status {
+            if (buffer_map.count(name) && !vec.empty()) {
+                size_t bytes = vec.size() * sizeof(int);
+                if (bytes > trt_buffers_[buffer_map[name]].capacity()) {
+                    return Status::OutOfRange("Initial LSS tensor '" + name + "' exceeds profile capacity");
+                }
+                TRT_RETURN_IF_CUDA_ERROR(cudaMemcpy(trt_buffers_[buffer_map[name]].data(), vec.data(),
+                                                    bytes, cudaMemcpyHostToDevice));
+            }
+            return Status::Ok();
+        };
+        if (!(init_status_ = upload_lss("ranks_bev", ranks_bev_vec)).ok()) return;
+        if (!(init_status_ = upload_lss("ranks_depth", ranks_depth_vec)).ok()) return;
+        if (!(init_status_ = upload_lss("ranks_feat", ranks_feat_vec)).ok()) return;
+        if (!(init_status_ = upload_lss("interval_starts", interval_starts_vec)).ok()) return;
+        if (!(init_status_ = upload_lss("interval_lengths", interval_lengths_vec)).ok()) return;
+    }
 }
 
 void BEVDet::InitCamParams(const std::vector<Eigen::Quaternion<float>> &curr_cams2ego_rot,
@@ -291,166 +412,192 @@ void BEVDet::InitCamParams(const std::vector<Eigen::Quaternion<float>> &curr_cam
 Status BEVDet::InitParams(const std::string &config_file) {
     YAML::Node model_config;
     try {
-        model_config = YAML::LoadFile(config_file);
-    } catch (const std::exception& e) {
-        return Status::IoError("Failed loading model config YAML '" + config_file + "': " + e.what());
-    }
-
-    if (!model_config["data_config"] || !model_config["grid_config"] || !model_config["model"]) {
-        return Status::InvalidArgument("Model config YAML missing required sections (data_config/grid_config/model)");
-    }
-
-    mean.assign(3, 0.0f);
-    std.assign(3, 1.0f);
-
-    N_img = model_config["data_config"]["Ncams"].as<int>();
-    src_img_h = model_config["data_config"]["src_size"][0].as<int>();
-    src_img_w = model_config["data_config"]["src_size"][1].as<int>();
-    input_img_h = model_config["data_config"]["input_size"][0].as<int>();
-    input_img_w = model_config["data_config"]["input_size"][1].as<int>();
-    crop_h = model_config["data_config"]["crop"][0].as<int>();
-    crop_w = model_config["data_config"]["crop"][1].as<int>();
-    for (int i = 0; i < 3; ++i) {
-        mean[i] = model_config["mean"][i].as<float>();
-        std[i] = model_config["std"][i].as<float>();
-    }
-    down_sample = model_config["model"]["down_sample"].as<int>();
-    depth_start = model_config["grid_config"]["depth"][0].as<float>();
-    depth_end = model_config["grid_config"]["depth"][1].as<float>();
-    depth_step = model_config["grid_config"]["depth"][2].as<float>();
-    x_start = model_config["grid_config"]["x"][0].as<float>();
-    x_end = model_config["grid_config"]["x"][1].as<float>();
-    x_step = model_config["grid_config"]["x"][2].as<float>();
-    y_start = model_config["grid_config"]["y"][0].as<float>();
-    y_end = model_config["grid_config"]["y"][1].as<float>();
-    y_step = model_config["grid_config"]["y"][2].as<float>();
-    z_start = model_config["grid_config"]["z"][0].as<float>();
-    z_end = model_config["grid_config"]["z"][1].as<float>();
-    z_step = model_config["grid_config"]["z"][2].as<float>();
-
-    use_adj = model_config["use_adj"] ? model_config["use_adj"].as<bool>() : false;
-    use_stereo = model_config["use_stereo"] ? model_config["use_stereo"].as<bool>() : false;
-    use_sid = model_config["sid"] ? model_config["sid"].as<bool>() : false;
-    if (model_config["pred_det3d"] || model_config["pred_occ"]) {
-        pred_det3d = model_config["pred_det3d"] ? model_config["pred_det3d"].as<bool>() : false;
-        pred_occ = model_config["pred_occ"] ? model_config["pred_occ"].as<bool>() : false;
-    } else {
-        pred_occ = (model_config["model"] && model_config["model"]["occ_task"]) ? true : false;
-        pred_det3d = (model_config["model"] && model_config["model"]["tasks"]) ? !pred_occ : false;
-    }
-    pred_panoptic = model_config["pred_panoptic"] ? model_config["pred_panoptic"].as<bool>() : false;
-    use_depth = model_config["use_depth"] ? model_config["use_depth"].as<bool>() : true;
-    transform_size = model_config["transform_size"] ? model_config["transform_size"].as<int>() : 6;
-    cam_params_size = model_config["cam_params_size"] ? model_config["cam_params_size"].as<int>() : 27;
-    bevpool_channel = (model_config["model"] && model_config["model"]["bevpool_channels"])
-                          ? model_config["model"]["bevpool_channels"].as<int>()
-                          : 64;
-
-    if (pred_det3d) {
-        nms_pre_maxnum = model_config["test_cfg"]["pre_max_size"]
-                             ? model_config["test_cfg"]["pre_max_size"].as<int>()
-                             : model_config["test_cfg"]["max_per_img"].as<int>();
-        nms_post_maxnum = model_config["test_cfg"]["post_max_size"].as<int>();
-        score_thresh = model_config["test_cfg"]["score_threshold"].as<float>();
-        YAML::Node nms_thr_node = model_config["test_cfg"]["nms_thr"];
-        nms_thr_per_task.clear();
-        if (nms_thr_node && nms_thr_node.IsSequence()) {
-            for (size_t idx = 0; idx < nms_thr_node.size(); ++idx) {
-                nms_thr_per_task.push_back(nms_thr_node[idx].as<float>());
-            }
-            nms_overlap_thresh = nms_thr_per_task.empty() ? 0.2f : nms_thr_per_task[0];
-        } else if (nms_thr_node) {
-            nms_overlap_thresh = nms_thr_node.as<float>();
-            nms_thr_per_task.push_back(nms_overlap_thresh);
+        if (!opts_.model_config_yaml.empty()) {
+            model_config = YAML::Load(opts_.model_config_yaml);
+            config_digest_ = EngineManifest::ComputeBufferFnv1a64(
+                opts_.model_config_yaml.data(), opts_.model_config_yaml.size());
         } else {
-            nms_overlap_thresh = 0.2f;
+            model_config = YAML::LoadFile(config_file);
+            config_digest_ = EngineManifest::ComputeFileFnv1a64(config_file);
         }
 
-        YAML::Node nms_factor_node = model_config["test_cfg"]["nms_rescale_factor"];
-        nms_rescale_factor.clear();
-        for (size_t idx = 0; idx < nms_factor_node.size(); ++idx) {
-            YAML::Node item = nms_factor_node[idx];
-            if (item.IsSequence()) {
-                for (size_t j = 0; j < item.size(); ++j) {
-                    nms_rescale_factor.push_back(item[j].as<float>());
+        if (!model_config["data_config"] || !model_config["grid_config"] || !model_config["model"]) {
+            return Status::InvalidArgument("Model config YAML missing required sections (data_config/grid_config/model)");
+        }
+
+        mean.assign(3, 0.0f);
+        std.assign(3, 1.0f);
+
+        N_img = model_config["data_config"]["Ncams"].as<int>();
+        src_img_h = model_config["data_config"]["src_size"][0].as<int>();
+        src_img_w = model_config["data_config"]["src_size"][1].as<int>();
+        input_img_h = model_config["data_config"]["input_size"][0].as<int>();
+        input_img_w = model_config["data_config"]["input_size"][1].as<int>();
+        crop_h = model_config["data_config"]["crop"][0].as<int>();
+        crop_w = model_config["data_config"]["crop"][1].as<int>();
+        for (int i = 0; i < 3; ++i) {
+            mean[i] = model_config["mean"][i].as<float>();
+            std[i] = model_config["std"][i].as<float>();
+            if (!std::isfinite(mean[i]) || !std::isfinite(std[i]) || std::fabs(std[i]) <= 1e-12f) {
+                return Status::InvalidArgument("Invalid mean/std normalization parameters in YAML");
+            }
+        }
+        down_sample = model_config["model"]["down_sample"].as<int>();
+        depth_start = model_config["grid_config"]["depth"][0].as<float>();
+        depth_end = model_config["grid_config"]["depth"][1].as<float>();
+        depth_step = model_config["grid_config"]["depth"][2].as<float>();
+        x_start = model_config["grid_config"]["x"][0].as<float>();
+        x_end = model_config["grid_config"]["x"][1].as<float>();
+        x_step = model_config["grid_config"]["x"][2].as<float>();
+        y_start = model_config["grid_config"]["y"][0].as<float>();
+        y_end = model_config["grid_config"]["y"][1].as<float>();
+        y_step = model_config["grid_config"]["y"][2].as<float>();
+        z_start = model_config["grid_config"]["z"][0].as<float>();
+        z_end = model_config["grid_config"]["z"][1].as<float>();
+        z_step = model_config["grid_config"]["z"][2].as<float>();
+
+        if (N_img <= 0 || N_img > kMaxSensorCams || src_img_h <= 0 || src_img_w <= 0 ||
+            input_img_h <= 0 || input_img_w <= 0 || down_sample <= 0 ||
+            depth_step <= 0.f || x_step <= 0.f || y_step <= 0.f || z_step <= 0.f) {
+            return Status::InvalidArgument("Non-positive or out-of-range geometry parameters in model YAML");
+        }
+
+        use_adj = model_config["use_adj"] ? model_config["use_adj"].as<bool>() : false;
+        use_stereo = model_config["use_stereo"] ? model_config["use_stereo"].as<bool>() : false;
+        use_sid = model_config["sid"] ? model_config["sid"].as<bool>() : false;
+        if (model_config["pred_det3d"] || model_config["pred_occ"]) {
+            pred_det3d = model_config["pred_det3d"] ? model_config["pred_det3d"].as<bool>() : false;
+            pred_occ = model_config["pred_occ"] ? model_config["pred_occ"].as<bool>() : false;
+        } else {
+            pred_occ = (model_config["model"] && model_config["model"]["occ_task"]) ? true : false;
+            pred_det3d = (model_config["model"] && model_config["model"]["tasks"]) ? !pred_occ : false;
+        }
+        pred_panoptic = model_config["pred_panoptic"] ? model_config["pred_panoptic"].as<bool>() : false;
+        use_depth = model_config["use_depth"] ? model_config["use_depth"].as<bool>() : true;
+        transform_size = model_config["transform_size"] ? model_config["transform_size"].as<int>() : 6;
+        cam_params_size = model_config["cam_params_size"] ? model_config["cam_params_size"].as<int>() : 27;
+        bevpool_channel = (model_config["model"] && model_config["model"]["bevpool_channels"])
+                              ? model_config["model"]["bevpool_channels"].as<int>()
+                              : 64;
+
+        if (pred_det3d) {
+            nms_pre_maxnum = model_config["test_cfg"]["pre_max_size"]
+                                 ? model_config["test_cfg"]["pre_max_size"].as<int>()
+                                 : model_config["test_cfg"]["max_per_img"].as<int>();
+            nms_post_maxnum = model_config["test_cfg"]["post_max_size"].as<int>();
+            score_thresh = model_config["test_cfg"]["score_threshold"].as<float>();
+            YAML::Node nms_thr_node = model_config["test_cfg"]["nms_thr"];
+            nms_thr_per_task.clear();
+            if (nms_thr_node && nms_thr_node.IsSequence()) {
+                for (size_t idx = 0; idx < nms_thr_node.size(); ++idx) {
+                    nms_thr_per_task.push_back(nms_thr_node[idx].as<float>());
                 }
+                nms_overlap_thresh = nms_thr_per_task.empty() ? 0.2f : nms_thr_per_task[0];
+            } else if (nms_thr_node) {
+                nms_overlap_thresh = nms_thr_node.as<float>();
+                nms_thr_per_task.push_back(nms_overlap_thresh);
             } else {
-                nms_rescale_factor.push_back(item.as<float>());
+                nms_overlap_thresh = 0.2f;
+            }
+
+            YAML::Node nms_factor_node = model_config["test_cfg"]["nms_rescale_factor"];
+            nms_rescale_factor.clear();
+            for (size_t idx = 0; idx < nms_factor_node.size(); ++idx) {
+                YAML::Node item = nms_factor_node[idx];
+                if (item.IsSequence()) {
+                    for (size_t j = 0; j < item.size(); ++j) {
+                        nms_rescale_factor.push_back(item[j].as<float>());
+                    }
+                } else {
+                    nms_rescale_factor.push_back(item.as<float>());
+                }
+            }
+
+            class_num = 0;
+            class_num_pre_task.clear();
+            for (auto it : model_config["model"]["tasks"]) {
+                int num = it["num_class"].as<int>();
+                class_num_pre_task.push_back(num);
+                class_num += num;
+            }
+
+            YAML::Node ch_ch = model_config["model"]["common_head"]["channels"];
+            YAML::Node ch_nm = model_config["model"]["common_head"]["names"];
+            for (size_t i = 0; i < ch_ch.size(); i++) {
+                out_num_task_head[ch_nm[i].as<std::string>()] = ch_ch[i].as<int>();
             }
         }
 
-        class_num = 0;
-        class_num_pre_task.clear();
-        for (auto it : model_config["model"]["tasks"]) {
-            int num = it["num_class"].as<int>();
-            class_num_pre_task.push_back(num);
-            class_num += num;
+        if (pred_occ) {
+            YAML::Node occ_task = model_config["model"]["occ_task"];
+            occ_class_num_pre_task.clear();
+            int num = (occ_task && occ_task["occ_num_class"]) ? occ_task["occ_num_class"].as<int>() : 18;
+            occ_class_num_pre_task.push_back(num);
+            occ_class_num = num;
+            occ_z = (occ_task && occ_task["occ_z"]) ? occ_task["occ_z"].as<int>() : 16;
         }
 
-        YAML::Node ch_ch = model_config["model"]["common_head"]["channels"];
-        YAML::Node ch_nm = model_config["model"]["common_head"]["names"];
-        for (size_t i = 0; i < ch_ch.size(); i++) {
-            out_num_task_head[ch_nm[i].as<std::string>()] = ch_ch[i].as<int>();
+        panoptic_thing_classes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        if (model_config["panoptic"]) {
+            auto pn = model_config["panoptic"];
+            if (pn["thing_classes"]) panoptic_thing_classes = pn["thing_classes"].as<std::vector<int>>();
+            if (pn["center_thresh"]) panoptic_center_thresh = pn["center_thresh"].as<float>();
+            if (pn["max_instances"]) panoptic_max_instances = pn["max_instances"].as<int>();
+            if (pn["max_assign_dist"]) panoptic_max_assign_dist = pn["max_assign_dist"].as<float>();
         }
+
+        float resize_test = model_config["data_config"]["resize_test"]
+                                ? model_config["data_config"]["resize_test"].as<float>()
+                                : 0.0f;
+        resize_radio = std::max(static_cast<float>(input_img_h) / src_img_h,
+                                static_cast<float>(input_img_w) / src_img_w) + resize_test;
+        feat_h = input_img_h / down_sample;
+        feat_w = input_img_w / down_sample;
+        depth_num = static_cast<int>(std::round((depth_end - depth_start) / depth_step));
+        xgrid_num = static_cast<int>(std::round((x_end - x_start) / x_step));
+        ygrid_num = static_cast<int>(std::round((y_end - y_start) / y_step));
+        zgrid_num = std::max(1, static_cast<int>(std::round((z_end - z_start) / z_step)));
+        if (feat_h <= 1 || feat_w <= 1 || depth_num <= 1 || xgrid_num <= 0 || ygrid_num <= 0 || resize_radio <= 0.f) {
+            return Status::InvalidArgument("Derived feature/grid dimensions invalid in model YAML");
+        }
+        if (zgrid_num > 1 && !(model_config["model"]["occ_task"] && model_config["model"]["occ_task"]["occ_z"])) {
+            occ_z = zgrid_num;
+        }
+        bev_h = ygrid_num;
+        bev_w = xgrid_num;
+
+        post_rot << resize_radio, 0, 0,
+                    0, resize_radio, 0,
+                    0, 0, 1;
+        post_trans.translation() << -static_cast<float>(crop_w), -static_cast<float>(crop_h), 0.0f;
+
+        adj_num = use_adj ? model_config["adj_num"].as<int>() : 0;
+        if (use_adj && adj_num <= 0) {
+            return Status::InvalidArgument("use_adj=true requires adj_num >= 1");
+        }
+
+        float offset_h = static_cast<float>(crop_h) / resize_radio;
+        float offset_w = static_cast<float>(crop_w) / resize_radio;
+        SamplingMode sampling_mode = SamplingMode::kBilinear;
+        if (opts_.sampling_mode == SdkSamplingMode::kNearest) {
+            sampling_mode = SamplingMode::kNearest;
+        } else if (opts_.sampling_mode == SdkSamplingMode::kBilinear) {
+            sampling_mode = SamplingMode::kBilinear;
+        } else if (model_config["sampling"] && model_config["sampling"].as<std::string>() == "nearest") {
+            sampling_mode = SamplingMode::kNearest;
+        }
+        TRT_LOG_INFO("BEVDet", "Preprocess sampling: %s",
+                     sampling_mode == SamplingMode::kBilinear ? "bilinear" : "nearest");
+        preprocess_ptr = std::make_unique<PreprocessGPU>(
+            N_img, src_img_h, src_img_w,
+            input_img_h, input_img_w, 0,
+            mean.data(), std.data(),
+            offset_h, offset_w, resize_radio,
+            sampling_mode);
+        return Status::Ok();
+    } catch (const std::exception& e) {
+        return Status::InvalidArgument("Failed parsing model config YAML: " + std::string(e.what()));
     }
-
-    if (pred_occ) {
-        YAML::Node occ_task = model_config["model"]["occ_task"];
-        occ_class_num_pre_task.clear();
-        int num = (occ_task && occ_task["occ_num_class"]) ? occ_task["occ_num_class"].as<int>() : 18;
-        occ_class_num_pre_task.push_back(num);
-        occ_class_num = num;
-        occ_z = (occ_task && occ_task["occ_z"]) ? occ_task["occ_z"].as<int>() : 16;
-    }
-
-    panoptic_thing_classes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-    if (model_config["panoptic"]) {
-        auto pn = model_config["panoptic"];
-        if (pn["thing_classes"]) panoptic_thing_classes = pn["thing_classes"].as<std::vector<int>>();
-        if (pn["center_thresh"]) panoptic_center_thresh = pn["center_thresh"].as<float>();
-        if (pn["max_instances"]) panoptic_max_instances = pn["max_instances"].as<int>();
-        if (pn["max_assign_dist"]) panoptic_max_assign_dist = pn["max_assign_dist"].as<float>();
-    }
-
-    float resize_test = model_config["data_config"]["resize_test"]
-                            ? model_config["data_config"]["resize_test"].as<float>()
-                            : 0.0f;
-    resize_radio = std::max(static_cast<float>(input_img_h) / src_img_h,
-                            static_cast<float>(input_img_w) / src_img_w) + resize_test;
-    feat_h = input_img_h / down_sample;
-    feat_w = input_img_w / down_sample;
-    depth_num = static_cast<int>(std::round((depth_end - depth_start) / depth_step));
-    xgrid_num = static_cast<int>(std::round((x_end - x_start) / x_step));
-    ygrid_num = static_cast<int>(std::round((y_end - y_start) / y_step));
-    zgrid_num = std::max(1, static_cast<int>(std::round((z_end - z_start) / z_step)));
-    if (zgrid_num > 1 && !(model_config["model"]["occ_task"] && model_config["model"]["occ_task"]["occ_z"])) {
-        occ_z = zgrid_num;
-    }
-    bev_h = ygrid_num;
-    bev_w = xgrid_num;
-
-    post_rot << resize_radio, 0, 0,
-                0, resize_radio, 0,
-                0, 0, 1;
-    post_trans.translation() << -static_cast<float>(crop_w), -static_cast<float>(crop_h), 0.0f;
-
-    adj_num = use_adj ? model_config["adj_num"].as<int>() : 0;
-
-    float offset_h = static_cast<float>(crop_h) / resize_radio;
-    float offset_w = static_cast<float>(crop_w) / resize_radio;
-    SamplingMode sampling_mode = SamplingMode::kBilinear;
-    if (model_config["sampling"] && model_config["sampling"].as<std::string>() == "nearest") {
-        sampling_mode = SamplingMode::kNearest;
-    }
-    printf("[BEVDet] Preprocess sampling: %s\n",
-           sampling_mode == SamplingMode::kBilinear ? "bilinear" : "nearest");
-    preprocess_ptr = std::make_unique<PreprocessGPU>(
-        N_img, src_img_h, src_img_w,
-        input_img_h, input_img_w, 0,
-        mean.data(), std.data(),
-        offset_h, offset_w, resize_radio,
-        sampling_mode);
-    return Status::Ok();
 }
 
 Status BEVDet::MallocDeviceMemory() {
@@ -479,10 +626,33 @@ Status BEVDet::MallocDeviceMemory() {
             }
         }
         TRT_RETURN_IF_ERROR(trt_buffers_[i].Reserve(cap, true));
-        // Logical current byte size = actual current shape bytes
         if (size < cap) {
-            // Keep allocated capacity >= cap while remembering logical bytes via Reserve(size, false)
             TRT_RETURN_IF_ERROR(trt_buffers_[i].Reserve(size, false));
+        }
+    }
+
+    // Validate temporal / stereo buffer byte-size contracts upfront (zero runtime OOB!)
+    if (use_adj && buffer_map.count("adj_feats") && buffer_map.count("curr_bevfeat")) {
+        size_t adj_total = trt_buffers_[buffer_map["adj_feats"]].size();
+        size_t curr_sz = trt_buffers_[buffer_map["curr_bevfeat"]].size();
+        if (adj_num <= 0 || adj_total != curr_sz * static_cast<size_t>(adj_num)) {
+            return Status::IncompatibleEngine(
+                "Temporal tensor size mismatch: adj_feats=" + std::to_string(adj_total) +
+                " bytes vs adj_num(" + std::to_string(adj_num) + ") * curr_bevfeat(" +
+                std::to_string(curr_sz) + ")");
+        }
+    }
+    if (use_stereo && buffer_map.count("curr_stereo_feat")) {
+        int prev_idx = buffer_map.count("prev_stereo_feat") ? buffer_map["prev_stereo_feat"]
+                       : (buffer_map.count("adj_stereo_feat") ? buffer_map["adj_stereo_feat"] : -1);
+        if (prev_idx >= 0) {
+            size_t prev_sz = trt_buffers_[prev_idx].size();
+            size_t curr_sz = trt_buffers_[buffer_map["curr_stereo_feat"]].size();
+            if (prev_sz != curr_sz) {
+                return Status::IncompatibleEngine(
+                    "Stereo tensor size mismatch: prev_stereo_feat=" + std::to_string(prev_sz) +
+                    " vs curr_stereo_feat=" + std::to_string(curr_sz));
+            }
         }
     }
 
@@ -493,13 +663,15 @@ Status BEVDet::MallocDeviceMemory() {
     det3d_output_fp16 = false;
 
     if (pred_det3d) {
+        nvinfer1::DataType expected_det_dt = nvinfer1::DataType::kFLOAT;
+        bool has_det_dt = false;
         for (size_t i = 0; i < class_num_pre_task.size(); i++) {
             std::string suf = "_" + std::to_string(i);
             auto resolve_head = [&](const std::string &base, bool required) -> int {
                 if (buffer_map.count(base + suf)) return buffer_map[base + suf];
                 if (i == 0 && buffer_map.count(base)) return buffer_map[base];
                 if (required) {
-                    fprintf(stderr, "[BEVDet] Missing required Det3D output tensor: %s%s\n", base.c_str(), suf.c_str());
+                    TRT_LOG_ERROR("BEVDet", "Missing required Det3D output tensor: %s%s", base.c_str(), suf.c_str());
                 }
                 return -1;
             };
@@ -512,9 +684,22 @@ Status BEVDet::MallocDeviceMemory() {
             if (r_idx < 0 || h_idx < 0 || d_idx < 0 || rot_idx < 0 || hm_idx < 0) {
                 return Status::IncompatibleEngine("Missing required Det3D output tensors for task " + std::to_string(i));
             }
-            if (i == 0) {
-                det3d_output_fp16 = (trt_engine->getTensorDataType(tensor_names_[r_idx].c_str()) == nvinfer1::DataType::kHALF);
+            int head_indices[6] = {r_idx, h_idx, d_idx, rot_idx, v_idx, hm_idx};
+            for (int hi : head_indices) {
+                if (hi < 0) continue;
+                nvinfer1::DataType dt = trt_engine->getTensorDataType(tensor_names_[hi].c_str());
+                if (dt != nvinfer1::DataType::kFLOAT && dt != nvinfer1::DataType::kHALF) {
+                    return Status::IncompatibleEngine("Unsupported Det3D head dtype for tensor '" + tensor_names_[hi] + "'");
+                }
+                if (!has_det_dt) {
+                    expected_det_dt = dt;
+                    has_det_dt = true;
+                } else if (dt != expected_det_dt) {
+                    return Status::IncompatibleEngine(
+                        "Mismatched Det3D head dtypes across tasks at tensor '" + tensor_names_[hi] + "'");
+                }
             }
+            det3d_output_fp16 = (expected_det_dt == nvinfer1::DataType::kHALF);
             post_buffer_vec_[i * 6 + 0] = trt_buffers_[r_idx].data();
             post_buffer_vec_[i * 6 + 1] = trt_buffers_[h_idx].data();
             post_buffer_vec_[i * 6 + 2] = trt_buffers_[d_idx].data();
@@ -530,24 +715,39 @@ Status BEVDet::MallocDeviceMemory() {
     return Status::Ok();
 }
 
-void BEVDet::BindAllTensorAddresses() {
+Status BEVDet::BindAllTensorAddresses() {
     for (size_t i = 0; i < tensor_names_.size(); ++i) {
-        trt_context->setTensorAddress(tensor_names_[i].c_str(), trt_buffers_[i].data());
+        if (!trt_context->setTensorAddress(tensor_names_[i].c_str(), trt_buffers_[i].data())) {
+            return Status::TensorRtError("Failed setTensorAddress for '" + tensor_names_[i] + "'");
+        }
     }
+    return Status::Ok();
 }
 
-void BEVDet::InitViewTransformer(std::vector<int> &ranks_bev_vec,
-                                 std::vector<int> &ranks_depth_vec,
-                                 std::vector<int> &ranks_feat_vec,
-                                 std::vector<int> &interval_starts_vec,
-                                 std::vector<int> &interval_lengths_vec) {
-    TRT_NVTX_SCOPE("BEVDet::InitViewTransformer");
+Status BEVDet::ComputeViewTransformer(
+    const std::vector<Eigen::Matrix3f> &in_intrin,
+    const std::vector<Eigen::Quaternion<float>> &in_rot,
+    const std::vector<Eigen::Translation3f> &in_trans,
+    std::vector<int> &ranks_bev_vec,
+    std::vector<int> &ranks_depth_vec,
+    std::vector<int> &ranks_feat_vec,
+    std::vector<int> &interval_starts_vec,
+    std::vector<int> &interval_lengths_vec,
+    int &out_valid_feat_num,
+    int &out_unique_bev_num) const {
+    TRT_NVTX_SCOPE("BEVDet::ComputeViewTransformer");
     const int num_points = N_img * depth_num * feat_h * feat_w;
     std::vector<Eigen::Vector3f> frustum(num_points);
 
+    if (std::fabs(post_rot.determinant()) <= 1e-8f) {
+        return Status::InvalidArgument("Singular post_rot matrix in view transformer");
+    }
     Eigen::Matrix3f inv_post = post_rot.inverse();
     for (int i = 0; i < N_img; i++) {
-        Eigen::Matrix3f inv_intrin = cams_intrin[i].inverse();
+        if (!IsFiniteMatrix3f(in_intrin[i]) || std::fabs(in_intrin[i].determinant()) <= 1e-6f) {
+            return Status::InvalidArgument("Singular or non-finite camera intrinsic matrix for cam " + std::to_string(i));
+        }
+        Eigen::Matrix3f inv_intrin = in_intrin[i].inverse();
         for (int d_ = 0; d_ < depth_num; d_++) {
             float depth_val = use_sid
                 ? std::exp(std::log(depth_start) +
@@ -563,7 +763,7 @@ void BEVDet::InitViewTransformer(std::vector<int> &ranks_bev_vec,
                     pt = inv_post * pt;
                     pt.x() *= pt.z();
                     pt.y() *= pt.z();
-                    pt = cams2ego_rot[i] * (inv_intrin * pt) + cams2ego_trans[i].translation();
+                    pt = in_rot[i] * (inv_intrin * pt) + in_trans[i].translation();
                     pt -= Eigen::Vector3f(x_start, y_start, z_start);
                     pt.x() = static_cast<float>(static_cast<int>(pt.x() / x_step));
                     pt.y() = static_cast<float>(static_cast<int>(pt.y() / y_step));
@@ -585,25 +785,30 @@ void BEVDet::InitViewTransformer(std::vector<int> &ranks_bev_vec,
         }
     }
 
-    valid_feat_num = static_cast<int>(kept.size());
-    ranks_bev_vec.resize(valid_feat_num);
-    ranks_depth_vec.resize(valid_feat_num);
-    ranks_feat_vec.resize(valid_feat_num);
-    std::vector<int> order(valid_feat_num);
-
-    for (int i = 0; i < valid_feat_num; i++) {
+    out_valid_feat_num = static_cast<int>(kept.size());
+    std::vector<int> raw_bev(out_valid_feat_num);
+    std::vector<int> order(out_valid_feat_num);
+    for (int i = 0; i < out_valid_feat_num; i++) {
         const Eigen::Vector3f &p = frustum[kept[i]];
-        ranks_bev_vec[i] = static_cast<int>(p.z()) * xgrid_num * ygrid_num +
-                           static_cast<int>(p.y()) * xgrid_num + static_cast<int>(p.x());
+        raw_bev[i] = static_cast<int>(p.z()) * xgrid_num * ygrid_num +
+                     static_cast<int>(p.y()) * xgrid_num + static_cast<int>(p.x());
         order[i] = i;
     }
 
-    thrust::sort_by_key(ranks_bev_vec.begin(), ranks_bev_vec.end(), order.begin());
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (raw_bev[a] != raw_bev[b]) return raw_bev[a] < raw_bev[b];
+        return a < b;
+    });
 
+    ranks_bev_vec.resize(out_valid_feat_num);
+    ranks_depth_vec.resize(out_valid_feat_num);
+    ranks_feat_vec.resize(out_valid_feat_num);
     const int hw = feat_h * feat_w;
     const int dhw = depth_num * hw;
-    for (int i = 0; i < valid_feat_num; i++) {
-        int orig_idx = kept[order[i]];
+    for (int i = 0; i < out_valid_feat_num; i++) {
+        int oi = order[i];
+        int orig_idx = kept[oi];
+        ranks_bev_vec[i] = raw_bev[oi];
         ranks_depth_vec[i] = orig_idx;
         int cam_i = orig_idx / dhw;
         int u = orig_idx % hw;
@@ -612,10 +817,10 @@ void BEVDet::InitViewTransformer(std::vector<int> &ranks_bev_vec,
 
     interval_starts_vec.clear();
     interval_lengths_vec.clear();
-    if (valid_feat_num > 0) {
+    if (out_valid_feat_num > 0) {
         interval_starts_vec.push_back(0);
         int len = 1;
-        for (int i = 1; i < valid_feat_num; i++) {
+        for (int i = 1; i < out_valid_feat_num; i++) {
             if (ranks_bev_vec[i] != ranks_bev_vec[i - 1]) {
                 interval_starts_vec.push_back(i);
                 interval_lengths_vec.push_back(len);
@@ -626,22 +831,28 @@ void BEVDet::InitViewTransformer(std::vector<int> &ranks_bev_vec,
         }
         interval_lengths_vec.push_back(len);
     }
-    unique_bev_num = static_cast<int>(interval_lengths_vec.size());
-    printf("valid_feat_num: %d, unique_bev_num: %d\n", valid_feat_num, unique_bev_num);
+    out_unique_bev_num = static_cast<int>(interval_lengths_vec.size());
+    return Status::Ok();
 }
 
-Status BEVDet::DeserializeTRTEngine(const std::string &engine_file, bool verify_manifest) {
-    if (verify_manifest) {
+Status BEVDet::DeserializeTRTEngine(const std::string &engine_file) {
+    if (opts_.manifest_policy != ManifestPolicy::kDisabled) {
         std::string mpath = EngineManifest::ManifestPathForEngine(engine_file);
         auto m_or = EngineManifest::Load(mpath);
-        if (m_or.ok()) {
-            Status v = m_or.value().ValidateAgainstRuntime(device_id_);
-            if (!v.ok()) {
-                return v;
+        if (!m_or.ok()) {
+            if (opts_.manifest_policy == ManifestPolicy::kStrict) {
+                return m_or.status();
             }
-            printf("[BEVDet] Verified engine manifest: %s (TRT=%d, sm_%d, %s)\n",
-                   mpath.c_str(), m_or.value().trt_version, m_or.value().sm_arch,
-                   m_or.value().precision.c_str());
+            if (m_or.status().code() == trt_bev_occ::StatusCode::kNotFound) {
+                TRT_LOG_WARN("BEVDet", "Engine manifest missing (policy=WarnIfMissing): %s", mpath.c_str());
+            } else {
+                return m_or.status();
+            }
+        } else {
+            TRT_RETURN_IF_ERROR(m_or.value().ValidateAgainstRuntime(device_id_, config_digest_));
+            TRT_LOG_INFO("BEVDet", "Verified engine manifest: %s (TRT=%d, sm_%d, %s)",
+                         mpath.c_str(), m_or.value().trt_version, m_or.value().sm_arch,
+                         m_or.value().precision.c_str());
         }
     }
 
@@ -672,8 +883,8 @@ Status BEVDet::DeserializeTRTEngine(const std::string &engine_file, bool verify_
     return Status::Ok();
 }
 
-Status BEVDet::InitEngine(const std::string &engine_file, bool verify_manifest) {
-    TRT_RETURN_IF_ERROR(DeserializeTRTEngine(engine_file, verify_manifest));
+Status BEVDet::InitEngine(const std::string &engine_file) {
+    TRT_RETURN_IF_ERROR(DeserializeTRTEngine(engine_file));
 
     trt_context.reset(trt_engine->createExecutionContext());
     if (!trt_context) {
@@ -683,6 +894,14 @@ Status BEVDet::InitEngine(const std::string &engine_file, bool verify_manifest) 
     const int nb_io = trt_engine->getNbIOTensors();
     tensor_names_.resize(nb_io);
     buffer_map.clear();
+
+    auto set_checked_shape = [&](const char* name, const nvinfer1::Dims& d) -> Status {
+        if (!trt_context->setInputShape(name, d)) {
+            return Status::IncompatibleEngine(
+                "setInputShape failed for '" + std::string(name) + "' with shape " + shapeToString(d));
+        }
+        return Status::Ok();
+    };
 
     for (int i = 0; i < nb_io; ++i) {
         std::string bname(trt_engine->getIOTensorName(i));
@@ -694,11 +913,23 @@ Status BEVDet::InitEngine(const std::string &engine_file, bool verify_manifest) 
         }
         nvinfer1::Dims dim = trt_engine->getTensorShape(bname.c_str());
         if (bname == "img" || bname == "images") {
-            trt_context->setInputShape(bname.c_str(), nvinfer1::Dims4{N_img, 3, input_img_h, input_img_w});
+            TRT_RETURN_IF_ERROR(set_checked_shape(bname.c_str(), nvinfer1::Dims4{N_img, 3, input_img_h, input_img_w}));
         } else if (bname == "ranks_depth" || bname == "ranks_feat" || bname == "ranks_bev") {
-            trt_context->setInputShape(bname.c_str(), nvinfer1::Dims{1, {valid_feat_num}});
+            nvinfer1::Dims d;
+            if (calib_initialized_) {
+                d = nvinfer1::Dims{1, {valid_feat_num}};
+            } else {
+                d = trt_engine->getProfileShape(bname.c_str(), 0, nvinfer1::OptProfileSelector::kOPT);
+            }
+            TRT_RETURN_IF_ERROR(set_checked_shape(bname.c_str(), d));
         } else if (bname == "interval_starts" || bname == "interval_lengths") {
-            trt_context->setInputShape(bname.c_str(), nvinfer1::Dims{1, {unique_bev_num}});
+            nvinfer1::Dims d;
+            if (calib_initialized_) {
+                d = nvinfer1::Dims{1, {unique_bev_num}};
+            } else {
+                d = trt_engine->getProfileShape(bname.c_str(), 0, nvinfer1::OptProfileSelector::kOPT);
+            }
+            TRT_RETURN_IF_ERROR(set_checked_shape(bname.c_str(), d));
         } else if (bname == "adj_feats") {
             nvinfer1::Dims d{};
             d.nbDims = 5;
@@ -708,7 +939,7 @@ Status BEVDet::InitEngine(const std::string &engine_file, bool verify_manifest) 
             d.d[2] = (dim.d[2] > 0) ? dim.d[2] : temporal_c;
             d.d[3] = (dim.d[3] > 0) ? dim.d[3] : bev_h;
             d.d[4] = (dim.d[4] > 0) ? dim.d[4] : bev_w;
-            trt_context->setInputShape(bname.c_str(), d);
+            TRT_RETURN_IF_ERROR(set_checked_shape(bname.c_str(), d));
         } else if (bname == "transforms") {
             nvinfer1::Dims d = dim;
             if (d.nbDims == 3) {
@@ -719,15 +950,19 @@ Status BEVDet::InitEngine(const std::string &engine_file, bool verify_manifest) 
                 if (d.d[0] < 0) d.d[0] = std::max(1, adj_num);
                 if (d.d[1] < 0) d.d[1] = transform_size;
             }
-            trt_context->setInputShape(bname.c_str(), d);
+            TRT_RETURN_IF_ERROR(set_checked_shape(bname.c_str(), d));
         } else if (bname == "flag") {
             nvinfer1::Dims d = dim;
             for (int k = 0; k < d.nbDims; ++k) if (d.d[k] < 0) d.d[k] = 1;
-            trt_context->setInputShape(bname.c_str(), d);
+            TRT_RETURN_IF_ERROR(set_checked_shape(bname.c_str(), d));
         } else if (HasDynamicDim(dim)) {
             nvinfer1::Dims opt = trt_engine->getProfileShape(bname.c_str(), 0, nvinfer1::OptProfileSelector::kOPT);
-            if (opt.nbDims > 0) trt_context->setInputShape(bname.c_str(), opt);
+            if (opt.nbDims > 0) TRT_RETURN_IF_ERROR(set_checked_shape(bname.c_str(), opt));
         }
+    }
+
+    if (!trt_context->allInputDimensionsSpecified()) {
+        return Status::IncompatibleEngine("Not all TensorRT input dimensions were specified");
     }
 
     for (int i = 0; i < nb_io; ++i) {
@@ -741,32 +976,78 @@ Status BEVDet::InitEngine(const std::string &engine_file, bool verify_manifest) 
     return Status::Ok();
 }
 
-void BEVDet::InvalidateGraphs() {
-    if (infer_stream) cudaStreamSynchronize(infer_stream);
-    if (infer_graph_exec) { cudaGraphExecDestroy(infer_graph_exec); infer_graph_exec = nullptr; }
-    if (infer_graph) { cudaGraphDestroy(infer_graph); infer_graph = nullptr; }
-    graph_captured = false;
+void BEVDet::InvalidateSlotGraphsLocked() {
     for (int s = 0; s < 2; ++s) {
         if (slot_graph_exec[s]) { cudaGraphExecDestroy(slot_graph_exec[s]); slot_graph_exec[s] = nullptr; }
         if (slot_graph[s]) { cudaGraphDestroy(slot_graph[s]); slot_graph[s] = nullptr; }
         slot_graph_ready[s] = false;
+        slot_imgs_dev[s] = nullptr;
+        slot_occ_host[s] = nullptr;
     }
+}
+
+void BEVDet::InvalidateGraphsLocked() {
+    if (infer_stream) cudaStreamSynchronize(infer_stream);
+    if (infer_graph_exec) { cudaGraphExecDestroy(infer_graph_exec); infer_graph_exec = nullptr; }
+    if (infer_graph) { cudaGraphDestroy(infer_graph); infer_graph = nullptr; }
+    graph_captured = false;
+    graph_capture_failed_ = false;
+    InvalidateSlotGraphsLocked();
+}
+
+void BEVDet::InvalidateSlotGraphs() {
+    std::lock_guard<std::mutex> lk(infer_mtx_);
+    ScopedCudaDevice dev_guard(device_id_);
+    if (infer_stream) cudaStreamSynchronize(infer_stream);
+    InvalidateSlotGraphsLocked();
 }
 
 void BEVDet::ResetTemporalState() {
     std::lock_guard<std::mutex> lk(infer_mtx_);
     if (adj_frame_ptr) adj_frame_ptr->reset();
     if (stereo_frame_ptr) stereo_frame_ptr->reset();
+    has_last_timestamp_ = false;
+    last_timestamp_us_ = 0;
 }
 
-void BEVDet::GetAdjBEVFeature(const std::string &curr_scene_token,
-                              const Eigen::Quaternion<float> &ego2global_rot,
-                              const Eigen::Translation3f &ego2global_trans) {
+trt_bev_occ::RuntimeHealthStats BEVDet::GetHealthStats() const {
+    std::lock_guard<std::mutex> lk(infer_mtx_);
+    trt_bev_occ::RuntimeHealthStats st;
+    st.frames_completed = frames_completed_;
+    st.frames_failed = frames_failed_;
+    st.temporal_resets = temporal_resets_;
+    st.total_dropped_cams = total_dropped_cams_;
+    st.device_id = device_id_;
+    st.cuda_graph_enabled = opts_.enable_cuda_graph;
+    st.cuda_graph_active = graph_captured && (infer_graph_exec != nullptr);
+    st.temporal_warm = (adj_frame_ptr && adj_frame_ptr->isInit()) ||
+                       (stereo_frame_ptr && stereo_frame_ptr->isInit());
+    ScopedCudaDevice dev_guard(device_id_);
+    if (dev_guard.status().ok()) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            st.gpu_mem_free_bytes = free_b;
+            st.gpu_mem_total_bytes = total_b;
+        }
+    }
+    return st;
+}
+
+Status BEVDet::GetAdjBEVFeature(const std::string &curr_scene_token,
+                                const Eigen::Quaternion<float> &ego2global_rot,
+                                const Eigen::Translation3f &ego2global_trans,
+                                cudaStream_t stream,
+                                int staging_slot) {
     if (!adj_frame_ptr || !buffer_map.count("adj_feats") ||
         !buffer_map.count("transforms") || !buffer_map.count("flag")) {
-        return;
+        return Status::Ok();
     }
     TRT_NVTX_SCOPE_COLOR("BEVDet::GetAdjBEVFeature", 0xFFEA4335u);
+
+    int slot = staging_slot & 1;
+    if (staging_done_ev_[slot]) {
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventSynchronize(staging_done_ev_[slot]));
+    }
 
     int32_t flag = 1;
     if (!adj_frame_ptr->isInit() || adj_frame_ptr->lastScenesToken() != curr_scene_token) {
@@ -774,14 +1055,15 @@ void BEVDet::GetAdjBEVFeature(const std::string &curr_scene_token,
         flag = 0;
     }
 
-    float* tf_host = transforms_pinned_.as<float>();
+    float* tf_host = transforms_pinned_[slot].as<float>();
     const int adj_idx = buffer_map["adj_feats"];
     size_t buf_size = trt_buffers_[adj_idx].size() / static_cast<size_t>(adj_num);
 
     for (int i = 0; i < adj_num; i++) {
         const void* adj_buffer = adj_frame_ptr->getFrameBuffer(i);
-        CHECK_CUDA(cudaMemcpyAsync(static_cast<char*>(trt_buffers_[adj_idx].data()) + i * buf_size,
-                                   adj_buffer, buf_size, cudaMemcpyDeviceToDevice, infer_stream));
+        TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+            static_cast<char*>(trt_buffers_[adj_idx].data()) + static_cast<size_t>(i) * buf_size,
+            adj_buffer, buf_size, cudaMemcpyDeviceToDevice, stream));
         float* row = tf_host + i * transform_size;
         if (flag == 0) {
             row[0] = 1.f; row[1] = 0.f; row[2] = 0.f;
@@ -795,22 +1077,33 @@ void BEVDet::GetAdjBEVFeature(const std::string &curr_scene_token,
     }
 
     int tf_idx = buffer_map["transforms"];
-    CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[tf_idx].data(), tf_host,
-                               static_cast<size_t>(adj_num * transform_size) * sizeof(float),
-                               cudaMemcpyHostToDevice, infer_stream));
+    TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+        trt_buffers_[tf_idx].data(), tf_host,
+        static_cast<size_t>(adj_num * transform_size) * sizeof(float),
+        cudaMemcpyHostToDevice, stream));
 
-    *flag_pinned_.as<int32_t>() = flag;
+    *flag_pinned_[slot].as<int32_t>() = flag;
     int fl_idx = buffer_map["flag"];
-    CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[fl_idx].data(), flag_pinned_.data(),
-                               std::min(trt_buffers_[fl_idx].size(), sizeof(int32_t)),
-                               cudaMemcpyHostToDevice, infer_stream));
+    TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+        trt_buffers_[fl_idx].data(), flag_pinned_[slot].data(),
+        std::min(trt_buffers_[fl_idx].size(), sizeof(int32_t)),
+        cudaMemcpyHostToDevice, stream));
+
+    if (staging_done_ev_[slot]) {
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventRecord(staging_done_ev_[slot], stream));
+    }
+    return Status::Ok();
 }
 
-void BEVDet::GetStereoInputs(const std::string &curr_scene_token,
-                             const Eigen::Quaternion<float> &ego2global_rot,
-                             const Eigen::Translation3f &ego2global_trans) {
-    if (!stereo_frame_ptr) return;
+Status BEVDet::GetStereoInputs(const std::string &curr_scene_token,
+                               const Eigen::Quaternion<float> &ego2global_rot,
+                               const Eigen::Translation3f &ego2global_trans,
+                               cudaStream_t stream,
+                               int staging_slot) {
+    if (!stereo_frame_ptr) return Status::Ok();
     TRT_NVTX_SCOPE_COLOR("BEVDet::GetStereoInputs", 0xFF9C27B0u);
+
+    int slot = staging_slot & 1;
     int prev_idx = buffer_map.count("prev_stereo_feat") ? buffer_map["prev_stereo_feat"]
                    : (buffer_map.count("adj_stereo_feat") ? buffer_map["adj_stereo_feat"] : -1);
     int trans_idx = buffer_map.count("curr2adjsensor") ? buffer_map["curr2adjsensor"]
@@ -823,16 +1116,20 @@ void BEVDet::GetStereoInputs(const std::string &curr_scene_token,
 
     if (prev_idx >= 0) {
         if (valid_prev) {
-            CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[prev_idx].data(), stereo_frame_ptr->getFrameBuffer(0),
-                                       trt_buffers_[prev_idx].size(), cudaMemcpyDeviceToDevice, infer_stream));
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+                trt_buffers_[prev_idx].data(), stereo_frame_ptr->getFrameBuffer(0),
+                trt_buffers_[prev_idx].size(), cudaMemcpyDeviceToDevice, stream));
         } else {
-            CHECK_CUDA(cudaMemsetAsync(trt_buffers_[prev_idx].data(), 0,
-                                       trt_buffers_[prev_idx].size(), infer_stream));
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemsetAsync(
+                trt_buffers_[prev_idx].data(), 0, trt_buffers_[prev_idx].size(), stream));
         }
     }
 
-    if (trans_idx >= 0 && stereo_trans_pinned_.data()) {
-        float* mats = stereo_trans_pinned_.as<float>();
+    if (trans_idx >= 0 && stereo_trans_pinned_[slot].data()) {
+        if (staging_done_ev_[slot] && !use_adj) {
+            TRT_RETURN_IF_CUDA_ERROR(cudaEventSynchronize(staging_done_ev_[slot]));
+        }
+        float* mats = stereo_trans_pinned_[slot].as<float>();
         Eigen::Matrix4f currEgo2adjEgo = Eigen::Matrix4f::Identity();
         if (valid_prev) {
             Eigen::Quaternion<float> adj_rot;
@@ -857,17 +1154,22 @@ void BEVDet::GetStereoInputs(const std::string &curr_scene_token,
                 }
             }
         }
-        CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[trans_idx].data(), mats,
-                                   std::min(trt_buffers_[trans_idx].size(), stereo_trans_pinned_.size()),
-                                   cudaMemcpyHostToDevice, infer_stream));
+        TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+            trt_buffers_[trans_idx].data(), mats,
+            std::min(trt_buffers_[trans_idx].size(), stereo_trans_pinned_[slot].size()),
+            cudaMemcpyHostToDevice, stream));
+        if (staging_done_ev_[slot]) {
+            TRT_RETURN_IF_CUDA_ERROR(cudaEventRecord(staging_done_ev_[slot], stream));
+        }
     }
+    return Status::Ok();
 }
 
 void BEVDet::ComputeCurr2AdjTransformHost(const Eigen::Quaternion<float> &curr_ego2global_rot,
                                           const Eigen::Quaternion<float> &adj_ego2global_rot,
                                           const Eigen::Translation3f &curr_ego2global_trans,
                                           const Eigen::Translation3f &adj_ego2global_trans,
-                                          float* transform_host) {
+                                          float* transform_host) const {
     Eigen::Matrix4f curr_e2g = Eigen::Matrix4f::Identity();
     Eigen::Matrix4f adj_e2g = Eigen::Matrix4f::Identity();
     curr_e2g.block<3, 3>(0, 0) = curr_ego2global_rot.matrix();
@@ -892,279 +1194,633 @@ void BEVDet::ComputeCurr2AdjTransformHost(const Eigen::Quaternion<float> &curr_e
     std::memcpy(transform_host, row_major.data(), static_cast<size_t>(transform_size) * sizeof(float));
 }
 
-void BEVDet::UpdateSceneCalibration(const camParams &param) {
-    if (is_load_input_from_torch || static_cast<int>(param.cams_intrin.size()) != N_img ||
+Status BEVDet::UpdateSceneCalibration(const camParams &param) {
+    if (param.cams_intrin.empty() && param.cams2ego_rot.empty() && param.cams2ego_trans.empty()) {
+        return Status::Ok();
+    }
+    if (static_cast<int>(param.cams_intrin.size()) != N_img ||
         static_cast<int>(param.cams2ego_rot.size()) != N_img ||
         static_cast<int>(param.cams2ego_trans.size()) != N_img) {
-        return;
+        return Status::InvalidArgument(
+            "Calibration count mismatch: expected " + std::to_string(N_img) + " cameras");
     }
-    bool changed = false;
+
+    std::vector<Eigen::Quaternion<float>> norm_rots(N_img);
     for (int i = 0; i < N_img; ++i) {
-        if ((cams_intrin[i] - param.cams_intrin[i]).cwiseAbs().maxCoeff() > 1e-4f ||
-            (cams2ego_rot[i].matrix() - param.cams2ego_rot[i].matrix()).cwiseAbs().maxCoeff() > 1e-4f ||
-            (cams2ego_trans[i].translation() - param.cams2ego_trans[i].translation()).cwiseAbs().maxCoeff() > 1e-4f) {
-            changed = true;
-            break;
+        if (!IsFiniteMatrix3f(param.cams_intrin[i]) ||
+            std::fabs(param.cams_intrin[i].determinant()) <= 1e-6f ||
+            !ValidateAndNormalizeQuat(param.cams2ego_rot[i], norm_rots[i]) ||
+            !IsFiniteVec3f(param.cams2ego_trans[i].translation())) {
+            return Status::InvalidArgument(
+                "Invalid or non-finite camera calibration for cam " + std::to_string(i));
         }
     }
-    if (!changed) return;
+
+    bool changed = !calib_initialized_;
+    if (!changed) {
+        for (int i = 0; i < N_img; ++i) {
+            if ((cams_intrin[i] - param.cams_intrin[i]).cwiseAbs().maxCoeff() > 1e-4f ||
+                (cams2ego_rot[i].matrix() - norm_rots[i].matrix()).cwiseAbs().maxCoeff() > 1e-4f ||
+                (cams2ego_trans[i].translation() - param.cams2ego_trans[i].translation()).cwiseAbs().maxCoeff() > 1e-4f) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (!changed) return Status::Ok();
 
     TRT_NVTX_SCOPE("BEVDet::UpdateSceneCalibration");
-    cams_intrin = param.cams_intrin;
-    cams2ego_rot = param.cams2ego_rot;
-    cams2ego_trans = param.cams2ego_trans;
 
+    // Compute new LSS geometry into temporaries and validate profile bounds BEFORE mutating any state!
     std::vector<int> ranks_bev_vec, ranks_depth_vec, ranks_feat_vec;
     std::vector<int> interval_starts_vec, interval_lengths_vec;
-    InitViewTransformer(ranks_bev_vec, ranks_depth_vec, ranks_feat_vec,
-                        interval_starts_vec, interval_lengths_vec);
+    int new_valid_feat = 0, new_unique_bev = 0;
+    TRT_RETURN_IF_ERROR(ComputeViewTransformer(
+        param.cams_intrin, norm_rots, param.cams2ego_trans,
+        ranks_bev_vec, ranks_depth_vec, ranks_feat_vec,
+        interval_starts_vec, interval_lengths_vec,
+        new_valid_feat, new_unique_bev));
 
-    auto update_1d_int = [&](const std::string &name, const std::vector<int> &vec) {
-        if (!buffer_map.count(name)) return;
+    auto check_1d_profile = [&](const std::string& name, int64_t len) -> Status {
+        if (!buffer_map.count(name) || trt_engine->getNbOptimizationProfiles() <= 0) return Status::Ok();
+        nvinfer1::Dims dmin = trt_engine->getProfileShape(name.c_str(), 0, nvinfer1::OptProfileSelector::kMIN);
+        nvinfer1::Dims dmax = trt_engine->getProfileShape(name.c_str(), 0, nvinfer1::OptProfileSelector::kMAX);
+        if (dmin.nbDims >= 1 && dmax.nbDims >= 1 && (len < dmin.d[0] || len > dmax.d[0])) {
+            return Status::OutOfRange(
+                "Calibration tensor '" + name + "' length " + std::to_string(len) +
+                " outside TRT optimization profile [" + std::to_string(dmin.d[0]) + ", " +
+                std::to_string(dmax.d[0]) + "]");
+        }
+        return Status::Ok();
+    };
+    TRT_RETURN_IF_ERROR(check_1d_profile("ranks_bev", new_valid_feat));
+    TRT_RETURN_IF_ERROR(check_1d_profile("ranks_depth", new_valid_feat));
+    TRT_RETURN_IF_ERROR(check_1d_profile("ranks_feat", new_valid_feat));
+    TRT_RETURN_IF_ERROR(check_1d_profile("interval_starts", new_unique_bev));
+    TRT_RETURN_IF_ERROR(check_1d_profile("interval_lengths", new_unique_bev));
+
+    // Synchronize stream and invalidate all graphs BEFORE resizing / overwriting device buffers!
+    InvalidateGraphsLocked();
+
+    auto update_1d_int = [&](const std::string &name, const std::vector<int> &vec) -> Status {
+        if (!buffer_map.count(name)) return Status::Ok();
         int idx = buffer_map[name];
         size_t bytes = vec.size() * sizeof(int);
-        trt_buffers_[idx].Reserve(bytes, false);
-        trt_context->setInputShape(name.c_str(), nvinfer1::Dims{1, {static_cast<int64_t>(vec.size())}});
-        trt_context->setTensorAddress(name.c_str(), trt_buffers_[idx].data());
-        CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[idx].data(), vec.data(), bytes,
-                                   cudaMemcpyHostToDevice, infer_stream));
+        TRT_RETURN_IF_ERROR(trt_buffers_[idx].Reserve(bytes, false));
+        if (!trt_context->setInputShape(name.c_str(), nvinfer1::Dims{1, {static_cast<int64_t>(vec.size())}})) {
+            return Status::IncompatibleEngine("setInputShape failed during calibration update for '" + name + "'");
+        }
+        if (!trt_context->setTensorAddress(name.c_str(), trt_buffers_[idx].data())) {
+            return Status::TensorRtError("setTensorAddress failed during calibration update for '" + name + "'");
+        }
+        TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(trt_buffers_[idx].data(), vec.data(), bytes,
+                                                 cudaMemcpyHostToDevice, infer_stream));
+        return Status::Ok();
     };
 
-    update_1d_int("ranks_bev", ranks_bev_vec);
-    update_1d_int("ranks_depth", ranks_depth_vec);
-    update_1d_int("ranks_feat", ranks_feat_vec);
-    update_1d_int("interval_starts", interval_starts_vec);
-    update_1d_int("interval_lengths", interval_lengths_vec);
+    TRT_RETURN_IF_ERROR(update_1d_int("ranks_bev", ranks_bev_vec));
+    TRT_RETURN_IF_ERROR(update_1d_int("ranks_depth", ranks_depth_vec));
+    TRT_RETURN_IF_ERROR(update_1d_int("ranks_feat", ranks_feat_vec));
+    TRT_RETURN_IF_ERROR(update_1d_int("interval_starts", interval_starts_vec));
+    TRT_RETURN_IF_ERROR(update_1d_int("interval_lengths", interval_lengths_vec));
+
+    cams_intrin = param.cams_intrin;
+    cams2ego_rot = std::move(norm_rots);
+    cams2ego_trans = param.cams2ego_trans;
+    valid_feat_num = new_valid_feat;
+    unique_bev_num = new_unique_bev;
+    calib_initialized_ = true;
 
     if (buffer_map.count("cam_params") || buffer_map.count("mlp_input")) {
         int cp_idx = buffer_map.count("cam_params") ? buffer_map["cam_params"] : buffer_map["mlp_input"];
-        cam_params_pinned_.Reserve(static_cast<size_t>(N_img * cam_params_size) * sizeof(float));
+        TRT_RETURN_IF_ERROR(cam_params_pinned_.Reserve(static_cast<size_t>(N_img * cam_params_size) * sizeof(float)));
         InitCamParams(cams2ego_rot, cams2ego_trans, cams_intrin);
-        CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[cp_idx].data(), cam_params_pinned_.data(),
-                                   std::min(trt_buffers_[cp_idx].size(), cam_params_pinned_.size()),
-                                   cudaMemcpyHostToDevice, infer_stream));
+        TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+            trt_buffers_[cp_idx].data(), cam_params_pinned_.data(),
+            std::min(trt_buffers_[cp_idx].size(), cam_params_pinned_.size()),
+            cudaMemcpyHostToDevice, infer_stream));
     }
 
-    InvalidateGraphs();
-    printf("[BEVDet] Updated calibration for scene %s (valid_feat=%d, unique_bev=%d)\n",
-           param.scene_token.c_str(), valid_feat_num, unique_bev_num);
+    // Reset temporal/stereo history on calibration change to prevent misaligned feature fusion
+    if (adj_frame_ptr) adj_frame_ptr->reset();
+    if (stereo_frame_ptr) stereo_frame_ptr->reset();
+    has_last_timestamp_ = false;
+    last_timestamp_us_ = 0;
+
+    TRT_LOG_INFO("BEVDet", "Updated calibration for scene '%s' (valid_feat=%d, unique_bev=%d)",
+                 param.scene_token.c_str(), valid_feat_num, unique_bev_num);
+    return Status::Ok();
 }
 
-void BEVDet::ExecuteCoreComputeGraph() {
-    const bool has_occ = pred_occ && occ_label_u8_dev && buffer_map.count("cls_occ_label");
-    const int* occ_dev_ptr = has_occ ? trt_buffers_[buffer_map["cls_occ_label"]].as<int>() : nullptr;
+Status BEVDet::UpdateCalibration(const std::vector<trt_bev_occ::CameraCalib> &calibs) {
+    std::lock_guard<std::mutex> lk(infer_mtx_);
+    if (!init_status_.ok()) return init_status_;
+    ScopedCudaDevice dev_guard(device_id_);
+    TRT_RETURN_IF_ERROR(dev_guard.status());
 
-    auto enqueue_body = [&]() {
-        trt_context->enqueueV3(infer_stream);
-        if (has_occ) {
-            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
-            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev,
-                                       occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
+    if (static_cast<int>(calibs.size()) != N_img) {
+        return Status::InvalidArgument(
+            "UpdateCalibration expects " + std::to_string(N_img) + " cameras, got " + std::to_string(calibs.size()));
+    }
+    camParams param;
+    param.N_img = N_img;
+    param.scene_token = "calib_update";
+    param.cams_intrin.resize(N_img);
+    param.cams2ego_rot.resize(N_img);
+    param.cams2ego_trans.resize(N_img);
+    for (int i = 0; i < N_img; ++i) {
+        const auto& c = calibs[i];
+        Eigen::Matrix3f K;
+        K << c.intrin[0], c.intrin[1], c.intrin[2],
+             c.intrin[3], c.intrin[4], c.intrin[5],
+             c.intrin[6], c.intrin[7], c.intrin[8];
+        param.cams_intrin[i] = K;
+        param.cams2ego_rot[i] = Eigen::Quaternion<float>(
+            c.sensor2ego_quat[0], c.sensor2ego_quat[1], c.sensor2ego_quat[2], c.sensor2ego_quat[3]);
+        param.cams2ego_trans[i] = Eigen::Translation3f(
+            c.sensor2ego_trans[0], c.sensor2ego_trans[1], c.sensor2ego_trans[2]);
+    }
+    TRT_RETURN_IF_ERROR(UpdateSceneCalibration(param));
+    TRT_RETURN_IF_CUDA_ERROR(cudaStreamSynchronize(infer_stream));
+    return Status::Ok();
+}
+
+Status BEVDet::ExecuteTrtGraph(cudaStream_t stream, bool allow_graph, bool &out_graph_used) {
+    out_graph_used = false;
+    auto run_direct = [&]() -> Status {
+        if (!trt_context->enqueueV3(stream)) {
+            return Status::TensorRtError("TensorRT enqueueV3 returned false");
         }
+        TRT_RETURN_IF_CUDA_ERROR(cudaGetLastError());
+        return Status::Ok();
     };
 
-    if (!pred_panoptic) {
-        if (!graph_captured) {
-            // Execute once normally to finish any TRT lazy resource init, then capture static compute graph
-            enqueue_body();
-            CHECK_CUDA(cudaStreamSynchronize(infer_stream));
-
-            CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeThreadLocal));
-            enqueue_body();
-            CHECK_CUDA(cudaStreamEndCapture(infer_stream, &infer_graph));
-            CHECK_CUDA(cudaGraphInstantiate(&infer_graph_exec, infer_graph, nullptr, nullptr, 0));
-            graph_captured = true;
-        } else {
-            CHECK_CUDA(cudaGraphLaunch(infer_graph_exec, infer_stream));
-        }
-    } else {
-        enqueue_body();
-        if (panoptic_post_ptr) {
-            int ctr_idx = buffer_map["inst_center"];
-            int off_idx = buffer_map["inst_offset"];
-            nvinfer1::Dims ctr_dim = trt_context->getTensorShape("inst_center");
-            int ctr_c = (ctr_dim.nbDims >= 2 && ctr_dim.d[1] > 0) ? static_cast<int>(ctr_dim.d[1]) : 1;
-            panoptic_post_ptr->Run(
-                occ_label_u8_dev,
-                trt_buffers_[ctr_idx].data(),
-                trt_engine->getTensorDataType("inst_center") == nvinfer1::DataType::kHALF, ctr_c,
-                trt_buffers_[off_idx].data(),
-                trt_engine->getTensorDataType("inst_offset") == nvinfer1::DataType::kHALF,
-                occ_inst_id_dev, infer_stream);
-            CHECK_CUDA(cudaMemcpyAsync(occ_inst_id_host, occ_inst_id_dev,
-                                       occ_voxel_num * sizeof(int32_t), cudaMemcpyDeviceToHost, infer_stream));
-        }
+    if (!opts_.enable_cuda_graph || !allow_graph || graph_capture_failed_) {
+        return run_direct();
     }
+
+    if (!graph_captured) {
+        // First execution initializes any lazy TensorRT resources outside capture
+        TRT_RETURN_IF_ERROR(run_direct());
+        TRT_RETURN_IF_CUDA_ERROR(cudaStreamSynchronize(stream));
+
+        cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (err != cudaSuccess) {
+            TRT_LOG_WARN("BEVDet", "CUDA Graph begin capture failed (%s); falling back to enqueueV3",
+                         cudaGetErrorString(err));
+            graph_capture_failed_ = true;
+            return Status::Ok();
+        }
+        bool enq_ok = trt_context->enqueueV3(stream);
+        cudaError_t end_err = cudaStreamEndCapture(stream, &infer_graph);
+        if (!enq_ok || end_err != cudaSuccess || !infer_graph) {
+            if (infer_graph) { cudaGraphDestroy(infer_graph); infer_graph = nullptr; }
+            TRT_LOG_WARN("BEVDet", "CUDA Graph capture failed (enq=%d, err=%s); falling back to enqueueV3",
+                         enq_ok ? 1 : 0, cudaGetErrorString(end_err));
+            graph_capture_failed_ = true;
+            return Status::Ok();
+        }
+        cudaError_t inst_err = cudaGraphInstantiate(&infer_graph_exec, infer_graph, nullptr, nullptr, 0);
+        if (inst_err != cudaSuccess || !infer_graph_exec) {
+            if (infer_graph_exec) { cudaGraphExecDestroy(infer_graph_exec); infer_graph_exec = nullptr; }
+            if (infer_graph) { cudaGraphDestroy(infer_graph); infer_graph = nullptr; }
+            TRT_LOG_WARN("BEVDet", "CUDA Graph instantiate failed (%s); falling back to enqueueV3",
+                         cudaGetErrorString(inst_err));
+            graph_capture_failed_ = true;
+            return Status::Ok();
+        }
+        graph_captured = true;
+        return Status::Ok();
+    }
+
+    TRT_RETURN_IF_CUDA_ERROR(cudaGraphLaunch(infer_graph_exec, stream));
+    out_graph_used = true;
+    return Status::Ok();
 }
 
 Status BEVDet::DoInferSensor(const SensorBatchInput &sensor_batch,
                              const camParams &param,
-                             std::vector<Box> &out_detections,
-                             float *pre_ms,
-                             float *trt_ms,
-                             float *post_ms) {
+                             const uint64_t *cam_timestamps_us,
+                             trt_bev_occ::PerceptionOutput *host_out,
+                             trt_bev_occ::DeviceOutputView *dev_out,
+                             cudaStream_t caller_stream) {
     std::lock_guard<std::mutex> lk(infer_mtx_);
-    if (!init_status_.ok()) return init_status_;
+    auto fail = [&](const Status& s) -> Status {
+        frames_failed_++;
+        return s;
+    };
+
+    if (!init_status_.ok()) return fail(init_status_);
+    ScopedCudaDevice dev_guard(device_id_);
+    if (!dev_guard.status().ok()) return fail(dev_guard.status());
+
     TRT_NVTX_SCOPE("BEVDet::DoInferSensor");
+    auto wall_t0 = steady_clock::now();
 
-    UpdateSceneCalibration(param);
+    if (sensor_batch.num_cams != N_img) {
+        return fail(Status::InvalidArgument(
+            "FrameInput::num_cams (" + std::to_string(sensor_batch.num_cams) +
+            ") != engine Ncams (" + std::to_string(N_img) + ")"));
+    }
 
-    auto pre_start = high_resolution_clock::now();
-    preprocess_ptr->DoPreprocessSensor(sensor_batch, trt_buffers_[img_binding_idx].data(), infer_stream);
-    auto trt_start = high_resolution_clock::now();
+    // Validate ego pose finite & normalized
+    Eigen::Quaternion<float> ego_rot_norm;
+    if (!ValidateAndNormalizeQuat(param.ego2global_rot, ego_rot_norm) ||
+        !IsFiniteVec3f(param.ego2global_trans.translation())) {
+        return fail(Status::InvalidArgument("Invalid or non-finite ego_pose"));
+    }
+
+    // Camera validity & timestamp skew guards
+    int valid_cams = 0;
+    uint64_t min_ts = UINT64_MAX;
+    uint64_t max_ts = 0;
+    int ts_count = 0;
+    for (int k = 0; k < sensor_batch.num_cams; ++k) {
+        if (sensor_batch.valid_mask[k]) {
+            valid_cams++;
+            if (cam_timestamps_us && cam_timestamps_us[k] > 0) {
+                min_ts = std::min(min_ts, cam_timestamps_us[k]);
+                max_ts = std::max(max_ts, cam_timestamps_us[k]);
+                ts_count++;
+            }
+        }
+    }
+    total_dropped_cams_ += static_cast<uint64_t>(sensor_batch.num_cams - valid_cams);
+    uint64_t max_skew_us = (ts_count >= 2 && max_ts >= min_ts) ? (max_ts - min_ts) : 0;
+
+    if (opts_.min_valid_cams > 0 && valid_cams < opts_.min_valid_cams) {
+        return fail(Status::InvalidArgument(
+            "Valid camera count (" + std::to_string(valid_cams) +
+            ") below min_valid_cams (" + std::to_string(opts_.min_valid_cams) + ")"));
+    }
+    if (opts_.max_cam_skew_us > 0 && max_skew_us > opts_.max_cam_skew_us) {
+        return fail(Status::InvalidArgument(
+            "Camera timestamp skew (" + std::to_string(max_skew_us) +
+            " us) exceeds max_cam_skew_us (" + std::to_string(opts_.max_cam_skew_us) + " us)"));
+    }
+
+    // Dynamic calibration update (and check calibration initialized!)
+    {
+        Status cal_st = UpdateSceneCalibration(param);
+        if (!cal_st.ok()) return fail(cal_st);
+    }
+    if (!calib_initialized_) {
+        return fail(Status::NotInitialized(
+            "Camera calibrations not initialized; provide EngineConfig::initial_calibs, "
+            "call UpdateCalibration(), or supply FrameInput::cam_calibs"));
+    }
+
+    // Temporal discontinuity / timestamp gap safety guard
+    bool temporal_reset = false;
+    if ((use_adj || use_stereo) && param.timestamp > 0) {
+        if (has_last_timestamp_) {
+            bool backward = (param.timestamp < last_timestamp_us_);
+            bool gap_exceeded = (!backward && opts_.max_temporal_gap_us > 0 &&
+                                 (param.timestamp - last_timestamp_us_) > opts_.max_temporal_gap_us);
+            if (backward || gap_exceeded) {
+                TRT_LOG_WARN("BEVDet", "Temporal %s detected (prev=%llu us, curr=%llu us); resetting 4D/Stereo history",
+                             backward ? "backward jump" : "gap",
+                             static_cast<unsigned long long>(last_timestamp_us_),
+                             static_cast<unsigned long long>(param.timestamp));
+                if (adj_frame_ptr) adj_frame_ptr->reset();
+                if (stereo_frame_ptr) stereo_frame_ptr->reset();
+                temporal_reset = true;
+                temporal_resets_++;
+            }
+        }
+        last_timestamp_us_ = param.timestamp;
+        has_last_timestamp_ = true;
+    }
+
+    const bool using_external_stream = (caller_stream != nullptr);
+    cudaStream_t active_stream = using_external_stream ? caller_stream : infer_stream;
+    const bool copy_to_host = (host_out != nullptr);
+    const bool need_sync = copy_to_host || !using_external_stream || pred_det3d;
+    int staging_slot = (async_staging_slot_ ^= 1);
+
+    if (need_sync) {
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventRecord(ev_pre0_, active_stream));
+    }
+
+    {
+        Status pre_st = preprocess_ptr->DoPreprocessSensor(
+            sensor_batch, trt_buffers_[img_binding_idx].data(), active_stream);
+        if (!pre_st.ok()) return fail(pre_st);
+    }
+
+    if (need_sync) {
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventRecord(ev_pre1_, active_stream));
+    }
 
     if (use_adj) {
-        GetAdjBEVFeature(param.scene_token, param.ego2global_rot, param.ego2global_trans);
+        Status st = GetAdjBEVFeature(param.scene_token, ego_rot_norm, param.ego2global_trans,
+                                     active_stream, staging_slot);
+        if (!st.ok()) return fail(st);
     }
     if (use_stereo) {
-        GetStereoInputs(param.scene_token, param.ego2global_rot, param.ego2global_trans);
+        Status st = GetStereoInputs(param.scene_token, ego_rot_norm, param.ego2global_trans,
+                                    active_stream, staging_slot);
+        if (!st.ok()) return fail(st);
     }
 
-    ExecuteCoreComputeGraph();
+    bool graph_used = false;
+    {
+        Status trt_st = ExecuteTrtGraph(active_stream, !using_external_stream, graph_used);
+        if (!trt_st.ok()) return fail(trt_st);
+    }
 
+    if (need_sync) {
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventRecord(ev_trt1_, active_stream));
+    }
+
+    // Save current temporal/stereo features into ring buffers
     if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
-        adj_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_bevfeat"]].data(),
-                                       param.scene_token,
-                                       param.ego2global_rot,
-                                       param.ego2global_trans,
-                                       infer_stream);
+        Status st = adj_frame_ptr->saveFrameBuffer(
+            trt_buffers_[buffer_map["curr_bevfeat"]].data(),
+            param.scene_token, ego_rot_norm, param.ego2global_trans, active_stream);
+        if (!st.ok()) return fail(st);
     }
     if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
-        stereo_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_stereo_feat"]].data(),
-                                          param.scene_token,
-                                          param.ego2global_rot,
-                                          param.ego2global_trans,
-                                          infer_stream);
+        Status st = stereo_frame_ptr->saveFrameBuffer(
+            trt_buffers_[buffer_map["curr_stereo_feat"]].data(),
+            param.scene_token, ego_rot_norm, param.ego2global_trans, active_stream);
+        if (!st.ok()) return fail(st);
     }
 
+    // OCC pack (+ optional host D2H) & Panoptic instance clustering
+    const bool has_occ = pred_occ && !occ_label_u8_dev_.empty() && buffer_map.count("cls_occ_label");
+    if (has_occ) {
+        const int* occ_dev_ptr = trt_buffers_[buffer_map["cls_occ_label"]].as<int>();
+        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev_.as<uint8_t>(),
+                            static_cast<int>(occ_voxel_num), active_stream);
+        cudaError_t kerr = cudaGetLastError();
+        if (kerr != cudaSuccess) return fail(StatusFromCuda(kerr, __FILE__, __LINE__));
+        if (copy_to_host && occ_label_u8_host_.data()) {
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+                occ_label_u8_host_.data(), occ_label_u8_dev_.data(),
+                occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, active_stream));
+        }
+    }
+
+    if (pred_panoptic && panoptic_post_ptr && has_occ && !occ_inst_id_dev_.empty()) {
+        int ctr_idx = buffer_map["inst_center"];
+        int off_idx = buffer_map["inst_offset"];
+        nvinfer1::Dims ctr_dim = trt_context->getTensorShape("inst_center");
+        int ctr_c = (ctr_dim.nbDims >= 2 && ctr_dim.d[1] > 0) ? static_cast<int>(ctr_dim.d[1]) : 1;
+        Status pst = panoptic_post_ptr->Run(
+            occ_label_u8_dev_.as<uint8_t>(),
+            trt_buffers_[ctr_idx].data(),
+            trt_engine->getTensorDataType("inst_center") == nvinfer1::DataType::kHALF, ctr_c,
+            trt_buffers_[off_idx].data(),
+            trt_engine->getTensorDataType("inst_offset") == nvinfer1::DataType::kHALF,
+            occ_inst_id_dev_.as<int32_t>(), active_stream);
+        if (!pst.ok()) return fail(pst);
+        if (copy_to_host && occ_inst_id_host_.data()) {
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+                occ_inst_id_host_.data(), occ_inst_id_dev_.data(),
+                occ_voxel_num * sizeof(int32_t), cudaMemcpyDeviceToHost, active_stream));
+        }
+    }
+
+    std::vector<Box> raw_boxes;
     if (pred_det3d && postprocess_ptr) {
-        // PostprocessGPU runs async on infer_stream and synchronizes at completion
-        postprocess_ptr->DoPostprocess(post_buffer_vec_.data(), out_detections, det3d_output_fp16, infer_stream);
-    } else {
-        TRT_RETURN_IF_CUDA_ERROR(cudaStreamSynchronize(infer_stream));
+        Status dst = postprocess_ptr->DoPostprocess(
+            post_buffer_vec_.data(), raw_boxes, det3d_output_fp16, active_stream);
+        if (!dst.ok()) return fail(dst);
     }
 
-    auto post_end = high_resolution_clock::now();
-    if (pre_ms) *pre_ms = static_cast<float>(duration<double, std::milli>(trt_start - pre_start).count());
-    if (trt_ms) *trt_ms = static_cast<float>(duration<double, std::milli>(post_end - trt_start).count());
-    if (post_ms) *post_ms = 0.0f;
+    if (need_sync) {
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventRecord(ev_post1_, active_stream));
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventRecord(ev_sync_, active_stream));
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventSynchronize(ev_sync_));
+    }
+
+    trt_bev_occ::InferenceMetrics metrics;
+    if (need_sync) {
+        cudaEventElapsedTime(&metrics.preprocess_ms, ev_pre0_, ev_pre1_);
+        cudaEventElapsedTime(&metrics.trt_ms, ev_pre1_, ev_trt1_);
+        cudaEventElapsedTime(&metrics.postprocess_ms, ev_trt1_, ev_post1_);
+    }
+    auto wall_t1 = steady_clock::now();
+    metrics.total_ms = static_cast<float>(duration<double, std::milli>(wall_t1 - wall_t0).count());
+    metrics.valid_cams = valid_cams;
+    metrics.max_cam_skew_us = max_skew_us;
+    metrics.temporal_reset = temporal_reset;
+    metrics.cuda_graph_used = graph_used;
+
+    auto convert_boxes = [&](std::vector<trt_bev_occ::Detection3D>& dst) {
+        dst.clear();
+        dst.reserve(raw_boxes.size());
+        for (const auto& b : raw_boxes) {
+            trt_bev_occ::Detection3D d;
+            d.x = b.x; d.y = b.y; d.z = b.z;
+            d.l = b.l; d.w = b.w; d.h = b.h;
+            d.yaw = b.r; d.vx = b.vx; d.vy = b.vy;
+            d.score = b.score; d.label = b.label;
+            dst.push_back(d);
+        }
+    };
+
+    // Atomic copy of host outputs WHILE infer_mtx_ is still held (zero concurrent race!)
+    if (host_out) {
+        convert_boxes(host_out->detections);
+        if (has_occ && occ_label_u8_host_.data()) {
+            host_out->occ_labels.resize(occ_voxel_num);
+            std::memcpy(host_out->occ_labels.data(), occ_label_u8_host_.data(), occ_voxel_num * sizeof(uint8_t));
+            host_out->occ_w = bev_w;
+            host_out->occ_h = bev_h;
+            host_out->occ_z = occ_z;
+        } else {
+            host_out->occ_labels.clear();
+            host_out->occ_w = host_out->occ_h = host_out->occ_z = 0;
+        }
+        if (pred_panoptic && panoptic_post_ptr && occ_inst_id_host_.data()) {
+            host_out->panoptic_ids.resize(occ_voxel_num);
+            std::memcpy(host_out->panoptic_ids.data(), occ_inst_id_host_.data(), occ_voxel_num * sizeof(int32_t));
+            host_out->num_instances = panoptic_post_ptr->GetLastInstanceCount();
+        } else {
+            host_out->panoptic_ids.clear();
+            host_out->num_instances = 0;
+        }
+        host_out->metrics = metrics;
+    }
+
+    if (dev_out) {
+        convert_boxes(dev_out->detections);
+        dev_out->occ_labels_dev = has_occ ? occ_label_u8_dev_.as<uint8_t>() : nullptr;
+        dev_out->panoptic_ids_dev = (pred_panoptic && !occ_inst_id_dev_.empty())
+                                        ? occ_inst_id_dev_.as<int32_t>() : nullptr;
+        if (buffer_map.count("curr_bevfeat")) {
+            int bi = buffer_map["curr_bevfeat"];
+            dev_out->curr_bevfeat_dev = trt_buffers_[bi].data();
+            dev_out->curr_bevfeat_bytes = trt_buffers_[bi].size();
+        } else {
+            dev_out->curr_bevfeat_dev = nullptr;
+            dev_out->curr_bevfeat_bytes = 0;
+        }
+        dev_out->occ_w = has_occ ? bev_w : 0;
+        dev_out->occ_h = has_occ ? bev_h : 0;
+        dev_out->occ_z = has_occ ? occ_z : 0;
+        dev_out->metrics = metrics;
+    }
+
+    frames_completed_++;
     return Status::Ok();
 }
 
 int BEVDet::DoInfer(const camsData& cam_data, std::vector<Box> &out_detections, float &cost_time, int idx) {
     std::lock_guard<std::mutex> lk(infer_mtx_);
     if (!init_status_.ok()) return EXIT_FAILURE;
+    ScopedCudaDevice dev_guard(device_id_);
+    if (!dev_guard.status().ok()) return EXIT_FAILURE;
     TRT_NVTX_SCOPE("BEVDet::DoInfer");
 
-    UpdateSceneCalibration(cam_data.param);
-
-    auto pre_start = high_resolution_clock::now();
-    if (is_load_input_from_torch) {
-        int img_size_num = N_img * input_img_h * input_img_w * 3;
-        std::vector<float> img_processed_host(img_size_num);
-        ReadPtrTxt(debug_in_from_torch_path + "torch_out_for_c_debug_0/torch_img.txt",
-                   img_processed_host.data(), img_size_num);
-        if (trt_engine->getTensorDataType(img_tensor_name_.c_str()) == nvinfer1::DataType::kHALF) {
-            std::vector<uint16_t> fp16_buf(img_size_num);
-            for (int i = 0; i < img_size_num; ++i) {
-                __half h = __float2half(img_processed_host[i]);
-                std::memcpy(&fp16_buf[i], &h, sizeof(uint16_t));
-            }
-            CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[img_binding_idx].data(), fp16_buf.data(),
-                                       img_size_num * sizeof(uint16_t), cudaMemcpyHostToDevice, infer_stream));
-        } else {
-            CHECK_CUDA(cudaMemcpyAsync(trt_buffers_[img_binding_idx].data(), img_processed_host.data(),
-                                       img_size_num * sizeof(float), cudaMemcpyHostToDevice, infer_stream));
-        }
-    } else {
-        preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream);
+    Status st = UpdateSceneCalibration(cam_data.param);
+    if (!st.ok()) {
+        TRT_LOG_ERROR("BEVDet", "DoInfer calibration update failed: %s", st.ToString().c_str());
+        frames_failed_++;
+        return EXIT_FAILURE;
     }
-    auto start = high_resolution_clock::now();
+
+    Eigen::Quaternion<float> ego_rot_norm;
+    if (!ValidateAndNormalizeQuat(cam_data.param.ego2global_rot, ego_rot_norm)) {
+        ego_rot_norm = Eigen::Quaternion<float>::Identity();
+    }
+
+    auto wall_t0 = steady_clock::now();
+    cudaEventRecord(ev_pre0_, infer_stream);
+
+    st = preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream);
+    if (!st.ok()) {
+        TRT_LOG_ERROR("BEVDet", "DoInfer preprocess failed: %s", st.ToString().c_str());
+        frames_failed_++;
+        return EXIT_FAILURE;
+    }
+    cudaEventRecord(ev_pre1_, infer_stream);
 
     if (use_adj) {
-        GetAdjBEVFeature(cam_data.param.scene_token,
-                         cam_data.param.ego2global_rot,
-                         cam_data.param.ego2global_trans);
+        st = GetAdjBEVFeature(cam_data.param.scene_token, ego_rot_norm, cam_data.param.ego2global_trans, infer_stream, 0);
+        if (!st.ok()) { frames_failed_++; return EXIT_FAILURE; }
     }
     if (use_stereo) {
-        GetStereoInputs(cam_data.param.scene_token,
-                        cam_data.param.ego2global_rot,
-                        cam_data.param.ego2global_trans);
+        st = GetStereoInputs(cam_data.param.scene_token, ego_rot_norm, cam_data.param.ego2global_trans, infer_stream, 0);
+        if (!st.ok()) { frames_failed_++; return EXIT_FAILURE; }
     }
 
-    ExecuteCoreComputeGraph();
+    bool graph_used = false;
+    st = ExecuteTrtGraph(infer_stream, true, graph_used);
+    if (!st.ok()) {
+        TRT_LOG_ERROR("BEVDet", "DoInfer TRT execution failed: %s", st.ToString().c_str());
+        frames_failed_++;
+        return EXIT_FAILURE;
+    }
+    cudaEventRecord(ev_trt1_, infer_stream);
 
     if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
-        adj_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_bevfeat"]].data(),
-                                       cam_data.param.scene_token,
-                                       cam_data.param.ego2global_rot,
-                                       cam_data.param.ego2global_trans,
-                                       infer_stream);
+        st = adj_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_bevfeat"]].data(),
+                                            cam_data.param.scene_token, ego_rot_norm,
+                                            cam_data.param.ego2global_trans, infer_stream);
+        if (!st.ok()) { frames_failed_++; return EXIT_FAILURE; }
     }
     if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
-        stereo_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_stereo_feat"]].data(),
-                                          cam_data.param.scene_token,
-                                          cam_data.param.ego2global_rot,
-                                          cam_data.param.ego2global_trans,
-                                          infer_stream);
+        st = stereo_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_stereo_feat"]].data(),
+                                               cam_data.param.scene_token, ego_rot_norm,
+                                               cam_data.param.ego2global_trans, infer_stream);
+        if (!st.ok()) { frames_failed_++; return EXIT_FAILURE; }
     }
 
-    if (!pred_det3d || idx <= 2) {
-        CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+    const bool has_occ = pred_occ && !occ_label_u8_dev_.empty() && buffer_map.count("cls_occ_label");
+    if (has_occ) {
+        const int* occ_dev_ptr = trt_buffers_[buffer_map["cls_occ_label"]].as<int>();
+        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev_.as<uint8_t>(),
+                            static_cast<int>(occ_voxel_num), infer_stream);
+        CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host_.data(), occ_label_u8_dev_.data(),
+                                   occ_voxel_num * sizeof(uint8_t), cudaMemcpyDeviceToHost, infer_stream));
     }
-    auto end = high_resolution_clock::now();
+
+    if (pred_panoptic && panoptic_post_ptr && has_occ && !occ_inst_id_dev_.empty()) {
+        int ctr_idx = buffer_map["inst_center"];
+        int off_idx = buffer_map["inst_offset"];
+        nvinfer1::Dims ctr_dim = trt_context->getTensorShape("inst_center");
+        int ctr_c = (ctr_dim.nbDims >= 2 && ctr_dim.d[1] > 0) ? static_cast<int>(ctr_dim.d[1]) : 1;
+        st = panoptic_post_ptr->Run(
+            occ_label_u8_dev_.as<uint8_t>(),
+            trt_buffers_[ctr_idx].data(),
+            trt_engine->getTensorDataType("inst_center") == nvinfer1::DataType::kHALF, ctr_c,
+            trt_buffers_[off_idx].data(),
+            trt_engine->getTensorDataType("inst_offset") == nvinfer1::DataType::kHALF,
+            occ_inst_id_dev_.as<int32_t>(), infer_stream);
+        if (!st.ok()) { frames_failed_++; return EXIT_FAILURE; }
+        CHECK_CUDA(cudaMemcpyAsync(occ_inst_id_host_.data(), occ_inst_id_dev_.data(),
+                                   occ_voxel_num * sizeof(int32_t), cudaMemcpyDeviceToHost, infer_stream));
+    }
 
     if (pred_det3d && postprocess_ptr) {
-        postprocess_ptr->DoPostprocess(post_buffer_vec_.data(), out_detections, det3d_output_fp16, infer_stream);
+        st = postprocess_ptr->DoPostprocess(post_buffer_vec_.data(), out_detections, det3d_output_fp16, infer_stream);
+        if (!st.ok()) { frames_failed_++; return EXIT_FAILURE; }
     }
 
-    if (is_result_save && pred_occ && occ_label_u8_host) {
-        SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt", occ_label_u8_host, static_cast<int>(occ_voxel_num));
-        if (panoptic_post_ptr && occ_inst_id_host) {
+    cudaEventRecord(ev_post1_, infer_stream);
+    cudaEventRecord(ev_sync_, infer_stream);
+    CHECK_CUDA(cudaEventSynchronize(ev_sync_));
+
+    if (is_result_save && pred_occ && occ_label_u8_host_.data()) {
+        SaveArrayTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt",
+                     occ_label_u8_host_.as<uint8_t>(), occ_voxel_num);
+        if (panoptic_post_ptr && occ_inst_id_host_.data()) {
             printf("Panoptic detected instances: %d\n", panoptic_post_ptr->GetLastInstanceCount());
-            SavePtrTxt(debug_file_save_path + "bevdet_occ_inst_result_cpu.txt", occ_inst_id_host, static_cast<int>(occ_voxel_num));
+            SaveArrayTxt(debug_file_save_path + "bevdet_occ_inst_result_cpu.txt",
+                         occ_inst_id_host_.as<int32_t>(), occ_voxel_num);
         }
     }
 
-    auto post_end = high_resolution_clock::now();
-    duration<double, std::milli> pre_t = start - pre_start;
-    duration<double, std::milli> engine_t = end - start;
-    duration<double, std::milli> post_t = post_end - end;
-    duration<double, std::milli> infer_t = post_end - pre_start;
-
-    cost_time = static_cast<float>(infer_t.count());
+    auto wall_t1 = steady_clock::now();
+    float pre_t = 0.f, trt_t = 0.f, post_t = 0.f;
+    cudaEventElapsedTime(&pre_t, ev_pre0_, ev_pre1_);
+    cudaEventElapsedTime(&trt_t, ev_pre1_, ev_trt1_);
+    cudaEventElapsedTime(&post_t, ev_trt1_, ev_post1_);
+    cost_time = static_cast<float>(duration<double, std::milli>(wall_t1 - wall_t0).count());
     if (idx <= 2) {
         printf("[%d] Preprocess=%.3f ms | TRT=%.3f ms | Post=%.3f ms | Total=%.3f ms\n",
-               idx + 1, pre_t.count(), engine_t.count(), post_t.count(), infer_t.count());
+               idx + 1, pre_t, trt_t, post_t, cost_time);
     }
+    frames_completed_++;
     return EXIT_SUCCESS;
 }
 
 BEVDet::~BEVDet() {
-    InvalidateGraphs();
-    if (occ_inst_id_host) cudaFreeHost(occ_inst_id_host);
-    if (occ_inst_id_dev) cudaFree(occ_inst_id_dev);
-    if (occ_label_u8_host) cudaFreeHost(occ_label_u8_host);
-    if (occ_label_u8_dev) cudaFree(occ_label_u8_dev);
-    if (infer_stream) cudaStreamDestroy(infer_stream);
-    // RAII members (trt_buffers_, pinned buffers, trt_context, trt_engine, trt_runtime) clean up in reverse order!
+    ScopedCudaDevice dev_guard(device_id_);
+    InvalidateGraphsLocked();
+    for (int s = 0; s < 2; ++s) {
+        if (staging_done_ev_[s]) { cudaEventDestroy(staging_done_ev_[s]); staging_done_ev_[s] = nullptr; }
+    }
+    if (ev_sync_) { cudaEventDestroy(ev_sync_); ev_sync_ = nullptr; }
+    if (ev_post1_) { cudaEventDestroy(ev_post1_); ev_post1_ = nullptr; }
+    if (ev_trt1_) { cudaEventDestroy(ev_trt1_); ev_trt1_ = nullptr; }
+    if (ev_pre1_) { cudaEventDestroy(ev_pre1_); ev_pre1_ = nullptr; }
+    if (ev_pre0_) { cudaEventDestroy(ev_pre0_); ev_pre0_ = nullptr; }
+    if (infer_stream) { cudaStreamDestroy(infer_stream); infer_stream = nullptr; }
+    // RAII buffers, postprocessors, and TensorRT handles clean up in reverse declaration order!
 }
 
 void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dump_layers) {
     if (!init_status_.ok()) return;
-    cudaEvent_t e0, e1, e2, e3, e4;
+    ScopedCudaDevice dev_guard(device_id_);
+    if (!dev_guard.status().ok()) return;
+
+    cudaEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr, e3 = nullptr, e4 = nullptr;
     CHECK_CUDA(cudaEventCreate(&e0));
     CHECK_CUDA(cudaEventCreate(&e1));
     CHECK_CUDA(cudaEventCreate(&e2));
     CHECK_CUDA(cudaEventCreate(&e3));
     CHECK_CUDA(cudaEventCreate(&e4));
 
-    const bool has_occ = pred_occ && occ_label_u8_dev && buffer_map.count("cls_occ_label");
+    const bool has_occ = pred_occ && !occ_label_u8_dev_.empty() && buffer_map.count("cls_occ_label");
     const int* occ_dev_ptr = has_occ ? trt_buffers_[buffer_map["cls_occ_label"]].as<int>() : nullptr;
     size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
 
-    if (use_adj) GetAdjBEVFeature(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans);
-    if (use_stereo) GetStereoInputs(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans);
+    if (use_adj) GetAdjBEVFeature(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans, infer_stream, 0);
+    if (use_stereo) GetStereoInputs(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans, infer_stream, 0);
 
     if (use_adj || use_stereo) {
         preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream);
@@ -1180,8 +1836,8 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
                                               cam_data.param.ego2global_trans, infer_stream);
         }
         CHECK_CUDA(cudaStreamSynchronize(infer_stream));
-        if (use_adj) GetAdjBEVFeature(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans);
-        if (use_stereo) GetStereoInputs(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans);
+        if (use_adj) GetAdjBEVFeature(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans, infer_stream, 0);
+        if (use_stereo) GetStereoInputs(cam_data.param.scene_token, cam_data.param.ego2global_rot, cam_data.param.ego2global_trans, infer_stream, 0);
         CHECK_CUDA(cudaStreamSynchronize(infer_stream));
     }
 
@@ -1189,8 +1845,8 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
         preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream);
         trt_context->enqueueV3(infer_stream);
         if (has_occ) {
-            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
-            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev_.as<uint8_t>(), static_cast<int>(occ_voxel_num), infer_stream);
+            CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host_.data(), occ_label_u8_dev_.data(), u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
         }
     }
     CHECK_CUDA(cudaStreamSynchronize(infer_stream));
@@ -1202,9 +1858,9 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
         CHECK_CUDA(cudaEventRecord(e1, infer_stream));
         trt_context->enqueueV3(infer_stream);
         CHECK_CUDA(cudaEventRecord(e2, infer_stream));
-        if (has_occ) pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
+        if (has_occ) pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev_.as<uint8_t>(), static_cast<int>(occ_voxel_num), infer_stream);
         CHECK_CUDA(cudaEventRecord(e3, infer_stream));
-        if (has_occ) CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+        if (has_occ) CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host_.data(), occ_label_u8_dev_.data(), u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
         CHECK_CUDA(cudaEventRecord(e4, infer_stream));
         CHECK_CUDA(cudaEventSynchronize(e4));
 
@@ -1221,8 +1877,8 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
     preprocess_ptr->DoPreprocess(cam_data.imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream);
     trt_context->enqueueV3(infer_stream);
     if (has_occ) {
-        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
-        CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev_.as<uint8_t>(), static_cast<int>(occ_voxel_num), infer_stream);
+        CHECK_CUDA(cudaMemcpyAsync(occ_label_u8_host_.data(), occ_label_u8_dev_.data(), u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
     }
     CHECK_CUDA(cudaStreamEndCapture(infer_stream, &full_graph));
     CHECK_CUDA(cudaGraphInstantiate(&full_exec, full_graph, nullptr, nullptr, 0));
@@ -1264,14 +1920,14 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
     }
     if (pred_det3d && postprocess_ptr) {
         std::vector<Box> det_boxes;
-        auto d0 = high_resolution_clock::now();
+        auto d0 = steady_clock::now();
         const int det_iters = 20;
         for (int i = 0; i < det_iters; ++i) {
             det_boxes.clear();
             postprocess_ptr->DoPostprocess(post_buffer_vec_.data(), det_boxes, det3d_output_fp16, infer_stream);
         }
-        auto d1 = high_resolution_clock::now();
-        printf("[BENCH] Postprocess Det3D (NMS)  : mean=%.3f ms (%zu boxes, %s, stream-async)\n",
+        auto d1 = steady_clock::now();
+        printf("[BENCH] Postprocess Det3D (CUB)  : mean=%.3f ms (%zu boxes, %s, zero-alloc)\n",
                duration<double, std::milli>(d1 - d0).count() / det_iters,
                det_boxes.size(), det3d_output_fp16 ? "FP16" : "FP32");
     }
@@ -1281,8 +1937,6 @@ void BEVDet::Benchmark(const camsData &cam_data, int warmup, int iters, bool dum
            s_grp.mean, s_grp.minv, s_grp.p50, s_grp.p95, 1000.0 / s_grp.mean);
 
     if (dump_layers) {
-        // Use an isolated execution context for profiling so trt_context never carries
-        // persistent IProfiler hooks into subsequent CUDA Graph capture / pipeline execution!
         const int prof_iters = 20;
         LayerProfiler profiler;
         TrtUniquePtr<nvinfer1::IExecutionContext> prof_ctx(trt_engine->createExecutionContext());
@@ -1352,111 +2006,183 @@ int BEVDet::GetSafeCropTop() const {
     return (aligned > 0 && aligned < src_img_h) ? aligned : 0;
 }
 
-void BEVDet::PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host, int src_y_offset) {
-    assert(slot == 0 || slot == 1);
+Status BEVDet::PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host, int src_y_offset) {
+    if (slot != 0 && slot != 1) return Status::InvalidArgument("PrepareSlotGraph: slot must be 0 or 1");
+    std::lock_guard<std::mutex> lk(infer_mtx_);
+    if (!init_status_.ok()) return init_status_;
+    ScopedCudaDevice dev_guard(device_id_);
+    TRT_RETURN_IF_ERROR(dev_guard.status());
+
+    if (infer_stream) cudaStreamSynchronize(infer_stream);
+
     slot_imgs_dev[slot] = imgs_dev;
     slot_occ_host[slot] = occ_u8_host;
     slot_src_y_offset[slot] = src_y_offset;
 
     if (slot_graph_exec[slot]) { cudaGraphExecDestroy(slot_graph_exec[slot]); slot_graph_exec[slot] = nullptr; }
     if (slot_graph[slot]) { cudaGraphDestroy(slot_graph[slot]); slot_graph[slot] = nullptr; }
+    slot_graph_ready[slot] = false;
 
-    const bool has_occ = pred_occ && occ_label_u8_dev && occ_u8_host && buffer_map.count("cls_occ_label");
+    const bool has_occ = pred_occ && !occ_label_u8_dev_.empty() && occ_u8_host && buffer_map.count("cls_occ_label");
     size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
     const int* occ_dev_ptr = has_occ ? trt_buffers_[buffer_map["cls_occ_label"]].as<int>() : nullptr;
+    const bool has_pan = pred_panoptic && panoptic_post_ptr && has_occ && !occ_inst_id_dev_.empty();
 
-    // Warmup TRT once on stream prior to graph capture
-    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream, src_y_offset);
-    trt_context->enqueueV3(infer_stream);
-    if (has_occ) {
-        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
-        CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
-    }
-    CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+    auto run_slot_body = [&]() -> Status {
+        TRT_RETURN_IF_ERROR(preprocess_ptr->DoPreprocess(
+            imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream, src_y_offset));
+        if (!trt_context->enqueueV3(infer_stream)) {
+            return Status::TensorRtError("TensorRT enqueueV3 failed in slot graph");
+        }
+        if (has_occ) {
+            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev_.as<uint8_t>(),
+                                static_cast<int>(occ_voxel_num), infer_stream);
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev_.data(),
+                                                     u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+        }
+        if (has_pan) {
+            int ctr_idx = buffer_map["inst_center"];
+            int off_idx = buffer_map["inst_offset"];
+            nvinfer1::Dims ctr_dim = trt_context->getTensorShape("inst_center");
+            int ctr_c = (ctr_dim.nbDims >= 2 && ctr_dim.d[1] > 0) ? static_cast<int>(ctr_dim.d[1]) : 1;
+            TRT_RETURN_IF_ERROR(panoptic_post_ptr->Run(
+                occ_label_u8_dev_.as<uint8_t>(),
+                trt_buffers_[ctr_idx].data(),
+                trt_engine->getTensorDataType("inst_center") == nvinfer1::DataType::kHALF, ctr_c,
+                trt_buffers_[off_idx].data(),
+                trt_engine->getTensorDataType("inst_offset") == nvinfer1::DataType::kHALF,
+                occ_inst_id_dev_.as<int32_t>(), infer_stream));
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(occ_inst_id_host_.data(), occ_inst_id_dev_.data(),
+                                                     occ_voxel_num * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, infer_stream));
+        }
+        return Status::Ok();
+    };
 
-    // Capture full slot CUDA Graph (works for 1f, 4D, Stereo, Det3D, OCC, and Panoptic!)
-    CHECK_CUDA(cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeThreadLocal));
-    preprocess_ptr->DoPreprocess(imgs_dev, trt_buffers_[img_binding_idx].data(), infer_stream, src_y_offset);
-    trt_context->enqueueV3(infer_stream);
-    if (has_occ) {
-        pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
-        CHECK_CUDA(cudaMemcpyAsync(occ_u8_host, occ_label_u8_dev, u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+    // Warmup once prior to capture
+    TRT_RETURN_IF_ERROR(run_slot_body());
+    TRT_RETURN_IF_CUDA_ERROR(cudaStreamSynchronize(infer_stream));
+
+    if (opts_.enable_cuda_graph) {
+        cudaError_t berr = cudaStreamBeginCapture(infer_stream, cudaStreamCaptureModeThreadLocal);
+        if (berr == cudaSuccess) {
+            Status body_st = run_slot_body();
+            cudaError_t eerr = cudaStreamEndCapture(infer_stream, &slot_graph[slot]);
+            if (body_st.ok() && eerr == cudaSuccess && slot_graph[slot]) {
+                cudaError_t ierr = cudaGraphInstantiate(&slot_graph_exec[slot], slot_graph[slot], nullptr, nullptr, 0);
+                if (ierr != cudaSuccess) {
+                    if (slot_graph_exec[slot]) { cudaGraphExecDestroy(slot_graph_exec[slot]); slot_graph_exec[slot] = nullptr; }
+                    cudaGraphDestroy(slot_graph[slot]);
+                    slot_graph[slot] = nullptr;
+                    TRT_LOG_WARN("BEVDet", "Slot %d graph instantiate failed (%s); using direct enqueue",
+                                 slot, cudaGetErrorString(ierr));
+                }
+            } else {
+                if (slot_graph[slot]) { cudaGraphDestroy(slot_graph[slot]); slot_graph[slot] = nullptr; }
+                TRT_LOG_WARN("BEVDet", "Slot %d graph capture failed; using direct enqueue", slot);
+            }
+        }
     }
-    CHECK_CUDA(cudaStreamEndCapture(infer_stream, &slot_graph[slot]));
-    CHECK_CUDA(cudaGraphInstantiate(&slot_graph_exec[slot], slot_graph[slot], nullptr, nullptr, 0));
     slot_graph_ready[slot] = true;
+    return Status::Ok();
 }
 
-void BEVDet::LaunchSlotAsync(int slot, cudaEvent_t done_event, const TemporalPoseInfo* pose) {
-    assert((slot == 0 || slot == 1) && slot_graph_ready[slot]);
+Status BEVDet::LaunchSlotAsync(int slot, cudaEvent_t done_event, const TemporalPoseInfo* pose) {
+    if ((slot != 0 && slot != 1) || !slot_graph_ready[slot]) {
+        return Status::NotInitialized("Slot graph not prepared");
+    }
+    ScopedCudaDevice dev_guard(device_id_);
+    TRT_RETURN_IF_ERROR(dev_guard.status());
     TRT_NVTX_SCOPE_COLOR("BEVDet::LaunchSlotAsync", 0xFF4285F4u);
 
     TemporalPoseInfo default_pose;
     const TemporalPoseInfo& cur_pose = pose ? *pose : default_pose;
 
-    // Upload real per-frame temporal/stereo history & transforms BEFORE launching CUDA Graph!
+    // Upload per-frame temporal/stereo history using THIS slot's dedicated pinned staging buffer!
     if (use_adj) {
-        GetAdjBEVFeature(cur_pose.scene_token, cur_pose.ego2global_rot, cur_pose.ego2global_trans);
+        TRT_RETURN_IF_ERROR(GetAdjBEVFeature(cur_pose.scene_token, cur_pose.ego2global_rot,
+                                             cur_pose.ego2global_trans, infer_stream, slot));
     }
     if (use_stereo) {
-        GetStereoInputs(cur_pose.scene_token, cur_pose.ego2global_rot, cur_pose.ego2global_trans);
+        TRT_RETURN_IF_ERROR(GetStereoInputs(cur_pose.scene_token, cur_pose.ego2global_rot,
+                                            cur_pose.ego2global_trans, infer_stream, slot));
     }
 
     if (slot_graph_exec[slot]) {
-        CHECK_CUDA(cudaGraphLaunch(slot_graph_exec[slot], infer_stream));
+        TRT_RETURN_IF_CUDA_ERROR(cudaGraphLaunch(slot_graph_exec[slot], infer_stream));
     } else {
-        const bool has_occ = pred_occ && occ_label_u8_dev && slot_occ_host[slot] && buffer_map.count("cls_occ_label");
+        const bool has_occ = pred_occ && !occ_label_u8_dev_.empty() && slot_occ_host[slot] && buffer_map.count("cls_occ_label");
         size_t u8_bytes = occ_voxel_num * sizeof(uint8_t);
         const int* occ_dev_ptr = has_occ ? trt_buffers_[buffer_map["cls_occ_label"]].as<int>() : nullptr;
-        preprocess_ptr->DoPreprocess(slot_imgs_dev[slot], trt_buffers_[img_binding_idx].data(),
-                                     infer_stream, slot_src_y_offset[slot]);
-        trt_context->enqueueV3(infer_stream);
+        TRT_RETURN_IF_ERROR(preprocess_ptr->DoPreprocess(
+            slot_imgs_dev[slot], trt_buffers_[img_binding_idx].data(),
+            infer_stream, slot_src_y_offset[slot]));
+        if (!trt_context->enqueueV3(infer_stream)) {
+            return Status::TensorRtError("TensorRT enqueueV3 failed in LaunchSlotAsync");
+        }
         if (has_occ) {
-            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev, static_cast<int>(occ_voxel_num), infer_stream);
-            CHECK_CUDA(cudaMemcpyAsync(slot_occ_host[slot], occ_label_u8_dev, u8_bytes,
-                                       cudaMemcpyDeviceToHost, infer_stream));
+            pack_int32_to_uint8(occ_dev_ptr, occ_label_u8_dev_.as<uint8_t>(),
+                                static_cast<int>(occ_voxel_num), infer_stream);
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(slot_occ_host[slot], occ_label_u8_dev_.data(),
+                                                     u8_bytes, cudaMemcpyDeviceToHost, infer_stream));
+        }
+        if (pred_panoptic && panoptic_post_ptr && has_occ && !occ_inst_id_dev_.empty()) {
+            int ctr_idx = buffer_map["inst_center"];
+            int off_idx = buffer_map["inst_offset"];
+            nvinfer1::Dims ctr_dim = trt_context->getTensorShape("inst_center");
+            int ctr_c = (ctr_dim.nbDims >= 2 && ctr_dim.d[1] > 0) ? static_cast<int>(ctr_dim.d[1]) : 1;
+            TRT_RETURN_IF_ERROR(panoptic_post_ptr->Run(
+                occ_label_u8_dev_.as<uint8_t>(),
+                trt_buffers_[ctr_idx].data(),
+                trt_engine->getTensorDataType("inst_center") == nvinfer1::DataType::kHALF, ctr_c,
+                trt_buffers_[off_idx].data(),
+                trt_engine->getTensorDataType("inst_offset") == nvinfer1::DataType::kHALF,
+                occ_inst_id_dev_.as<int32_t>(), infer_stream));
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(occ_inst_id_host_.data(), occ_inst_id_dev_.data(),
+                                                     occ_voxel_num * sizeof(int32_t),
+                                                     cudaMemcpyDeviceToHost, infer_stream));
         }
     }
 
-    // Save current temporal/stereo features into ring buffer AFTER CUDA Graph completes on stream
     if (use_adj && adj_frame_ptr && buffer_map.count("curr_bevfeat")) {
-        adj_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_bevfeat"]].data(),
-                                       cur_pose.scene_token,
-                                       cur_pose.ego2global_rot,
-                                       cur_pose.ego2global_trans,
-                                       infer_stream);
+        TRT_RETURN_IF_ERROR(adj_frame_ptr->saveFrameBuffer(
+            trt_buffers_[buffer_map["curr_bevfeat"]].data(),
+            cur_pose.scene_token, cur_pose.ego2global_rot, cur_pose.ego2global_trans, infer_stream));
     }
     if (use_stereo && stereo_frame_ptr && buffer_map.count("curr_stereo_feat")) {
-        stereo_frame_ptr->saveFrameBuffer(trt_buffers_[buffer_map["curr_stereo_feat"]].data(),
-                                          cur_pose.scene_token,
-                                          cur_pose.ego2global_rot,
-                                          cur_pose.ego2global_trans,
-                                          infer_stream);
+        TRT_RETURN_IF_ERROR(stereo_frame_ptr->saveFrameBuffer(
+            trt_buffers_[buffer_map["curr_stereo_feat"]].data(),
+            cur_pose.scene_token, cur_pose.ego2global_rot, cur_pose.ego2global_trans, infer_stream));
     }
 
     if (done_event) {
-        CHECK_CUDA(cudaEventRecord(done_event, infer_stream));
+        TRT_RETURN_IF_CUDA_ERROR(cudaEventRecord(done_event, infer_stream));
     }
     cudaError_t q = cudaStreamQuery(infer_stream);
     if (q != cudaSuccess && q != cudaErrorNotReady) {
-        CHECK_CUDA(q);
+        return StatusFromCuda(q, __FILE__, __LINE__);
     }
+    return Status::Ok();
 }
 
-void BEVDet::DecodeSlotDet3D(std::vector<Box> &out_detections) {
+Status BEVDet::DecodeSlotDet3D(std::vector<Box> &out_detections) {
+    ScopedCudaDevice dev_guard(device_id_);
+    TRT_RETURN_IF_ERROR(dev_guard.status());
     if (pred_det3d && postprocess_ptr) {
-        out_detections.clear();
-        postprocess_ptr->DoPostprocess(post_buffer_vec_.data(), out_detections, det3d_output_fp16, infer_stream);
+        return postprocess_ptr->DoPostprocess(post_buffer_vec_.data(), out_detections, det3d_output_fp16, infer_stream);
     }
+    out_detections.clear();
+    return Status::Ok();
 }
 
 void BEVDet::SyncInferStream() {
-    CHECK_CUDA(cudaStreamSynchronize(infer_stream));
+    ScopedCudaDevice dev_guard(device_id_);
+    if (infer_stream) CHECK_CUDA(cudaStreamSynchronize(infer_stream));
 }
 
 void BEVDet::SaveOccLabel(const uint8_t* occ_u8_host) {
     if (is_result_save && pred_occ && occ_u8_host) {
-        SavePtrTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt",
-                   const_cast<uint8_t*>(occ_u8_host), static_cast<int>(occ_voxel_num));
+        SaveArrayTxt(debug_file_save_path + "bevdet_occ_label_result_cpu.txt",
+                     occ_u8_host, occ_voxel_num);
     }
 }

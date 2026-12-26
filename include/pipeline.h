@@ -1,13 +1,16 @@
 #ifndef __PIPELINE_H__
 #define __PIPELINE_H__
 
-#include <vector>
-#include <functional>
-#include <mutex>
+#include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <vector>
+
 #include "bevdet.h"
 #include "cpu_jpegdecoder.h"
+#include "status.h"
 #ifdef __HAVE_NVJPEG__
 #include "nvjpegdecoder.h"
 #endif
@@ -37,6 +40,11 @@ public:
                          DecodeBackend backend);
     ~DoubleBufferPipeline();
 
+    DoubleBufferPipeline(const DoubleBufferPipeline&) = delete;
+    DoubleBufferPipeline& operator=(const DoubleBufferPipeline&) = delete;
+
+    const trt_bev_occ::Status& InitStatus() const noexcept { return init_status_; }
+
     using FrameProvider = std::function<const std::vector<std::vector<char>>& (int frame_idx)>;
     using PoseProvider = std::function<TemporalPoseInfo (int frame_idx)>;
     using ResultHandler = std::function<void(int frame_idx, const uint8_t* occ_u8_host, size_t voxel_num)>;
@@ -58,7 +66,7 @@ public:
     const std::vector<Box>& GetLastBoxes() const { return last_boxes_; }
 
 private:
-    void DecodeIntoSlot(int slot, const std::vector<std::vector<char>> &imgs_data);
+    int DecodeIntoSlot(int slot, const std::vector<std::vector<char>> &imgs_data);
 
     struct Slot {
         uchar* imgs_dev = nullptr;
@@ -70,6 +78,7 @@ private:
         std::condition_variable cv;
     };
 
+    trt_bev_occ::Status init_status_ = trt_bev_occ::Status::Ok();
     BEVDet &bevdet_;
     int device_id_ = 0;
     size_t img_n_;

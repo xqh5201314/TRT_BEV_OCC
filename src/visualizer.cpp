@@ -70,7 +70,6 @@ inline RGB ScaleColor(RGB c, float s) {
 }
 
 inline RGB InstanceColor(int32_t inst_id) {
-    // Golden-ratio HSV -> RGB for high-contrast deterministic instance IDs
     float h = std::fmod(static_cast<float>(inst_id) * 0.61803398875f + 0.13f, 1.0f);
     float s = 0.85f;
     float v = 0.96f;
@@ -93,49 +92,79 @@ inline RGB InstanceColor(int32_t inst_id) {
             static_cast<uint8_t>(b * 255.0f)};
 }
 
-// Compact crisp 5x7 bitmap font (uppercase/digits/symbols; lowercase maps cleanly to uppercase)
+// Analytical Liang-Barsky line segment clipper against [xmin, xmax] x [ymin, ymax]
+static bool LiangBarskyClip(float x0, float y0, float x1, float y1,
+                            float xmin, float ymin, float xmax, float ymax,
+                            int& ox0, int& oy0, int& ox1, int& oy1) {
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float t0 = 0.0f;
+    float t1 = 1.0f;
+    const float p[4] = {-dx, dx, -dy, dy};
+    const float q[4] = {x0 - xmin, xmax - x0, y0 - ymin, ymax - y0};
+    for (int i = 0; i < 4; ++i) {
+        if (std::fabs(p[i]) < 1e-9f) {
+            if (q[i] < 0.0f) return false;
+        } else {
+            float r = q[i] / p[i];
+            if (p[i] < 0.0f) {
+                if (r > t1) return false;
+                if (r > t0) t0 = r;
+            } else {
+                if (r < t0) return false;
+                if (r < t1) t1 = r;
+            }
+        }
+    }
+    ox0 = static_cast<int>(std::lround(x0 + t0 * dx));
+    oy0 = static_cast<int>(std::lround(y0 + t0 * dy));
+    ox1 = static_cast<int>(std::lround(x0 + t1 * dx));
+    oy1 = static_cast<int>(std::lround(y0 + t1 * dy));
+    return true;
+}
+
 static const uint8_t* Glyph5x7(char ch) {
     if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
     static const uint8_t kBlank[7]  = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     static const uint8_t kDigits[10][7] = {
-        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}, // 0
-        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}, // 1
-        {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F}, // 2
-        {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}, // 3
-        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}, // 4
-        {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}, // 5
-        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}, // 6
-        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}, // 7
-        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}, // 8
-        {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}, // 9
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},
+        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
+        {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F},
+        {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E},
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},
+        {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E},
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
+        {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},
     };
     static const uint8_t kAlpha[26][7] = {
-        {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, // A
-        {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}, // B
-        {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}, // C
-        {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C}, // D
-        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}, // E
-        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}, // F
-        {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}, // G
-        {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}, // H
-        {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}, // I
-        {0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C}, // J
-        {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}, // K
-        {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}, // L
-        {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11}, // M
-        {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}, // N
-        {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, // O
-        {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}, // P
-        {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D}, // Q
-        {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}, // R
-        {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}, // S
-        {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, // T
-        {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, // U
-        {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}, // V
-        {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}, // W
-        {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}, // X
-        {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}, // Y
-        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}, // Z
+        {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+        {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E},
+        {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E},
+        {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C},
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F},
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10},
+        {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F},
+        {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+        {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E},
+        {0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C},
+        {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11},
+        {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F},
+        {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11},
+        {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11},
+        {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
+        {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10},
+        {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D},
+        {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11},
+        {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E},
+        {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04},
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04},
+        {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11},
+        {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11},
+        {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04},
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F},
     };
     static const uint8_t kDot[7]    = {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C};
     static const uint8_t kColon[7]  = {0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00};
@@ -153,6 +182,7 @@ static const uint8_t* Glyph5x7(char ch) {
     static const uint8_t kRBrk[7]   = {0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E};
     static const uint8_t kLt[7]     = {0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02};
     static const uint8_t kGt[7]     = {0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08};
+    static const uint8_t kHash[7]   = {0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00};
 
     if (ch >= '0' && ch <= '9') return kDigits[ch - '0'];
     if (ch >= 'A' && ch <= 'Z') return kAlpha[ch - 'A'];
@@ -173,6 +203,7 @@ static const uint8_t* Glyph5x7(char ch) {
         case ']': return kRBrk;
         case '<': return kLt;
         case '>': return kGt;
+        case '#': return kHash;
         default: return kBlank;
     }
 }
@@ -187,6 +218,7 @@ public:
     int width() const { return w_; }
     int height() const { return h_; }
     const uint8_t* data() const { return buf_.data(); }
+    std::vector<uint8_t>&& take_buffer() { return std::move(buf_); }
 
     inline void SetPixel(int x, int y, RGB c) {
         if (x < 0 || x >= w_ || y < 0 || y >= h_) return;
@@ -238,9 +270,17 @@ public:
         FillRect(x0 + rw - thick, y0, thick, rh, c);
     }
 
-    void DrawLineClipped(int x0, int y0, int x1, int y1, RGB c, int thick,
+    void DrawLineClipped(float fx0, float fy0, float fx1, float fy1, RGB c, int thick,
                          int clip_x0, int clip_y0, int clip_x1, int clip_y1,
                          bool dashed = false, float alpha = 1.0f) {
+        if (clip_x1 <= clip_x0 || clip_y1 <= clip_y0) return;
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        if (!LiangBarskyClip(fx0, fy0, fx1, fy1,
+                             static_cast<float>(clip_x0), static_cast<float>(clip_y0),
+                             static_cast<float>(clip_x1 - 1), static_cast<float>(clip_y1 - 1),
+                             x0, y0, x1, y1)) {
+            return;
+        }
         int dx = std::abs(x1 - x0);
         int dy = std::abs(y1 - y0);
         int sx = (x0 < x1) ? 1 : -1;
@@ -272,7 +312,7 @@ public:
             int e2 = 2 * err;
             if (e2 > -dy) { err -= dy; x0 += sx; }
             if (e2 < dx)  { err += dx; y0 += sy; }
-            if (++steps > 8192) break;
+            if (++steps > (clip_x1 - clip_x0) + (clip_y1 - clip_y0) + 16) break;
         }
     }
 
@@ -356,7 +396,15 @@ public:
 
     void BlitCameraImage(const VisCameraImage& cam, int dst_x, int dst_y, int dst_w, int dst_h) {
         if (!cam.data || cam.width <= 0 || cam.height <= 0 || dst_w <= 0 || dst_h <= 0) {
-            FillRect(dst_x, dst_y, dst_w, dst_h, {24, 32, 42});
+            FillRect(dst_x, dst_y, dst_w, dst_h, {28, 22, 26});
+            DrawLineClipped(static_cast<float>(dst_x), static_cast<float>(dst_y),
+                            static_cast<float>(dst_x + dst_w), static_cast<float>(dst_y + dst_h),
+                            {95, 45, 50}, 1, dst_x, dst_y, dst_x + dst_w, dst_y + dst_h);
+            DrawLineClipped(static_cast<float>(dst_x + dst_w), static_cast<float>(dst_y),
+                            static_cast<float>(dst_x), static_cast<float>(dst_y + dst_h),
+                            {95, 45, 50}, 1, dst_x, dst_y, dst_x + dst_w, dst_y + dst_h);
+            DrawText(dst_x + std::max(8, dst_w / 2 - 36), dst_y + std::max(8, dst_h / 2 - 4),
+                     "CAM OFFLINE", {255, 110, 110}, 1, true);
             return;
         }
         const int sw = cam.width;
@@ -426,6 +474,15 @@ private:
 
 static void QuatToRot3x3(const float q[4], float R[9]) {
     float w = q[0], x = q[1], y = q[2], z = q[3];
+    float n = std::sqrt(w * w + x * x + y * y + z * z);
+    if (n > 1e-6f) {
+        w /= n; x /= n; y /= n; z /= n;
+    } else {
+        R[0] = 1; R[1] = 0; R[2] = 0;
+        R[3] = 0; R[4] = 1; R[5] = 0;
+        R[6] = 0; R[7] = 0; R[8] = 1;
+        return;
+    }
     R[0] = 1 - 2 * (y * y + z * z); R[1] = 2 * (x * y - z * w);     R[2] = 2 * (x * z + y * w);
     R[3] = 2 * (x * y + z * w);     R[4] = 1 - 2 * (x * x + z * z); R[5] = 2 * (y * z - x * w);
     R[6] = 2 * (x * z - y * w);     R[7] = 2 * (y * z + x * w);     R[8] = 1 - 2 * (x * x + y * y);
@@ -450,7 +507,7 @@ static void ProjectBoxesOntoCameraTile(Canvas& cv, const VisCameraImage& cam,
                                        const std::vector<Detection3D>& boxes,
                                        float score_thresh, int tile_x, int tile_y,
                                        int tile_w, int tile_h) {
-    if (!cam.has_calib || cam.width <= 0 || cam.height <= 0) return;
+    if (!cam.has_calib || !cam.data || cam.width <= 0 || cam.height <= 0) return;
     float R_c2e[9];
     QuatToRot3x3(cam.calib.sensor2ego_quat, R_c2e);
     const float* t = cam.calib.sensor2ego_trans;
@@ -473,11 +530,10 @@ static void ProjectBoxesOntoCameraTile(Canvas& cv, const VisCameraImage& cam,
             float dx = ego_pts[i].x - t[0];
             float dy = ego_pts[i].y - t[1];
             float dz = ego_pts[i].z - t[2];
-            // p_cam = R_c2e^T * (p_ego - t_c2e)
             cam_pts[i].x = R_c2e[0] * dx + R_c2e[3] * dy + R_c2e[6] * dz;
             cam_pts[i].y = R_c2e[1] * dx + R_c2e[4] * dy + R_c2e[7] * dz;
             cam_pts[i].z = R_c2e[2] * dx + R_c2e[5] * dy + R_c2e[8] * dz;
-            if (cam_pts[i].z > 0.5f) in_front++;
+            if (cam_pts[i].z > 0.2f) in_front++;
         }
         if (in_front == 0) continue;
 
@@ -485,7 +541,7 @@ static void ProjectBoxesOntoCameraTile(Canvas& cv, const VisCameraImage& cam,
         for (int e = 0; e < 12; ++e) {
             Point3f a = cam_pts[kEdges[e][0]];
             Point3f b = cam_pts[kEdges[e][1]];
-            constexpr float kNearZ = 0.5f;
+            constexpr float kNearZ = 0.2f;
             if (a.z < kNearZ && b.z < kNearZ) continue;
             if (a.z < kNearZ) {
                 float frac = (kNearZ - a.z) / (b.z - a.z);
@@ -503,18 +559,10 @@ static void ProjectBoxesOntoCameraTile(Canvas& cv, const VisCameraImage& cam,
             float ub = (K[0] * b.x + K[1] * b.y + K[2] * b.z) / b.z;
             float vb = (K[3] * b.x + K[4] * b.y + K[5] * b.z) / b.z;
 
-            int px0 = tile_x + static_cast<int>(std::round(ua * sx));
-            int py0 = tile_y + static_cast<int>(std::round(va * sy));
-            int px1 = tile_x + static_cast<int>(std::round(ub * sx));
-            int py1 = tile_y + static_cast<int>(std::round(vb * sy));
-            // Skip wildly offscreen projections
-            if ((px0 < tile_x - tile_w && px1 < tile_x - tile_w) ||
-                (px0 > tile_x + 2 * tile_w && px1 > tile_x + 2 * tile_w) ||
-                (py0 < tile_y - tile_h && py1 < tile_y - tile_h) ||
-                (py0 > tile_y + 2 * tile_h && py1 > tile_y + 2 * tile_h)) {
-                continue;
-            }
-            // Highlight front face (corners 1,2,5,6) slightly thicker
+            float px0 = static_cast<float>(tile_x) + ua * sx;
+            float py0 = static_cast<float>(tile_y) + va * sy;
+            float px1 = static_cast<float>(tile_x) + ub * sx;
+            float py1 = static_cast<float>(tile_y) + vb * sy;
             int thick = (e == 1 || e == 5 || e == 9 || e == 10) ? 2 : 1;
             cv.DrawLineClipped(px0, py0, px1, py1, col, thick,
                                tile_x, tile_y, tile_x + tile_w, tile_y + tile_h);
@@ -531,34 +579,43 @@ static void DrawCameraMosaic(Canvas& cv, const VisSceneInput& scene, const Visua
         return;
     }
 
+    const size_t n_cams = std::min<size_t>(12, scene.cameras.size());
+    int cols = 3, rows = 2;
+    if (n_cams == 1) { cols = 1; rows = 1; }
+    else if (n_cams == 2) { cols = 2; rows = 1; }
+    else if (n_cams <= 4) { cols = 2; rows = 2; }
+    else if (n_cams <= 6) { cols = 3; rows = 2; }
+    else if (n_cams <= 8) { cols = 4; rows = 2; }
+    else { cols = 4; rows = 3; }
+
     const int pad = 6;
-    const int cols = 3;
-    const int rows = 2;
     int tile_w = (panel_w - (cols + 1) * pad) / cols;
     int tile_h = (panel_h - (rows + 1) * pad) / rows;
 
-    // Preferred nuScenes ordering: FRONT_LEFT, FRONT, FRONT_RIGHT / BACK_LEFT, BACK, BACK_RIGHT
-    static const char* kOrder[6] = {
-        "CAM_FRONT_LEFT", "CAM_FRONT", "CAM_FRONT_RIGHT",
-        "CAM_BACK_LEFT",  "CAM_BACK",  "CAM_BACK_RIGHT"
-    };
+    // Preferred nuScenes 6-cam ordering when all 6 standard names match
     std::vector<int> cam_indices;
-    for (int k = 0; k < 6; ++k) {
-        for (size_t i = 0; i < scene.cameras.size(); ++i) {
-            if (scene.cameras[i].name == kOrder[k]) {
-                cam_indices.push_back(static_cast<int>(i));
-                break;
+    if (n_cams == 6) {
+        static const char* kOrder[6] = {
+            "CAM_FRONT_LEFT", "CAM_FRONT", "CAM_FRONT_RIGHT",
+            "CAM_BACK_LEFT",  "CAM_BACK",  "CAM_BACK_RIGHT"
+        };
+        for (int k = 0; k < 6; ++k) {
+            for (size_t i = 0; i < scene.cameras.size(); ++i) {
+                if (scene.cameras[i].name == kOrder[k]) {
+                    cam_indices.push_back(static_cast<int>(i));
+                    break;
+                }
             }
         }
     }
-    if (cam_indices.size() < scene.cameras.size()) {
+    if (cam_indices.size() != n_cams) {
         cam_indices.clear();
-        for (size_t i = 0; i < std::min<size_t>(6, scene.cameras.size()); ++i) {
+        for (size_t i = 0; i < n_cams; ++i) {
             cam_indices.push_back(static_cast<int>(i));
         }
     }
 
-    for (size_t idx = 0; idx < cam_indices.size() && idx < 6; ++idx) {
+    for (size_t idx = 0; idx < cam_indices.size(); ++idx) {
         int r = static_cast<int>(idx) / cols;
         int c = static_cast<int>(idx) % cols;
         int tx = x0 + pad + c * (tile_w + pad);
@@ -569,7 +626,8 @@ static void DrawCameraMosaic(Canvas& cv, const VisSceneInput& scene, const Visua
             ProjectBoxesOntoCameraTile(cv, cam, scene.pred_boxes, opts.score_thresh, tx, ty, tile_w, tile_h);
         }
         cv.DrawRect(tx, ty, tile_w, tile_h, {55, 72, 92}, 1);
-        cv.DrawText(tx + 8, ty + 8, cam.name, {235, 244, 255}, 1, true);
+        cv.DrawText(tx + 8, ty + 8, cam.name.empty() ? ("CAM_" + std::to_string(idx)) : cam.name,
+                    {235, 244, 255}, 1, true);
     }
 }
 
@@ -579,10 +637,15 @@ static void DrawEgoVehicleBev(Canvas& cv, int cx, int cy, float px_per_m,
     int half_l = std::max(8, static_cast<int>(std::round(2.25f * px_per_m)));
     cv.FillRect(cx - half_w, cy - half_l, 2 * half_w, 2 * half_l, {245, 248, 255});
     cv.DrawRect(cx - half_w, cy - half_l, 2 * half_w, 2 * half_l, {0, 210, 255}, 2);
-    // Forward arrow (+X = up)
-    cv.DrawLineClipped(cx, cy, cx, cy - half_l - 10, {0, 235, 255}, 2, x0, y0, x1, y1);
-    cv.DrawLineClipped(cx, cy - half_l - 10, cx - 5, cy - half_l - 3, {0, 235, 255}, 2, x0, y0, x1, y1);
-    cv.DrawLineClipped(cx, cy - half_l - 10, cx + 5, cy - half_l - 3, {0, 235, 255}, 2, x0, y0, x1, y1);
+    cv.DrawLineClipped(static_cast<float>(cx), static_cast<float>(cy),
+                       static_cast<float>(cx), static_cast<float>(cy - half_l - 10),
+                       {0, 235, 255}, 2, x0, y0, x1, y1);
+    cv.DrawLineClipped(static_cast<float>(cx), static_cast<float>(cy - half_l - 10),
+                       static_cast<float>(cx - 5), static_cast<float>(cy - half_l - 3),
+                       {0, 235, 255}, 2, x0, y0, x1, y1);
+    cv.DrawLineClipped(static_cast<float>(cx), static_cast<float>(cy - half_l - 10),
+                       static_cast<float>(cx + 5), static_cast<float>(cy - half_l - 3),
+                       {0, 235, 255}, 2, x0, y0, x1, y1);
 }
 
 static void DrawBevDet3DPanel(Canvas& cv, const VisSceneInput& scene, const VisualizerOptions& opts,
@@ -597,12 +660,13 @@ static void DrawBevDet3DPanel(Canvas& cv, const VisSceneInput& scene, const Visu
     float range_m = std::max(10.0f, opts.bev_range_m);
     float px_per_m = (std::min(pw, ph) * 0.46f) / range_m;
 
-    // Subtle 10m grid + concentric radar rings
     for (int m = -50; m <= 50; m += 10) {
-        int gx = cx - static_cast<int>(std::round(m * px_per_m));
-        int gy = cy - static_cast<int>(std::round(m * px_per_m));
-        cv.DrawLineClipped(gx, y0 + 28, gx, y1 - 2, {24, 34, 46}, 1, x0, y0 + 28, x1, y1);
-        cv.DrawLineClipped(x0 + 2, gy, x1 - 2, gy, {24, 34, 46}, 1, x0, y0 + 28, x1, y1);
+        float gx = static_cast<float>(cx) - m * px_per_m;
+        float gy = static_cast<float>(cy) - m * px_per_m;
+        cv.DrawLineClipped(gx, static_cast<float>(y0 + 28), gx, static_cast<float>(y1 - 2),
+                           {24, 34, 46}, 1, x0, y0 + 28, x1, y1);
+        cv.DrawLineClipped(static_cast<float>(x0 + 2), gy, static_cast<float>(x1 - 2), gy,
+                           {24, 34, 46}, 1, x0, y0 + 28, x1, y1);
     }
     for (int r_m = 10; r_m <= static_cast<int>(range_m); r_m += 10) {
         int rad = static_cast<int>(std::round(r_m * px_per_m));
@@ -615,7 +679,6 @@ static void DrawBevDet3DPanel(Canvas& cv, const VisSceneInput& scene, const Visu
                 static_cast<float>(cy) - ex * px_per_m};
     };
 
-    // Optional LiDAR point cloud scatter (height-colored blue -> cyan -> yellow)
     for (const auto& pt : scene.lidar_points) {
         if (std::fabs(pt.x) > range_m || std::fabs(pt.y) > range_m) continue;
         auto p = ego_to_px(pt.x, pt.y);
@@ -631,7 +694,6 @@ static void DrawBevDet3DPanel(Canvas& cv, const VisSceneInput& scene, const Visu
         cv.BlendPixel(px, py, lc, 0.72f);
     }
 
-    // Optional GT boxes (bright white/lime dashed outlines)
     for (const auto& gt : scene.gt_boxes) {
         if (std::fabs(gt.x) > range_m + 4.0f || std::fabs(gt.y) > range_m + 4.0f) continue;
         auto c3 = BoxCorners3D(gt);
@@ -639,13 +701,11 @@ static void DrawBevDet3DPanel(Canvas& cv, const VisSceneInput& scene, const Visu
         for (int i = 0; i < 4; ++i) poly[i] = ego_to_px(c3[i].x, c3[i].y);
         for (int i = 0; i < 4; ++i) {
             auto a = poly[i], b = poly[(i + 1) % 4];
-            cv.DrawLineClipped(static_cast<int>(std::round(a.first)), static_cast<int>(std::round(a.second)),
-                               static_cast<int>(std::round(b.first)), static_cast<int>(std::round(b.second)),
+            cv.DrawLineClipped(a.first, a.second, b.first, b.second,
                                {180, 255, 160}, 1, x0, y0 + 28, x1, y1, true);
         }
     }
 
-    // Predicted boxes (alpha-filled + bright outline + front tick + velocity arrow)
     int drawn_pred = 0;
     for (const auto& box : scene.pred_boxes) {
         if (box.score < opts.score_thresh) continue;
@@ -660,29 +720,20 @@ static void DrawBevDet3DPanel(Canvas& cv, const VisSceneInput& scene, const Visu
         cv.FillPolygonClipped(poly, col, 0.24f, x0, y0 + 28, x1, y1);
         for (int i = 0; i < 4; ++i) {
             auto a = poly[i], b = poly[(i + 1) % 4];
-            int thick = (i == 1) ? 2 : 1; // front edge (corner 1 -> corner 2)
-            cv.DrawLineClipped(static_cast<int>(std::round(a.first)), static_cast<int>(std::round(a.second)),
-                               static_cast<int>(std::round(b.first)), static_cast<int>(std::round(b.second)),
+            int thick = (i == 1) ? 2 : 1;
+            cv.DrawLineClipped(a.first, a.second, b.first, b.second,
                                col, thick, x0, y0 + 28, x1, y1);
         }
-        // Center -> front midpoint heading line
         auto center_px = ego_to_px(box.x, box.y);
         float fx = box.x + 0.5f * box.l * std::cos(box.yaw);
         float fy = box.y + 0.5f * box.l * std::sin(box.yaw);
         auto front_px = ego_to_px(fx, fy);
-        cv.DrawLineClipped(static_cast<int>(std::round(center_px.first)),
-                           static_cast<int>(std::round(center_px.second)),
-                           static_cast<int>(std::round(front_px.first)),
-                           static_cast<int>(std::round(front_px.second)),
+        cv.DrawLineClipped(center_px.first, center_px.second, front_px.first, front_px.second,
                            {255, 255, 255}, 1, x0, y0 + 28, x1, y1);
 
-        // Velocity vector (1.0 second displacement)
         if (opts.draw_velocity && std::hypot(box.vx, box.vy) > 0.6f) {
             auto vel_px = ego_to_px(box.x + box.vx, box.y + box.vy);
-            cv.DrawLineClipped(static_cast<int>(std::round(center_px.first)),
-                               static_cast<int>(std::round(center_px.second)),
-                               static_cast<int>(std::round(vel_px.first)),
-                               static_cast<int>(std::round(vel_px.second)),
+            cv.DrawLineClipped(center_px.first, center_px.second, vel_px.first, vel_px.second,
                                {255, 235, 90}, 2, x0, y0 + 28, x1, y1);
         }
     }
@@ -715,12 +766,9 @@ static void DrawBevOccPanel(Canvas& cv, const VisSceneInput& scene, const Visual
     int mx0 = x0 + (pw - map_side) / 2;
     int my0 = y0 + 34 + (ph - 44 - map_side) / 2;
 
-    // Render top-down BEV occupancy (highest non-free Z voxel with height shading)
     for (int py = 0; py < map_side; ++py) {
-        // +X = UP -> py=0 corresponds to gx = ox - 1
         int gx = std::max(0, std::min(ox - 1, ox - 1 - (py * ox) / map_side));
         for (int px = 0; px < map_side; ++px) {
-            // +Y = LEFT -> px=0 corresponds to gy = oy - 1
             int gy = std::max(0, std::min(oy - 1, oy - 1 - (px * oy) / map_side));
             int top_z = -1;
             uint8_t top_cls = opts.occ_free_label;
@@ -745,22 +793,37 @@ static void DrawBevOccPanel(Canvas& cv, const VisSceneInput& scene, const Visual
 
     int cx = mx0 + map_side / 2;
     int cy = my0 + map_side / 2;
-    float px_per_m = static_cast<float>(map_side) / std::max(1.0f, opts.occ_x_max - opts.occ_x_min);
-    for (int r_m = 10; r_m <= 40; r_m += 10) {
+    float occ_span_m = std::max(1.0f, opts.occ_x_max - opts.occ_x_min);
+    float occ_half_m = 0.5f * occ_span_m;
+    float px_per_m = static_cast<float>(map_side) / occ_span_m;
+    for (int r_m = 10; r_m <= static_cast<int>(occ_half_m); r_m += 10) {
         cv.DrawCircleClipped(cx, cy, static_cast<int>(r_m * px_per_m), {220, 235, 255},
                              mx0, my0, mx0 + map_side, my0 + map_side, 0.25f);
     }
 
-    // Optional Det3D overlay on OCC BEV
+    // Optional GT & Det3D overlay on OCC BEV (Joint Det3D+OCC support!)
+    for (const auto& gt : scene.gt_boxes) {
+        auto c3 = BoxCorners3D(gt);
+        for (int i = 0; i < 4; ++i) {
+            float ax = static_cast<float>(cx) - c3[i].y * px_per_m;
+            float ay = static_cast<float>(cy) - c3[i].x * px_per_m;
+            float bx = static_cast<float>(cx) - c3[(i + 1) % 4].y * px_per_m;
+            float by = static_cast<float>(cy) - c3[(i + 1) % 4].x * px_per_m;
+            cv.DrawLineClipped(ax, ay, bx, by, {180, 255, 160}, 1,
+                               mx0, my0, mx0 + map_side, my0 + map_side, true);
+        }
+    }
+    int drawn_boxes = 0;
     for (const auto& box : scene.pred_boxes) {
         if (box.score < opts.score_thresh) continue;
+        drawn_boxes++;
         auto c3 = BoxCorners3D(box);
         RGB col = kDetPalette[std::max(0, box.label) % 10];
         for (int i = 0; i < 4; ++i) {
-            int ax = cx - static_cast<int>(std::round(c3[i].y * px_per_m));
-            int ay = cy - static_cast<int>(std::round(c3[i].x * px_per_m));
-            int bx = cx - static_cast<int>(std::round(c3[(i + 1) % 4].y * px_per_m));
-            int by = cy - static_cast<int>(std::round(c3[(i + 1) % 4].x * px_per_m));
+            float ax = static_cast<float>(cx) - c3[i].y * px_per_m;
+            float ay = static_cast<float>(cy) - c3[i].x * px_per_m;
+            float bx = static_cast<float>(cx) - c3[(i + 1) % 4].y * px_per_m;
+            float by = static_cast<float>(cy) - c3[(i + 1) % 4].x * px_per_m;
             cv.DrawLineClipped(ax, ay, bx, by, col, 2, mx0, my0, mx0 + map_side, my0 + map_side);
         }
     }
@@ -768,12 +831,16 @@ static void DrawBevOccPanel(Canvas& cv, const VisSceneInput& scene, const Visual
     DrawEgoVehicleBev(cv, cx, cy, px_per_m, mx0, my0, mx0 + map_side, my0 + map_side);
     cv.DrawRect(mx0, my0, map_side, map_side, {60, 78, 98}, 1);
 
-    char hdr[128];
+    char hdr[160];
     if (scene.panoptic_ids && scene.panoptic_instances > 0) {
-        std::snprintf(hdr, sizeof(hdr), "BEV PANOPTIC OCCUPANCY (%dX%dX%d) | INSTANCES: %d",
-                      ox, oy, oz, scene.panoptic_instances);
+        std::snprintf(hdr, sizeof(hdr), "BEV PANOPTIC OCCUPANCY (%dX%dX%d, +/-%.0fM) | INSTANCES: %d",
+                      ox, oy, oz, occ_half_m, scene.panoptic_instances);
+    } else if (drawn_boxes > 0) {
+        std::snprintf(hdr, sizeof(hdr), "BEV JOINT OCC+DET3D (%dX%dX%d, +/-%.0fM) | BOXES: %d",
+                      ox, oy, oz, occ_half_m, drawn_boxes);
     } else {
-        std::snprintf(hdr, sizeof(hdr), "BEV SEMANTIC OCCUPANCY (%dX%dX%d, +/-40M)", ox, oy, oz);
+        std::snprintf(hdr, sizeof(hdr), "BEV SEMANTIC OCCUPANCY (%dX%dX%d, +/-%.0fM)",
+                      ox, oy, oz, occ_half_m);
     }
     cv.FillRect(x0 + 1, y0 + 1, pw - 2, 26, {20, 30, 42});
     cv.DrawText(x0 + 10, y0 + 9, hdr, {230, 240, 252}, 1);
@@ -790,14 +857,9 @@ static void DrawIso3DOccPanel(Canvas& cv, const VisSceneInput& scene, const Visu
     if (!scene.occ_labels || ox <= 0 || oy <= 0 || oz <= 0) return;
 
     const int clip_x0 = x0 + 2, clip_y0 = y0 + 28, clip_x1 = x0 + pw - 2, clip_y1 = y0 + ph - 2;
-    // Isometric camera looking from behind-right-above ego toward forward-left (+X forward-right-up, +Y forward-left-up):
-    //   u = cx + (ix - iy) * step_x
-    //   v = cy - (ix + iy) * step_y - iz * step_z
-    // Back-to-front painter's order: draw highest (ix + iy) first, lowest iz first!
     float step_x = static_cast<float>(pw - 36) / static_cast<float>(ox + oy);
     float step_y = step_x * 0.50f;
     float step_z = step_x * 2.15f;
-
     float origin_x = x0 + pw * 0.5f;
     float origin_y = y0 + ph * 0.5f + 0.5f * (ox + oy) * step_y + 10.0f;
 
@@ -809,7 +871,6 @@ static void DrawIso3DOccPanel(Canvas& cv, const VisSceneInput& scene, const Visu
 
     int drawn_voxels = 0;
     int occupied_total = 0;
-    // Back-to-front traversal: ix from ox-1 down to 0, iy from oy-1 down to 0, iz from 0 up to oz-1
     for (int ix = ox - 1; ix >= 0; --ix) {
         for (int iy = oy - 1; iy >= 0; --iy) {
             size_t col_base = (static_cast<size_t>(ix) * oy + iy) * oz;
@@ -818,7 +879,6 @@ static void DrawIso3DOccPanel(Canvas& cv, const VisSceneInput& scene, const Visu
                 if (lbl == opts.occ_free_label || lbl >= 18) continue;
                 occupied_total++;
 
-                // Occlusion culling: if front-left (ix-1), front-right (iy-1), and top (iz+1) are all solid, skip!
                 bool top_vis = !is_occ(ix, iy, iz + 1);
                 bool left_vis = !is_occ(ix - 1, iy, iz);
                 bool right_vis = !is_occ(ix, iy - 1, iz);
@@ -842,7 +902,6 @@ static void DrawIso3DOccPanel(Canvas& cv, const VisSceneInput& scene, const Visu
                 int ry = std::max(1, static_cast<int>(std::ceil(step_y)));
                 int rz = std::max(2, static_cast<int>(std::ceil(step_z)));
 
-                // Fast shaded 3-face isometric voxel block (avoids slow polygon scan per 150k voxels)
                 if (left_vis) {
                     for (int dy = 0; dy <= rz; ++dy) {
                         for (int dx = -rx; dx <= 0; ++dx) {
@@ -881,11 +940,12 @@ static void DrawIso3DOccPanel(Canvas& cv, const VisSceneInput& scene, const Visu
         }
     }
 
-    // Draw ego reference axes at center of grid
     int ex = static_cast<int>(std::round(origin_x));
     int ey = static_cast<int>(std::round(origin_y - (ox * 0.5f + oy * 0.5f) * step_y - 2.0f * step_z));
     cv.FillRect(ex - 4, ey - 4, 9, 9, {255, 255, 255});
-    cv.DrawLineClipped(ex, ey, ex + 26, ey - 13, {0, 230, 255}, 2, clip_x0, clip_y0, clip_x1, clip_y1);
+    cv.DrawLineClipped(static_cast<float>(ex), static_cast<float>(ey),
+                       static_cast<float>(ex + 26), static_cast<float>(ey - 13),
+                       {0, 230, 255}, 2, clip_x0, clip_y0, clip_x1, clip_y1);
     cv.DrawText(ex + 28, ey - 18, "+X FWD", {0, 230, 255}, 1, true);
 
     char hdr[160];
@@ -918,10 +978,13 @@ static void AppendPngChunk(std::vector<uint8_t>& out, const char type[4],
 }  // namespace
 
 Status WritePngRgb(const std::string& output_path, int width, int height,
-                   const uint8_t* rgb_interleaved) {
+                   const uint8_t* rgb_interleaved, int compression_level) {
     if (!rgb_interleaved || width <= 0 || height <= 0) {
         return Status::InvalidArgument("WritePngRgb: invalid dimensions or null buffer");
     }
+
+    int zlevel = (compression_level < 0) ? Z_DEFAULT_COMPRESSION
+                                         : std::max(0, std::min(9, compression_level));
 
     const size_t row_bytes = static_cast<size_t>(width) * 3;
     std::vector<uint8_t> raw(static_cast<size_t>(height) * (row_bytes + 1));
@@ -934,7 +997,7 @@ Status WritePngRgb(const std::string& output_path, int width, int height,
     uLongf comp_bound = compressBound(static_cast<uLong>(raw.size()));
     std::vector<uint8_t> comp(comp_bound);
     int zret = compress2(comp.data(), &comp_bound, raw.data(),
-                         static_cast<uLong>(raw.size()), Z_DEFAULT_COMPRESSION);
+                         static_cast<uLong>(raw.size()), zlevel);
     if (zret != Z_OK) {
         return Status::InternalError("WritePngRgb: zlib compress2 failed with code " + std::to_string(zret));
     }
@@ -968,19 +1031,18 @@ Status WritePngRgb(const std::string& output_path, int width, int height,
     return Status::Ok();
 }
 
-Status RenderPerceptionPng(const VisSceneInput& scene,
+Status RenderPerceptionRgb(const VisSceneInput& scene,
                            const VisualizerOptions& opts,
-                           const std::string& output_path) {
+                           std::vector<uint8_t>& out_rgb,
+                           int& out_w, int& out_h) {
     const bool has_occ = (scene.occ_labels != nullptr && scene.occ_w > 0 && scene.occ_h > 0 && scene.occ_z > 0);
     const bool has_det = !scene.pred_boxes.empty() || !scene.gt_boxes.empty();
 
     if (!has_occ) {
-        // Det3D Dashboard: 1800 x 1020
         const int W = 1800;
         const int H = 1020;
         Canvas cv(W, H, {10, 15, 22});
 
-        // Header banner
         cv.FillRect(0, 0, W, 62, {18, 27, 38});
         cv.FillRect(0, 61, W, 2, {0, 180, 235});
         cv.DrawText(18, 12, opts.title, {240, 248, 255}, 2);
@@ -995,7 +1057,6 @@ Status RenderPerceptionPng(const VisSceneInput& scene,
         }
         cv.DrawText(18, 38, stat_line, {135, 195, 230}, 1);
 
-        // Class color legend strip in top-right
         if (opts.draw_legend) {
             int lx = 900;
             int ly = 14;
@@ -1007,9 +1068,6 @@ Status RenderPerceptionPng(const VisSceneInput& scene,
             }
         }
 
-        // Left-top: 16:9 aspect-correct 6-cam mosaic with 3D box projections;
-        // Left-bottom: Per-class detection counts + Top-12 confidence 3D boxes table;
-        // Right: BEV radar + LiDAR + GT + Pred
         DrawCameraMosaic(cv, scene, opts, 16, 76, 940, 444);
 
         const int tx0 = 16, ty0 = 532, tw = 940, th = 470;
@@ -1029,7 +1087,6 @@ Status RenderPerceptionPng(const VisSceneInput& scene,
         std::sort(filtered.begin(), filtered.end(),
                   [](const Detection3D& a, const Detection3D& b) { return a.score > b.score; });
 
-        // Per-class pills across two rows
         for (int c = 0; c < 10; ++c) {
             int px = tx0 + 12 + (c % 5) * 184;
             int py = ty0 + 38 + (c / 5) * 24;
@@ -1039,7 +1096,6 @@ Status RenderPerceptionPng(const VisSceneInput& scene,
             cv.DrawText(px + 16, py + 2, cb, cls_counts[c] > 0 ? RGB{235, 245, 255} : RGB{100, 118, 136}, 1);
         }
 
-        // Table header
         cv.FillRect(tx0 + 10, ty0 + 92, tw - 20, 20, {22, 33, 46});
         cv.DrawText(tx0 + 18, ty0 + 98,
                     "RANK  CLASS     SCORE     X(M)     Y(M)     Z(M)    L X W X H (M)     YAW(DEG)   SPEED(M/S)",
@@ -1062,34 +1118,35 @@ Status RenderPerceptionPng(const VisSceneInput& scene,
         }
 
         DrawBevDet3DPanel(cv, scene, opts, 972, 76, 812, 926);
-        return WritePngRgb(output_path, W, H, cv.data());
+        out_w = W;
+        out_h = H;
+        out_rgb = cv.take_buffer();
+        return Status::Ok();
     }
 
-    // Occupancy / Panoptic / Joint Dashboard: 1860 x 1060
+    // Occupancy / Panoptic / Joint Det3D+OCC Dashboard: 1860 x 1060
     const int W = 1860;
     const int H = 1060;
     Canvas cv(W, H, {10, 15, 22});
 
     cv.FillRect(0, 0, W, 74, {18, 27, 38});
-    cv.FillRect(0, 73, W, 2, {0, 200, 175});
+    cv.FillRect(0, 73, W, 2, has_det ? RGB{0, 195, 245} : RGB{0, 200, 175});
     cv.DrawText(18, 10, opts.title, {240, 248, 255}, 2);
 
-    char stat_line[180];
+    const char* mode_tag = scene.panoptic_ids ? " + PANOPTIC" : (has_det ? " + JOINT DET3D" : "");
+    char stat_line[200];
     if (opts.infer_ms > 0.0f) {
         std::snprintf(stat_line, sizeof(stat_line),
                       "GPU INFER: %.2f MS (%.1f FPS) | OCC %dX%dX%d%s | ZERO-PYTHON C++",
                       opts.infer_ms, 1000.0f / opts.infer_ms,
-                      scene.occ_w, scene.occ_h, scene.occ_z,
-                      scene.panoptic_ids ? " + PANOPTIC" : "");
+                      scene.occ_w, scene.occ_h, scene.occ_z, mode_tag);
     } else {
         std::snprintf(stat_line, sizeof(stat_line),
                       "OCC %dX%dX%d%s | PURE C++ RENDERER (ZLIB PNG, ZERO PYTHON)",
-                      scene.occ_w, scene.occ_h, scene.occ_z,
-                      scene.panoptic_ids ? " + PANOPTIC" : "");
+                      scene.occ_w, scene.occ_h, scene.occ_z, mode_tag);
     }
     cv.DrawText(18, 36, stat_line, {135, 220, 205}, 1);
 
-    // 17-class Occ semantic legend across bottom of header
     if (opts.draw_legend) {
         int lx = 18;
         int ly = 54;
@@ -1100,16 +1157,23 @@ Status RenderPerceptionPng(const VisSceneInput& scene,
         }
     }
 
-    // Left-top: 6-cam mosaic; Left-bottom: BEV OCC/Panoptic; Right: 3D Isometric Voxel Scene
     DrawCameraMosaic(cv, scene, opts, 16, 86, 860, 410);
     DrawBevOccPanel(cv, scene, opts, 16, 508, 860, 536);
-    if (has_det && scene.occ_w == 0) {
-        DrawBevDet3DPanel(cv, scene, opts, 892, 86, 952, 958);
-    } else {
-        DrawIso3DOccPanel(cv, scene, opts, 892, 86, 952, 958);
-    }
+    DrawIso3DOccPanel(cv, scene, opts, 892, 86, 952, 958);
 
-    return WritePngRgb(output_path, W, H, cv.data());
+    out_w = W;
+    out_h = H;
+    out_rgb = cv.take_buffer();
+    return Status::Ok();
+}
+
+Status RenderPerceptionPng(const VisSceneInput& scene,
+                           const VisualizerOptions& opts,
+                           const std::string& output_path) {
+    std::vector<uint8_t> rgb;
+    int w = 0, h = 0;
+    TRT_RETURN_IF_ERROR(RenderPerceptionRgb(scene, opts, rgb, w, h));
+    return WritePngRgb(output_path, w, h, rgb.data(), opts.png_compression_level);
 }
 
 Status LoadLidarBin(const std::string& bin_path,
@@ -1125,11 +1189,20 @@ Status LoadLidarBin(const std::string& bin_path,
         return Status::NotFound("LoadLidarBin: cannot open " + bin_path);
     }
     std::streamsize bytes = in.tellg();
+    if (bytes <= 0) {
+        return Status::IoError("LoadLidarBin: empty file " + bin_path);
+    }
     in.seekg(0, std::ios::beg);
-    size_t n_floats = static_cast<size_t>(std::max<std::streamsize>(0, bytes)) / sizeof(float);
+    size_t n_floats = static_cast<size_t>(bytes) / sizeof(float);
     size_t n_pts = n_floats / static_cast<size_t>(floats_per_point);
-    std::vector<float> buf(n_pts * floats_per_point);
-    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size() * sizeof(float)));
+    size_t read_bytes = n_pts * static_cast<size_t>(floats_per_point) * sizeof(float);
+    std::vector<float> buf(n_pts * static_cast<size_t>(floats_per_point));
+    if (read_bytes > 0) {
+        in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(read_bytes));
+        if (in.fail() || static_cast<size_t>(in.gcount()) != read_bytes) {
+            return Status::IoError("LoadLidarBin: truncated read from " + bin_path);
+        }
+    }
 
     float R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     float T[3] = {0, 0, 0};
