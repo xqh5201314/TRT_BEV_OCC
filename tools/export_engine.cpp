@@ -74,6 +74,7 @@ struct ExportProfileCfg {
     bool use_stereo = false;
     bool use_sid = false;
     bool use_sparse4d = false;
+    bool to_rgb = false;
     SamplingMode sampling_mode = SamplingMode::kBilinear;
     int stereo_channels = 64;
     int stereo_downsample = 4;
@@ -174,6 +175,7 @@ static ExportProfileCfg LoadExportProfile(const std::string &yaml_path,
         (cfg["paradigm"] && cfg["paradigm"].as<std::string>() == "sparse4d")) {
         c.use_sparse4d = true;
     }
+    c.to_rgb = cfg["to_rgb"] ? cfg["to_rgb"].as<bool>() : c.use_sparse4d;
     if (cfg["sampling"] && cfg["sampling"].as<std::string>() == "nearest") {
         c.sampling_mode = SamplingMode::kNearest;
     }
@@ -349,7 +351,12 @@ static bool IsSensitiveName(const std::string &name) {
         "img_bev_encoder_neck", "up2",
         "occ_head", "final_conv", "predicter",
         "aux_centerness", "task_heads", "heatmap", "reg", "height", "dim",
-        "rot", "vel", "inst_center", "inst_offset", "bev_pool", "FusedOccHead"
+        "rot", "vel", "inst_center", "inst_offset", "bev_pool", "FusedOccHead",
+        // Sparse4D sensitive transformer decoder / geometry / tracking head layers
+        "anchor_encoder", "kps_generator", "refine", "cls_layers", "quality_layers",
+        "camera_encoder", "weights_fc", "fc_before", "fc_after", "output_proj",
+        "identity_fc", "DeformableAttentionAggr", "/head/", "/layers.", "/layers_",
+        "pos_fc", "size_fc", "yaw_fc", "vel_fc"
     };
     for (const char *p : kPatterns) {
         if (name.find(p) != std::string::npos) return true;
@@ -361,7 +368,46 @@ static bool IsSensitiveName(const std::string &name) {
     return false;
 }
 
-static void ProtectSensitiveLayersFP16(INetworkDefinition *network) {
+static void ProtectSensitiveLayersFP16(INetworkDefinition *network, bool is_sparse4d_net = false) {
+    if (is_sparse4d_net) {
+        int kept_fp16 = 0;
+        int int8_eligible_conv = 0;
+        for (int i = 0; i < network->getNbLayers(); ++i) {
+            ILayer *l = network->getLayer(i);
+            LayerType t = l->getType();
+            bool is_compute = (t == LayerType::kCONVOLUTION || t == LayerType::kDECONVOLUTION ||
+                               t == LayerType::kMATRIX_MULTIPLY || t == LayerType::kSOFTMAX);
+#if NV_TENSORRT_MAJOR < 10
+            is_compute = is_compute || (t == LayerType::kFULLY_CONNECTED);
+#endif
+            if (!is_compute) continue;
+
+            std::string lname = l->getName() ? l->getName() : "";
+            // For Sparse4D, quantize ONLY the 2D CNN image backbone (+ FPN neck) Convs to INT8.
+            // Keep ALL Transformer decoder MHA/FFN/AnchorEncoder/Projection/DFA/Refine layers in FP16/FP32!
+            bool is_cnn_backbone = (t == LayerType::kCONVOLUTION) &&
+                                   (lname.find("img_backbone") != std::string::npos ||
+                                    lname.find("img_neck") != std::string::npos);
+            if (!is_cnn_backbone) {
+                if (!l->precisionIsSet()) {
+                    l->setPrecision(DataType::kHALF);
+                    for (int o = 0; o < l->getNbOutputs(); ++o) {
+                        ITensor *ot = l->getOutput(o);
+                        if (ot && (ot->getType() == DataType::kFLOAT || ot->getType() == DataType::kHALF)) {
+                            l->setOutputType(o, DataType::kHALF);
+                        }
+                    }
+                }
+                kept_fp16++;
+            } else {
+                int8_eligible_conv++;
+            }
+        }
+        printf("[INT8-PTQ] Sparse4D sensitive-layer protection: kept %d decoder/head layers in FP16, %d backbone/FPN Convs eligible for INT8\n",
+               kept_fp16, int8_eligible_conv);
+        return;
+    }
+
     std::set<const ITensor *> sensitive_tensors;
     std::set<const ITensor *> post_bevpool_tensors;
     for (int i = 0; i < network->getNbOutputs(); ++i) {
@@ -701,10 +747,45 @@ public:
             cfg_.ncams, cfg_.src_h, cfg_.src_w,
             cfg_.img_h, cfg_.img_w, img_type_int,
             cfg_.mean, cfg_.std, offset_h, offset_w, resize_radio,
-            cfg_.sampling_mode));
+            cfg_.sampling_mode, cfg_.to_rgb));
 
         CHECK_CUDA(cudaMalloc(&raw_imgs_dev_,
                               static_cast<size_t>(cfg_.ncams) * 3 * cfg_.src_w * cfg_.src_h * sizeof(uchar)));
+
+        // Precompute realistic lidar2img [1, Ncams, 4, 4] for Sparse4D PTQ calibration
+        std::vector<float> s4d_l2i(static_cast<size_t>(cfg_.ncams) * 16, 0.0f);
+        if (!dataset_.cam_param.cams_intrin.empty() &&
+            static_cast<int>(dataset_.cam_param.cams_intrin.size()) == cfg_.ncams) {
+            Eigen::Matrix4f P_aug = Eigen::Matrix4f::Identity();
+            P_aug(0, 0) = resize_radio;
+            P_aug(0, 2) = -static_cast<float>(cfg_.crop_w);
+            P_aug(1, 1) = resize_radio;
+            P_aug(1, 2) = -static_cast<float>(cfg_.crop_h);
+
+            Eigen::Matrix4f T_l2e = Eigen::Matrix4f::Identity();
+            T_l2e.block<3, 3>(0, 0) = dataset_.cam_param.lidar2ego_rot.matrix();
+            T_l2e.block<3, 1>(0, 3) = dataset_.cam_param.lidar2ego_trans.translation();
+
+            for (int c = 0; c < cfg_.ncams; ++c) {
+                Eigen::Matrix4f K4 = Eigen::Matrix4f::Identity();
+                K4.block<3, 3>(0, 0) = dataset_.cam_param.cams_intrin[c];
+                Eigen::Matrix4f T_c2e = Eigen::Matrix4f::Identity();
+                T_c2e.block<3, 3>(0, 0) = dataset_.cam_param.cams2ego_rot[c].matrix();
+                T_c2e.block<3, 1>(0, 3) = dataset_.cam_param.cams2ego_trans[c].translation();
+                Eigen::Matrix4f L2I = P_aug * K4 * T_c2e.inverse() * T_l2e;
+                for (int r = 0; r < 4; ++r) {
+                    for (int k = 0; k < 4; ++k) {
+                        s4d_l2i[static_cast<size_t>(c) * 16 + r * 4 + k] = L2I(r, k);
+                    }
+                }
+            }
+        } else {
+            for (int c = 0; c < cfg_.ncams; ++c) {
+                s4d_l2i[c * 16 + 0] = 500.0f; s4d_l2i[c * 16 + 2] = cfg_.img_w * 0.5f;
+                s4d_l2i[c * 16 + 5] = 500.0f; s4d_l2i[c * 16 + 6] = cfg_.img_h * 0.5f;
+                s4d_l2i[c * 16 + 10] = 1.0f;  s4d_l2i[c * 16 + 15] = 1.0f;
+            }
+        }
 
         for (int i = 0; i < network.getNbInputs(); ++i) {
             ITensor *it = network.getInput(i);
@@ -753,6 +834,23 @@ public:
                     id_m[k + 0] = 1.0f; id_m[k + 5] = 1.0f; id_m[k + 10] = 1.0f; id_m[k + 15] = 1.0f;
                 }
                 CHECK_CUDA(cudaMemcpy(dev_ptr, id_m.data(), bytes, cudaMemcpyHostToDevice));
+            } else if (name == "lidar2img") {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, s4d_l2i.data(),
+                                      std::min(bytes, s4d_l2i.size() * sizeof(float)),
+                                      cudaMemcpyHostToDevice));
+            } else if (name == "image_wh") {
+                std::vector<float> wh(vol, 0.0f);
+                for (size_t k = 0; k + 1 < vol; k += 2) {
+                    wh[k + 0] = static_cast<float>(cfg_.img_w);
+                    wh[k + 1] = static_cast<float>(cfg_.img_h);
+                }
+                CHECK_CUDA(cudaMemcpy(dev_ptr, wh.data(), bytes, cudaMemcpyHostToDevice));
+            } else if (name == "time_interval") {
+                float dt = 0.5f;
+                CHECK_CUDA(cudaMemcpy(dev_ptr, &dt, std::min(bytes, sizeof(float)), cudaMemcpyHostToDevice));
+            } else if (name == "track_id") {
+                std::vector<int32_t> tids(vol, -1);
+                CHECK_CUDA(cudaMemcpy(dev_ptr, tids.data(), bytes, cudaMemcpyHostToDevice));
             }
             dev_bufs_[name] = dev_ptr;
         }
@@ -945,6 +1043,9 @@ int main(int argc, char *argv[]) {
     } catch (const std::exception& e) {
         std::cerr << "[Export] Failed loading YAML '" << cfgFile << "': " << e.what() << std::endl;
         return 1;
+    }
+    if (std::getenv("TRT_VERBOSE")) {
+        gLogger.reportableSeverity = ILogger::Severity::kVERBOSE;
     }
     CHECK_CUDA(cudaSetDevice(device_id));
     printf("[Export] TensorRT %d.%d.%d | CUDA %d | GPU[%d] sm_%d\n",
@@ -1142,12 +1243,12 @@ int main(int argc, char *argv[]) {
                        calib_algo.c_str(), calib_cache.c_str());
                 if (keep_sensitive_fp16) {
                     config->setFlag(BuilderFlag::kPREFER_PRECISION_CONSTRAINTS);
-                    ProtectSensitiveLayersFP16(network.get());
+                    ProtectSensitiveLayersFP16(network.get(), is_sparse4d_net);
                 }
                 CalibDataset ds = LoadCalibDataset(prof_cfg, calib_data, calib_samples);
                 printf("[INT8-PTQ] Loaded %zu real 6-cam calibration frame(s)\n", ds.sample_img_files.size());
                 CalibLSSGeometry geom;
-                if (!ds.cam_param.cams_intrin.empty()) {
+                if (!is_sparse4d_net && !ds.cam_param.cams_intrin.empty()) {
                     geom = ComputeCalibGeometry(prof_cfg, ds.cam_param);
                     printf("[INT8-PTQ] Calibration LSS geometry: valid_feat=%zu, unique_bev=%zu\n",
                            geom.ranks_bev.size(), geom.interval_starts.size());

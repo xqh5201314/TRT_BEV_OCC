@@ -7,6 +7,7 @@ build/
 *.plan
 *.onnx
 *.calib
+*.timing
 checkpoints/
 engine/
 model/

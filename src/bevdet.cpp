@@ -1400,12 +1400,20 @@ Status BEVDet::PrepareSparse4DInputs(const camParams &param,
         P_aug(1, 2) = -static_cast<float>(crop_h);
 
         Eigen::Matrix4f T_l2e_f = T_l2e_d.cast<float>();
+        const bool use_frame_cams =
+            (static_cast<int>(param.cams_intrin.size()) == N_img &&
+             static_cast<int>(param.cams2ego_rot.size()) == N_img &&
+             static_cast<int>(param.cams2ego_trans.size()) == N_img);
         for (int c = 0; c < N_img; ++c) {
             Eigen::Matrix4f K4 = Eigen::Matrix4f::Identity();
-            K4.block<3, 3>(0, 0) = cams_intrin[c];
+            K4.block<3, 3>(0, 0) = use_frame_cams ? param.cams_intrin[c] : cams_intrin[c];
+            Eigen::Quaternion<float> c2e_q = use_frame_cams ? param.cams2ego_rot[c] : cams2ego_rot[c];
+            if (!ValidateAndNormalizeQuat(c2e_q, c2e_q)) c2e_q = cams2ego_rot[c];
+            const Eigen::Vector3f c2e_t = use_frame_cams ? param.cams2ego_trans[c].translation()
+                                                         : cams2ego_trans[c].translation();
             Eigen::Matrix4f T_c2e = Eigen::Matrix4f::Identity();
-            T_c2e.block<3, 3>(0, 0) = cams2ego_rot[c].matrix();
-            T_c2e.block<3, 1>(0, 3) = cams2ego_trans[c].translation();
+            T_c2e.block<3, 3>(0, 0) = c2e_q.matrix();
+            T_c2e.block<3, 1>(0, 3) = c2e_t;
             Eigen::Matrix4f L2I = P_aug * K4 * T_c2e.inverse() * T_l2e_f;
             float* dst = l2i_buf.data() + static_cast<size_t>(c) * 16;
             for (int r = 0; r < 4; ++r) {

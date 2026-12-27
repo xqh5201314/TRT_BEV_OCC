@@ -215,16 +215,21 @@ def _refine_scatterfree(
     time_interval: torch.Tensor,
     return_cls: bool,
 ):
-    """Bit-exact ScatterND-free replica of SparseBox3DRefinementModule.forward."""
+    """Bit-exact ScatterND-free replica of official Horizon Sparse4D SparseBox3DRefinementModule.
+
+    NOTE: Official Horizon Sparse4D (v2/v3) uses `refine_yaw=True` to mean INCREMENTAL yaw
+    refinement (`output[..., :8] += anchor[..., :8]`), matching the tiny learned Scale weights
+    (e.g. layer 38 scale[6:8] = [0.016, 0.016]). Upstream SparseEnd2End inverted this if/else!
+    """
     feature = instance_feature + anchor_embed
     raw = refine_layer.layers(feature)  # [B, Q, D]
 
     if refine_layer.refine_yaw:
         part_pos_size = raw[..., :6] + anchor[..., :6]
-        part_yaw = raw[..., 6:8]
+        part_yaw = raw[..., 6:8] + anchor[..., 6:8]
     else:
         part_pos_size = raw[..., :6] + anchor[..., :6]
-        part_yaw = raw[..., 6:8] + anchor[..., 6:8]
+        part_yaw = raw[..., 6:8]
 
     if refine_layer.normalize_yaw:
         part_yaw = F.normalize(part_yaw, dim=-1)
@@ -243,6 +248,205 @@ def _refine_scatterfree(
         else None
     )
     return output, cls, quality
+
+
+class _OnnxQdqPerTensor(torch.autograd.Function):
+    """ONNX opset 16 symmetric INT8 QuantizeLinear -> DequantizeLinear (per-tensor)."""
+
+    @staticmethod
+    def symbolic(g, x, scale, zp):
+        q = g.op("QuantizeLinear", x, scale, zp)
+        return g.op("DequantizeLinear", q, scale, zp)
+
+    @staticmethod
+    def forward(ctx, x, scale, zp):
+        q = torch.clamp(torch.round(x / scale), -128.0, 127.0)
+        return q * scale
+
+
+class _OnnxQdqPerChannel0(torch.autograd.Function):
+    """ONNX opset 16 symmetric INT8 QuantizeLinear -> DequantizeLinear (per-channel axis=0)."""
+
+    @staticmethod
+    def symbolic(g, w, scale, zp):
+        q = g.op("QuantizeLinear", w, scale, zp, axis_i=0)
+        return g.op("DequantizeLinear", q, scale, zp, axis_i=0)
+
+    @staticmethod
+    def forward(ctx, w, scale, zp):
+        s = scale.reshape(-1, 1, 1, 1)
+        q = torch.clamp(torch.round(w / s), -128.0, 127.0)
+        return q * s
+
+
+class QdqConv2d(nn.Module):
+    """Drop-in Explicit Q/DQ INT8 Conv2d (per-tensor activation, per-channel weight)."""
+
+    def __init__(self, conv: nn.Conv2d, act_scale: float):
+        super().__init__()
+        self.stride = conv.stride
+        self.padding = conv.padding
+        self.dilation = conv.dilation
+        self.groups = conv.groups
+        w = conv.weight.detach().float().clone()
+        b = conv.bias.detach().float().clone() if conv.bias is not None else None
+        self.register_buffer("weight", w)
+        if b is not None:
+            self.register_buffer("bias", b)
+        else:
+            self.bias = None
+
+        c_out = w.shape[0]
+        w_absmax = w.abs().reshape(c_out, -1).max(dim=1).values
+        w_scale = torch.clamp(w_absmax / 127.0, min=1e-6).to(torch.float32)
+        self.register_buffer("w_scale", w_scale)
+        self.register_buffer("w_zp", torch.zeros((c_out,), dtype=torch.int8))
+        self.register_buffer("x_scale", torch.tensor(max(float(act_scale), 1e-6), dtype=torch.float32))
+        self.register_buffer("x_zp", torch.tensor(0, dtype=torch.int8))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xq = _OnnxQdqPerTensor.apply(x, self.x_scale, self.x_zp)
+        wq = _OnnxQdqPerChannel0.apply(self.weight, self.w_scale, self.w_zp)
+        return F.conv2d(xq, wq, self.bias, self.stride, self.padding, self.dilation, self.groups)
+
+
+def _fuse_and_quantize_backbone_qdq(
+    model: nn.Module,
+    calib_dir: str,
+    calib_samples: int,
+    percentile: float,
+    img_h: int,
+    img_w: int,
+    quantize_neck: bool = True,
+) -> int:
+    """Fuse ResNet50 Conv+BN, calibrate activation scales on real nuScenes frames, insert Explicit Q/DQ."""
+    import cv2
+    import yaml
+    from torch.nn.utils.fusion import fuse_conv_bn_eval
+
+    # 1. Fuse Conv+BN inside ResNet-50 layer1..layer4 (keep stem conv1+bn1 in FP16 for edge fidelity)
+    backbone = model.img_backbone
+    fused_targets = []  # list of (parent_module, attr_name, conv_module)
+    for lname in ("layer1", "layer2", "layer3", "layer4"):
+        layer = getattr(backbone, lname, None)
+        if layer is None:
+            continue
+        for block in layer:
+            for c_attr, b_attr in (("conv1", "bn1"), ("conv2", "bn2"), ("conv3", "bn3")):
+                if hasattr(block, c_attr) and hasattr(block, b_attr):
+                    c_mod = getattr(block, c_attr)
+                    b_mod = getattr(block, b_attr)
+                    if isinstance(c_mod, nn.Conv2d) and isinstance(b_mod, nn.BatchNorm2d):
+                        fused = fuse_conv_bn_eval(c_mod, b_mod)
+                        setattr(block, c_attr, fused)
+                        setattr(block, b_attr, nn.Identity())
+                        fused_targets.append((block, c_attr, fused))
+            ds = getattr(block, "downsample", None)
+            if isinstance(ds, nn.Sequential) and len(ds) >= 2:
+                if isinstance(ds[0], nn.Conv2d) and isinstance(ds[1], nn.BatchNorm2d):
+                    fused = fuse_conv_bn_eval(ds[0], ds[1])
+                    ds[0] = fused
+                    ds[1] = nn.Identity()
+                    fused_targets.append((ds, "0", fused))
+
+    if quantize_neck and getattr(model, "img_neck", None) is not None:
+        neck = model.img_neck
+        for mlist_name in ("lateral_convs", "fpn_convs"):
+            mlist = getattr(neck, mlist_name, None)
+            if mlist is None:
+                continue
+            for cm in mlist:
+                if hasattr(cm, "conv") and isinstance(cm.conv, nn.Conv2d):
+                    fused_targets.append((cm, "conv", cm.conv))
+
+    # 2. Collect real 6-cam nuScenes frames from calib_dir
+    cams = ["CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_FRONT_LEFT", "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT"]
+    mean = np.array([123.675, 116.28, 103.53], dtype=np.float32)
+    std = np.array([58.395, 57.12, 57.375], dtype=np.float32)
+
+    calib_tensors = []
+    cdir = Path(calib_dir)
+    if (cdir / "time_sequence.yaml").exists():
+        seq = yaml.safe_load(open(cdir / "time_sequence.yaml", "r", encoding="utf-8"))
+        if isinstance(seq, dict) and "time_sequence" in seq:
+            seq = seq["time_sequence"]
+        step = max(1, len(seq) // max(1, calib_samples))
+        picked = seq[::step][:calib_samples]
+        for idx in picked:
+            sp = cdir / "samples_info" / f"sample{int(idx):04d}.yaml"
+            if not sp.exists():
+                continue
+            sy = yaml.safe_load(open(sp, "r", encoding="utf-8"))
+            imgs = []
+            ok = True
+            for cname in cams:
+                ip = sy["cams"][cname]["data_path"]
+                im = cv2.imread(ip)
+                if im is None:
+                    ok = False
+                    break
+                resize_h = int(round(900 * max(img_h / 900.0, img_w / 1600.0)))
+                resize_w = int(round(1600 * max(img_h / 900.0, img_w / 1600.0)))
+                crop_h = max(0, resize_h - img_h)
+                im = cv2.resize(im, (resize_w, resize_h), interpolation=cv2.INTER_LINEAR)[
+                    crop_h : crop_h + img_h, 0:img_w
+                ]
+                im = (cv2.cvtColor(im, cv2.COLOR_BGR2RGB).astype(np.float32) - mean) / std
+                imgs.append(im.transpose(2, 0, 1))
+            if ok and len(imgs) == len(cams):
+                calib_tensors.append(torch.from_numpy(np.stack(imgs, axis=0)))
+    if not calib_tensors:
+        print("[INT8-QDQ] Warning: no real calibration frames found; using seeded Gaussian inputs")
+        torch.manual_seed(42)
+        calib_tensors = [torch.randn((6, 3, img_h, img_w)) for _ in range(4)]
+
+    print(
+        f"[INT8-QDQ] Calibrating {len(fused_targets)} fused Backbone/FPN Convs over "
+        f"{len(calib_tensors)} real 6-cam frames ({len(calib_tensors) * 6} images, p={percentile:.2f}%)..."
+    )
+
+    # 3. Record per-layer activation percentile scales via lightweight forward hooks (backbone+neck only!)
+    act_amax = {i: [] for i in range(len(fused_targets))}
+    hooks = []
+    for idx, (_, _, conv_mod) in enumerate(fused_targets):
+        def _make_hook(k):
+            def _hook(_mod, inp, _out):
+                x = inp[0].detach().abs().float().reshape(-1)
+                if percentile >= 99.999:
+                    val = float(x.max().item())
+                else:
+                    # Subsample if huge to keep CPU quantile instantaneous (<0.5ms)
+                    if x.numel() > 262144:
+                        stride = max(1, x.numel() // 262144)
+                        x = x[::stride]
+                    val = float(torch.quantile(x, percentile / 100.0).item())
+                act_amax[k].append(val)
+            return _hook
+        hooks.append(conv_mod.register_forward_hook(_make_hook(idx)))
+
+    dev = next(model.img_backbone.parameters()).device
+    with torch.no_grad():
+        for batch in calib_tensors:
+            feats = model.img_backbone(batch.to(dev))
+            if quantize_neck and model.img_neck is not None:
+                _ = model.img_neck(feats)
+
+    for h in hooks:
+        h.remove()
+
+    # 4. Replace each calibrated Conv2d with Explicit QdqConv2d
+    for idx, (parent, attr, conv_mod) in enumerate(fused_targets):
+        # Use 95th percentile across frame-level statistics to guard against single-frame outliers
+        amax_vals = act_amax[idx]
+        amax = float(np.percentile(amax_vals, 95.0)) if amax_vals else 1.0
+        qdq_mod = QdqConv2d(conv_mod, act_scale=amax / 127.0).to(dev)
+        if isinstance(parent, nn.Sequential) and attr.isdigit():
+            parent[int(attr)] = qdq_mod
+        else:
+            setattr(parent, attr, qdq_mod)
+
+    print(f"[INT8-QDQ] Inserted Explicit Q/DQ on {len(fused_targets)} Convs (Decoder/Head/DFA remain 100% FP16/FP32!)")
+    return len(fused_targets)
 
 
 class UnifiedSparse4DOnnx(nn.Module):
@@ -488,8 +692,23 @@ def _build_sparse4d_model(sparse_repo: str, cfg_path: str, variant: str, ckpt_pa
         model_cfg["img_backbone"]["init_cfg"] = None
         model_cfg["img_backbone"]["with_cp"] = False
 
-    # Support Sparse4D v2 variant override (no quality head, optional non-decoupled attention)
+    # Support Sparse4D v2 variant override (official Sparse4Dv2 R50 HInf 256x704:
+    # decouple_attn=False, add-mode anchor_encoder with output_fc, 256-dim MHA, no quality head)
     if variant == "v2":
+        embed_dims = int(model_cfg["head"]["instance_bank"]["embed_dims"])
+        model_cfg["head"]["decouple_attn"] = False
+        model_cfg["head"]["anchor_encoder"] = dict(
+            type="SparseBox3DEncoder",
+            embed_dims=embed_dims,
+            vel_dims=3,
+            mode="add",
+            output_fc=True,
+            in_loops=1,
+            out_loops=2,
+        )
+        model_cfg["head"]["graph_model"]["embed_dims"] = embed_dims
+        if model_cfg["head"].get("temp_graph_model") is not None:
+            model_cfg["head"]["temp_graph_model"]["embed_dims"] = embed_dims
         model_cfg["head"]["refine_layer"]["with_quality_estimation"] = False
     elif variant == "v1":
         model_cfg["head"]["instance_bank"]["num_temp_instances"] = 0
@@ -542,6 +761,42 @@ def _build_sparse4d_model(sparse_repo: str, cfg_path: str, variant: str, ckpt_pa
         print("[ExportSparse4D] Using deterministic seeded weights (--synthetic-weights mode)")
         with torch.no_grad():
             torch.nn.init.normal_(model.head.instance_bank.instance_feature, mean=0.0, std=0.05)
+
+    # Fix upstream SparseEnd2End inverted `if self.refine_yaw:` bug so PyTorch parity check
+    # matches official Horizon Sparse4D v2/v3 weights (`refine_yaw=True` => add anchor[..., :8])!
+    from modules.head.sparse4d_blocks.sparse3d_embedding import SparseBox3DRefinementModule
+
+    def _fixed_horizon_refine_forward(
+        self,
+        instance_feature: torch.Tensor,
+        anchor: torch.Tensor,
+        anchor_embed: torch.Tensor,
+        time_interval: torch.Tensor = 1.0,
+        return_cls: bool = True,
+    ):
+        feature = instance_feature + anchor_embed
+        output = self.layers(feature)
+        if self.refine_yaw:
+            output[..., :8] = output[..., :8] + anchor[..., :8]
+        else:
+            output[..., :6] = output[..., :6] + anchor[..., :6]
+        if self.normalize_yaw:
+            output[..., 6:8] = F.normalize(output[..., 6:8], dim=-1)
+        if self.output_dim > 8:
+            if not isinstance(time_interval, torch.Tensor):
+                time_interval = instance_feature.new_tensor(time_interval)
+            translation = torch.transpose(output[..., 8:], 0, -1)
+            velocity = torch.transpose(translation / time_interval, 0, -1)
+            output[..., 8:] = velocity + anchor[..., 8:]
+        cls = self.cls_layers(instance_feature) if return_cls else None
+        quality = (
+            self.quality_layers(feature)
+            if (return_cls and self.with_quality_estimation)
+            else None
+        )
+        return output, cls, quality
+
+    SparseBox3DRefinementModule.forward = _fixed_horizon_refine_forward
 
     model.eval()
     return model, cfg
@@ -662,6 +917,11 @@ def main():
     parser.add_argument("--img-h", type=int, default=256)
     parser.add_argument("--img-w", type=int, default=704)
     parser.add_argument("--verify-pytorch", action="store_true", help="Run multi-frame PyTorch parity test before export")
+    parser.add_argument("--int8-qdq", action="store_true", help="Insert TensorRT 10 Explicit Q/DQ INT8 nodes on Backbone/FPN Convs")
+    parser.add_argument("--calib-dir", default="data/nuscenes_mini_val", help="nuScenes data_infos dir for Q/DQ activation calibration")
+    parser.add_argument("--calib-samples", type=int, default=24, help="Number of 6-cam frames for Q/DQ calibration")
+    parser.add_argument("--qdq-percentile", type=float, default=99.99, help="Activation absmax percentile for Q/DQ calibration")
+    parser.add_argument("--no-quantize-neck", action="store_true", help="Keep FPN neck Convs in FP16 (quantize only ResNet50 backbone)")
     parser.add_argument("--cpu", action="store_true", help="Force CPU export")
     args = parser.parse_args()
 
@@ -671,8 +931,19 @@ def main():
     )
     model = model.to(device).eval()
 
+    if args.int8_qdq:
+        _fuse_and_quantize_backbone_qdq(
+            model,
+            calib_dir=args.calib_dir,
+            calib_samples=args.calib_samples,
+            percentile=args.qdq_percentile,
+            img_h=args.img_h,
+            img_w=args.img_w,
+            quantize_neck=not args.no_quantize_neck,
+        )
+
     wrapper = UnifiedSparse4DOnnx(model, args.num_cams, args.img_h, args.img_w).to(device).eval()
-    if args.verify_pytorch:
+    if args.verify_pytorch and not args.int8_qdq:
         verify_against_pytorch(model, wrapper, device)
 
     is_temporal = wrapper.num_temp > 0

@@ -33,6 +33,6 @@ sparse4d:
     score_threshold: 0.0
     track_threshold: -1.0
     enable_tracking: true
-    legacy_yaw_projection: true
+    legacy_yaw_projection: false
     convert_lidar_to_ego: true
     max_det_radius: 0.0
