@@ -91,39 +91,42 @@ include(CMakePackageConfigHelpers)
 # Clean Pure-C++17 Public ABI: ZERO CUDA/TensorRT/yaml-cpp/JPEG leaked to SDK consumers!
 # ============================================================================
 set(TRT_BEV_OCC_PLUGIN_SRCS
-  src/bevpoolv2_plugin.cpp
-  src/bevpoolv2_plugin.cu
-  src/alignbev_plugin.cpp
-  src/alignbev_plugin.cu
-  src/gatherbev_plugin.cpp
-  src/gatherbev_plugin.cu
-  src/occhead_plugin.cpp
-  src/occhead_plugin.cu
-  src/stereo_cost_volume_plugin.cpp
-  src/stereo_cost_volume_plugin.cu
-  src/dfa_plugin.cpp
-  src/dfa_plugin.cu
-  src/dcnv2_plugin.cpp
-  src/dcnv2_plugin.cu
+  src/plugins/bevpoolv2_plugin.cpp
+  src/plugins/bevpoolv2_plugin.cu
+  src/plugins/alignbev_plugin.cpp
+  src/plugins/alignbev_plugin.cu
+  src/plugins/gatherbev_plugin.cpp
+  src/plugins/gatherbev_plugin.cu
+  src/plugins/occhead_plugin.cpp
+  src/plugins/occhead_plugin.cu
+  src/plugins/stereo_cost_volume_plugin.cpp
+  src/plugins/stereo_cost_volume_plugin.cu
+  src/plugins/dfa_plugin.cpp
+  src/plugins/dfa_plugin.cu
+  src/plugins/dcnv2_plugin.cpp
+  src/plugins/dcnv2_plugin.cu
 )
 
 set(TRT_BEV_OCC_FAST_MATH_CU_SRCS
   src/preprocess.cu
   src/postprocess.cu
   src/panoptic_postprocess.cu
-  src/bevpoolv2_plugin.cu
-  src/alignbev_plugin.cu
-  src/gatherbev_plugin.cu
-  src/occhead_plugin.cu
-  src/stereo_cost_volume_plugin.cu
+  src/plugins/bevpoolv2_plugin.cu
+  src/plugins/alignbev_plugin.cu
+  src/plugins/gatherbev_plugin.cu
+  src/plugins/occhead_plugin.cu
+  src/plugins/stereo_cost_volume_plugin.cu
 )
-# Keep IEEE-754 exact floating-point math in src/iou3d_nms.cu (no --use_fast_math)
+# Keep IEEE-754 exact floating-point math in src/iou3d_nms.cu, dfa_plugin.cu, and dcnv2_plugin.cu
 set_source_files_properties(${TRT_BEV_OCC_FAST_MATH_CU_SRCS} PROPERTIES
   COMPILE_OPTIONS "--use_fast_math"
 )
 
 set(TRT_BEV_OCC_CORE_SRCS
   src/bevdet.cpp
+  src/bevdet_temporal.cpp
+  src/bevdet_sparse4d.cpp
+  src/bevdet_benchmark.cpp
   src/sdk_runtime.cpp
   src/sparse4d_instance_bank.cpp
   src/preprocess.cu

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "alignbev_plugin.h"
+#include "plugins/alignbev_plugin.h"
 #include "common.h"
 
 #include <cuda_fp16.h>

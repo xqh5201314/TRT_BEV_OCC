@@ -1,4 +1,4 @@
-#include "stereo_cost_volume_plugin.h"
+#include "plugins/stereo_cost_volume_plugin.h"
 #include "common.h"
 #include <climits>
 #include <cmath>

@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "gatherbev_plugin.h"
+#include "plugins/gatherbev_plugin.h"
 #include "common.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime_api.h>

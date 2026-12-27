@@ -15,20 +15,20 @@
 #include <thread>
 #include <vector>
 
-#include "alignbev_plugin.h"
-#include "bevpoolv2_plugin.h"
+#include "plugins/alignbev_plugin.h"
+#include "plugins/bevpoolv2_plugin.h"
 #include "cuda_utils.h"
-#include "dcnv2_plugin.h"
-#include "dfa_plugin.h"
+#include "plugins/dcnv2_plugin.h"
+#include "plugins/dfa_plugin.h"
 #include "engine_manifest.h"
-#include "gatherbev_plugin.h"
-#include "occhead_plugin.h"
+#include "plugins/gatherbev_plugin.h"
+#include "plugins/occhead_plugin.h"
 #include "panoptic_postprocess.h"
 #include "postprocess.h"
 #include "preprocess.h"
 #include "sparse4d_instance_bank.h"
 #include "status.h"
-#include "stereo_cost_volume_plugin.h"
+#include "plugins/stereo_cost_volume_plugin.h"
 #include "trt_bev_occ_sdk.h"
 #include "visualizer.h"
 

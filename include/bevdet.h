@@ -2,6 +2,7 @@
 #define __BEVDET_H__
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -27,6 +28,99 @@
 
 #include "NvInfer.h"
 
+namespace trt_bev_occ::detail {
+
+inline size_t DimsVolume(const nvinfer1::Dims& d) {
+    if (d.nbDims <= 0) return 0;
+    size_t v = 1;
+    for (int i = 0; i < d.nbDims; ++i) {
+        if (d.d[i] <= 0) return 0;
+        v *= static_cast<size_t>(d.d[i]);
+    }
+    return v;
+}
+
+inline bool HasDynamicDim(const nvinfer1::Dims& d) {
+    for (int i = 0; i < d.nbDims; ++i) {
+        if (d.d[i] < 0) return true;
+    }
+    return false;
+}
+
+inline bool IsFiniteMatrix3f(const Eigen::Matrix3f& m) {
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            if (!std::isfinite(m(r, c))) return false;
+    return true;
+}
+
+inline bool IsFiniteVec3f(const Eigen::Vector3f& v) {
+    return std::isfinite(v.x()) && std::isfinite(v.y()) && std::isfinite(v.z());
+}
+
+inline bool ValidateAndNormalizeQuat(const Eigen::Quaternion<float>& q_in,
+                                     Eigen::Quaternion<float>& q_out) {
+    if (!std::isfinite(q_in.w()) || !std::isfinite(q_in.x()) ||
+        !std::isfinite(q_in.y()) || !std::isfinite(q_in.z())) {
+        return false;
+    }
+    float n = q_in.norm();
+    if (!(n > 1e-6f)) return false;
+    q_out = Eigen::Quaternion<float>(q_in.w() / n, q_in.x() / n, q_in.y() / n, q_in.z() / n);
+    return true;
+}
+
+}  // namespace trt_bev_occ::detail
+
+// Shared LSS ViewTransformer & CamParams builder (reused by both BEVDet runtime and tools/export_engine)
+struct LSSGeometryConfig {
+    int n_img = 6;
+    int input_h = 256;
+    int input_w = 704;
+    int feat_h = 16;
+    int feat_w = 44;
+    float depth_start = 1.0f;
+    float depth_end = 45.0f;
+    float depth_step = 0.5f;
+    int depth_num = 88;
+    bool use_sid = false;
+    float x_start = -40.0f;
+    float x_step = 0.4f;
+    float y_start = -40.0f;
+    float y_step = 0.4f;
+    float z_start = -1.0f;
+    float z_step = 6.4f;
+    int xgrid_num = 200;
+    int ygrid_num = 200;
+    int zgrid_num = 1;
+    Eigen::Matrix3f post_rot = Eigen::Matrix3f::Identity();
+    Eigen::Translation3f post_trans = Eigen::Translation3f(0.f, 0.f, 0.f);
+};
+
+struct LSSGeometryResult {
+    std::vector<int> ranks_bev;
+    std::vector<int> ranks_depth;
+    std::vector<int> ranks_feat;
+    std::vector<int> interval_starts;
+    std::vector<int> interval_lengths;
+};
+
+trt_bev_occ::Status ComputeLSSGeometry(
+    const LSSGeometryConfig& cfg,
+    const std::vector<Eigen::Matrix3f>& cams_intrin,
+    const std::vector<Eigen::Quaternion<float>>& cams2ego_rot,
+    const std::vector<Eigen::Translation3f>& cams2ego_trans,
+    LSSGeometryResult& out);
+
+void FillCamParamsMatrix(
+    int n_img, int cam_params_size,
+    const Eigen::Matrix3f& post_rot,
+    const Eigen::Translation3f& post_trans,
+    const std::vector<Eigen::Matrix3f>& cams_intrin,
+    const std::vector<Eigen::Quaternion<float>>& cams2ego_rot,
+    const std::vector<Eigen::Translation3f>& cams2ego_trans,
+    float* dst);
+
 class adjFrame {
 public:
     adjFrame() = default;
@@ -41,9 +135,6 @@ public:
             return;
         }
         init_status_ = adj_buffer_.Reserve(static_cast<size_t>(_n) * _buf_size, true);
-        last = 0;
-        buffer_num = 0;
-        init = false;
     }
 
     adjFrame(const adjFrame&) = delete;
@@ -60,9 +151,9 @@ public:
     }
 
     trt_bev_occ::Status saveFrameBuffer(const void* curr_buffer,
-                                        const std::string &curr_token,
-                                        const Eigen::Quaternion<float> &_ego2global_rot,
-                                        const Eigen::Translation3f &_ego2global_trans,
+                                        const std::string& curr_token,
+                                        const Eigen::Quaternion<float>& _ego2global_rot,
+                                        const Eigen::Translation3f& _ego2global_trans,
                                         cudaStream_t stream = nullptr) {
         if (!init_status_.ok()) return init_status_;
         if (!curr_buffer || !adj_buffer_.data()) {
@@ -96,14 +187,12 @@ public:
     }
 
     void getEgo2Global(int idx,
-                       Eigen::Quaternion<float> &adj_ego2global_rot,
-                       Eigen::Translation3f &adj_ego2global_trans) const {
+                       Eigen::Quaternion<float>& adj_ego2global_rot,
+                       Eigen::Translation3f& adj_ego2global_trans) const {
         idx = ((-idx + last) % n + n) % n;
         adj_ego2global_rot = ego2global_rot[idx];
         adj_ego2global_trans = ego2global_trans[idx];
     }
-
-    ~adjFrame() = default;
 
 private:
     trt_bev_occ::Status init_status_ = trt_bev_occ::Status::Ok();
@@ -112,7 +201,6 @@ private:
     int last = 0;
     int buffer_num = 0;
     bool init = false;
-
     std::vector<std::string> scenes_token;
     std::vector<Eigen::Quaternion<float>> ego2global_rot;
     std::vector<Eigen::Translation3f> ego2global_trans;
@@ -142,25 +230,74 @@ struct BEVDetRuntimeOptions {
     std::string debug_file_save_path = "c++_output/";
 };
 
+// Cohesive Sparse4D runtime staging & temporal queue state (v1 H=4/H=1 + v2/v3 InstanceBank)
+struct Sparse4DRuntimeState {
+    struct V1HistEntry {
+        trt_bev_occ::CudaDeviceBuffer feat_dev;
+        std::vector<float> lidar2img;
+        Eigen::Matrix4d lidar2global = Eigen::Matrix4d::Identity();
+        double timestamp_sec = 0.0;
+    };
+
+    trt_bev_occ::Sparse4DConfig cfg;
+    std::unique_ptr<trt_bev_occ::SparseInstanceBank> bank;
+
+    trt_bev_occ::CudaPinnedBuffer lidar2img_pinned[2];
+    trt_bev_occ::CudaPinnedBuffer image_wh_pinned[2];
+    trt_bev_occ::CudaPinnedBuffer time_interval_pinned[2];
+    trt_bev_occ::CudaPinnedBuffer mask_pinned[2];
+    trt_bev_occ::CudaPinnedBuffer temp_feat_pinned[2];
+    trt_bev_occ::CudaPinnedBuffer temp_anchor_pinned[2];
+    trt_bev_occ::CudaPinnedBuffer track_id_pinned[2];
+
+    trt_bev_occ::CudaPinnedBuffer pred_feat_pinned;
+    trt_bev_occ::CudaPinnedBuffer pred_anchor_pinned;
+    trt_bev_occ::CudaPinnedBuffer pred_cls_pinned;
+    trt_bev_occ::CudaPinnedBuffer pred_quality_pinned;
+    trt_bev_occ::CudaPinnedBuffer pred_track_id_pinned;
+
+    std::vector<float> fp32_feat_tmp;
+    std::vector<float> fp32_anchor_tmp;
+    std::vector<float> fp32_cls_tmp;
+    std::vector<float> fp32_quality_tmp;
+    camParams last_slot_param;
+
+    // Sparse4D v1 H=4 GPU Historical Feature Queue (pre-allocated ring pool, zero runtime cudaMalloc)
+    int v1_engine_queue_len = 0;
+    int v1_active_queue_cap = 0;
+    size_t v1_feat_bytes = 0;
+    std::deque<V1HistEntry> v1_queue;
+    std::vector<V1HistEntry> v1_pool;
+    std::vector<float> v1_cur_l2i;
+    Eigen::Matrix4d v1_cur_l2g = Eigen::Matrix4d::Identity();
+    double v1_cur_ts_sec = 0.0;
+    std::string v1_cur_scene;
+    std::string v1_last_scene;
+    double v1_last_ts_sec = 0.0;
+    bool v1_has_last_ts = false;
+    trt_bev_occ::CudaPinnedBuffer v1_hl2i_pinned[2];
+    trt_bev_occ::CudaPinnedBuffer v1_hT_pinned[2];
+    trt_bev_occ::CudaPinnedBuffer v1_hdt_pinned[2];
+    trt_bev_occ::CudaPinnedBuffer v1_hmask_pinned[2];
+};
+
 class BEVDet {
 public:
     BEVDet() = delete;
 
-    // Production constructor (used by PerceptionEngine SDK & modern callers)
-    BEVDet(const std::string &config_file, int n_img,
+    BEVDet(const std::string& config_file, int n_img,
            std::vector<Eigen::Matrix3f> _cams_intrin,
            std::vector<Eigen::Quaternion<float>> _cams2ego_rot,
            std::vector<Eigen::Translation3f> _cams2ego_trans,
-           const std::string &engine_file,
-           const BEVDetRuntimeOptions &opts);
+           const std::string& engine_file,
+           const BEVDetRuntimeOptions& opts);
 
-    // Backward-compatible constructor (used by demo_bevdet.cpp)
-    BEVDet(const std::string &config_file, int n_img,
+    BEVDet(const std::string& config_file, int n_img,
            std::vector<Eigen::Matrix3f> _cams_intrin,
            std::vector<Eigen::Quaternion<float>> _cams2ego_rot,
            std::vector<Eigen::Translation3f> _cams2ego_trans,
-           const std::string &engine_file,
-           YAML::Node &config,
+           const std::string& engine_file,
+           YAML::Node& config,
            int device_id = 0,
            bool verify_manifest = true);
 
@@ -170,24 +307,22 @@ public:
     const trt_bev_occ::Status& InitStatus() const noexcept { return init_status_; }
     bool IsReady() const noexcept { return init_status_.ok(); }
 
-    int DoInfer(const camsData &cam_data, std::vector<Box> &out_detections,
-                float &cost_time, int idx = -1);
+    int DoInfer(const camsData& cam_data, std::vector<Box>& out_detections,
+                float& cost_time, int idx = -1);
 
-    // Production zero-copy sensor ingress (atomic lock-protected host copy OR zero-copy GPU DeviceOutputView)
-    trt_bev_occ::Status DoInferSensor(const SensorBatchInput &sensor_batch,
-                                      const camParams &param,
-                                      const uint64_t *cam_timestamps_us,
-                                      trt_bev_occ::PerceptionOutput *host_out,
-                                      trt_bev_occ::DeviceOutputView *dev_out,
+    trt_bev_occ::Status DoInferSensor(const SensorBatchInput& sensor_batch,
+                                      const camParams& param,
+                                      const uint64_t* cam_timestamps_us,
+                                      trt_bev_occ::PerceptionOutput* host_out,
+                                      trt_bev_occ::DeviceOutputView* dev_out,
                                       cudaStream_t caller_stream = nullptr);
 
-    trt_bev_occ::Status UpdateCalibration(const std::vector<trt_bev_occ::CameraCalib> &calibs);
+    trt_bev_occ::Status UpdateCalibration(const std::vector<trt_bev_occ::CameraCalib>& calibs);
     void ResetTemporalState();
     trt_bev_occ::RuntimeHealthStats GetHealthStats() const;
 
-    void Benchmark(const camsData &cam_data, int warmup = 20, int iters = 100, bool dump_layers = true);
+    void Benchmark(const camsData& cam_data, int warmup = 20, int iters = 100, bool dump_layers = true);
 
-    // Double-buffered pipeline support (1f, 4D, Stereo, Det3D, OCC & Panoptic)
     size_t GetOccVoxelNum() const noexcept { return occ_voxel_num; }
     const uint8_t* GetOccLabelHost() const noexcept { return occ_label_u8_host_.as<uint8_t>(); }
     const int32_t* GetPanopticInstHost() const noexcept { return occ_inst_id_host_.as<int32_t>(); }
@@ -199,18 +334,23 @@ public:
     int GetInputW() const noexcept { return input_img_w; }
     int GetDeviceId() const noexcept { return device_id_; }
     bool IsPredDet3D() const noexcept { return pred_det3d; }
-    bool IsPredTracking() const noexcept { return use_sparse4d && sparse4d_cfg_.enable_tracking && sparse4d_cfg_.num_temp_instances > 0; }
+    bool IsPredTracking() const noexcept {
+        return use_sparse4d && s4d_.cfg.enable_tracking && s4d_.cfg.num_temp_instances > 0;
+    }
     bool IsSparse4D() const noexcept { return use_sparse4d; }
     bool IsPredOcc() const noexcept { return pred_occ; }
     bool IsPredPanoptic() const noexcept { return pred_panoptic; }
-    int GetLastPanopticInstances() const noexcept { return panoptic_post_ptr ? panoptic_post_ptr->GetLastInstanceCount() : 0; }
+    int GetLastPanopticInstances() const noexcept {
+        return panoptic_post_ptr ? panoptic_post_ptr->GetLastInstanceCount() : 0;
+    }
     cudaStream_t GetInferStream() const noexcept { return infer_stream; }
     int GetSafeCropTop() const;
 
-    trt_bev_occ::Status PrepareSlotGraph(int slot, const uchar* imgs_dev, uint8_t* occ_u8_host, int src_y_offset = 0);
+    trt_bev_occ::Status PrepareSlotGraph(int slot, const uchar* imgs_dev,
+                                         uint8_t* occ_u8_host, int src_y_offset = 0);
     trt_bev_occ::Status LaunchSlotAsync(int slot, cudaEvent_t done_event = nullptr,
                                         const TemporalPoseInfo* pose = nullptr);
-    trt_bev_occ::Status DecodeSlotDet3D(std::vector<Box> &out_detections);
+    trt_bev_occ::Status DecodeSlotDet3D(std::vector<Box>& out_detections);
     void InvalidateSlotGraphs();
     void SyncInferStream();
     void SaveOccLabel(const uint8_t* occ_u8_host);
@@ -218,63 +358,65 @@ public:
     ~BEVDet();
 
 protected:
-    void InitializeInternal(const std::string &config_file, int n_img,
-                            const std::string &engine_file);
-
-    trt_bev_occ::Status InitParams(const std::string &config_file);
-
-    trt_bev_occ::Status ComputeViewTransformer(
-        const std::vector<Eigen::Matrix3f> &in_intrin,
-        const std::vector<Eigen::Quaternion<float>> &in_rot,
-        const std::vector<Eigen::Translation3f> &in_trans,
-        std::vector<int> &ranks_bev_vec,
-        std::vector<int> &ranks_depth_vec,
-        std::vector<int> &ranks_feat_vec,
-        std::vector<int> &interval_starts_vec,
-        std::vector<int> &interval_lengths_vec,
-        int &out_valid_feat_num,
-        int &out_unique_bev_num) const;
-
-    trt_bev_occ::Status InitEngine(const std::string &engine_file);
-    trt_bev_occ::Status DeserializeTRTEngine(const std::string &engine_file);
+    void InitializeInternal(const std::string& config_file, int n_img, const std::string& engine_file);
+    trt_bev_occ::Status InitParams(const std::string& config_file);
+    trt_bev_occ::Status InitEngine(const std::string& engine_file);
+    trt_bev_occ::Status DeserializeTRTEngine(const std::string& engine_file);
     trt_bev_occ::Status MallocDeviceMemory();
     trt_bev_occ::Status BindAllTensorAddresses();
 
-    void InitCamParams(const std::vector<Eigen::Quaternion<float>> &curr_cams2ego_rot,
-                       const std::vector<Eigen::Translation3f> &curr_cams2ego_trans,
-                       const std::vector<Eigen::Matrix3f> &curr_cams_intrin);
-
-    trt_bev_occ::Status UpdateSceneCalibration(const camParams &param);
-
-    trt_bev_occ::Status GetAdjBEVFeature(const std::string &curr_scene_token,
-                                         const Eigen::Quaternion<float> &ego2global_rot,
-                                         const Eigen::Translation3f &ego2global_trans,
-                                         cudaStream_t stream,
-                                         int staging_slot);
-
-    trt_bev_occ::Status GetStereoInputs(const std::string &curr_scene_token,
-                                        const Eigen::Quaternion<float> &ego2global_rot,
-                                        const Eigen::Translation3f &ego2global_trans,
-                                        cudaStream_t stream,
-                                        int staging_slot);
-
-    trt_bev_occ::Status PrepareSparse4DInputs(const camParams &param,
-                                              const Eigen::Quaternion<float> &ego_rot_norm,
-                                              cudaStream_t stream,
-                                              int staging_slot,
-                                              bool &out_was_reset);
-
-    trt_bev_occ::Status DecodeSparse4DOutputs(const camParams &param,
-                                              cudaStream_t stream,
-                                              std::vector<Box> &out_boxes);
-
-    void ComputeCurr2AdjTransformHost(const Eigen::Quaternion<float> &curr_ego2global_rot,
-                                      const Eigen::Quaternion<float> &adj_ego2global_rot,
-                                      const Eigen::Translation3f &curr_ego2global_trans,
-                                      const Eigen::Translation3f &adj_ego2global_trans,
+    // Dense BEV LSS & Temporal helpers (src/bevdet_temporal.cpp)
+    LSSGeometryConfig BuildLSSConfig() const;
+    trt_bev_occ::Status ComputeViewTransformer(
+        const std::vector<Eigen::Matrix3f>& in_intrin,
+        const std::vector<Eigen::Quaternion<float>>& in_rot,
+        const std::vector<Eigen::Translation3f>& in_trans,
+        LSSGeometryResult& out) const;
+    void InitCamParams(const std::vector<Eigen::Quaternion<float>>& curr_cams2ego_rot,
+                       const std::vector<Eigen::Translation3f>& curr_cams2ego_trans,
+                       const std::vector<Eigen::Matrix3f>& curr_cams_intrin);
+    trt_bev_occ::Status UpdateSceneCalibration(const camParams& param);
+    trt_bev_occ::Status GetAdjBEVFeature(const std::string& curr_scene_token,
+                                         const Eigen::Quaternion<float>& ego2global_rot,
+                                         const Eigen::Translation3f& ego2global_trans,
+                                         cudaStream_t stream, int staging_slot);
+    trt_bev_occ::Status GetStereoInputs(const std::string& curr_scene_token,
+                                        const Eigen::Quaternion<float>& ego2global_rot,
+                                        const Eigen::Translation3f& ego2global_trans,
+                                        cudaStream_t stream, int staging_slot);
+    void ComputeCurr2AdjTransformHost(const Eigen::Quaternion<float>& curr_ego2global_rot,
+                                      const Eigen::Quaternion<float>& adj_ego2global_rot,
+                                      const Eigen::Translation3f& curr_ego2global_trans,
+                                      const Eigen::Translation3f& adj_ego2global_trans,
                                       float* transform_host) const;
 
-    trt_bev_occ::Status ExecuteTrtGraph(cudaStream_t stream, bool allow_graph, bool &out_graph_used);
+    // Sparse4D runtime bridge (src/bevdet_sparse4d.cpp)
+    trt_bev_occ::Status InitSparse4DState();
+    void ResetSparse4DStateLocked();
+    trt_bev_occ::Status PrepareSparse4DInputs(const camParams& param,
+                                              const Eigen::Quaternion<float>& ego_rot_norm,
+                                              cudaStream_t stream, int staging_slot,
+                                              bool& out_was_reset);
+    trt_bev_occ::Status DecodeSparse4DOutputs(const camParams& param,
+                                              cudaStream_t stream,
+                                              std::vector<Box>& out_boxes);
+
+    // Deduplicated inference stage helpers (src/bevdet.cpp)
+    trt_bev_occ::Status PrepareTemporalInputsLocked(const camParams& param,
+                                                    const Eigen::Quaternion<float>& ego_rot_norm,
+                                                    cudaStream_t stream, int staging_slot,
+                                                    bool& out_was_reset);
+    trt_bev_occ::Status SaveTemporalFeaturesLocked(const std::string& scene_token,
+                                                   const Eigen::Quaternion<float>& ego_rot_norm,
+                                                   const Eigen::Translation3f& ego_trans,
+                                                   cudaStream_t stream);
+    trt_bev_occ::Status RunOccAndPanopticLocked(cudaStream_t stream,
+                                                uint8_t* occ_host_dst,
+                                                bool copy_inst_host);
+    trt_bev_occ::Status RunDet3DDecodeLocked(const camParams& param,
+                                             cudaStream_t stream,
+                                             std::vector<Box>& out_boxes);
+    trt_bev_occ::Status ExecuteTrtGraph(cudaStream_t stream, bool allow_graph, bool& out_graph_used);
     void InvalidateGraphsLocked();
     void InvalidateSlotGraphsLocked();
 
@@ -308,17 +450,14 @@ private:
     float depth_end = 45.0f;
     float depth_step = 0.5f;
     int depth_num = 88;
-
     float x_start = -40.0f;
     float x_end = 40.0f;
     float x_step = 0.4f;
     int xgrid_num = 200;
-
     float y_start = -40.0f;
     float y_end = 40.0f;
     float y_step = 0.4f;
     int ygrid_num = 200;
-
     float z_start = -1.0f;
     float z_end = 5.4f;
     float z_step = 6.4f;
@@ -339,49 +478,7 @@ private:
     int adj_num = 0;
     int occ_z = 16;
 
-    trt_bev_occ::Sparse4DConfig sparse4d_cfg_;
-    std::unique_ptr<trt_bev_occ::SparseInstanceBank> sparse4d_bank_;
-    trt_bev_occ::CudaPinnedBuffer s4d_lidar2img_pinned_[2];
-    trt_bev_occ::CudaPinnedBuffer s4d_image_wh_pinned_[2];
-    trt_bev_occ::CudaPinnedBuffer s4d_time_interval_pinned_[2];
-    trt_bev_occ::CudaPinnedBuffer s4d_mask_pinned_[2];
-    trt_bev_occ::CudaPinnedBuffer s4d_temp_feat_pinned_[2];
-    trt_bev_occ::CudaPinnedBuffer s4d_temp_anchor_pinned_[2];
-    trt_bev_occ::CudaPinnedBuffer s4d_track_id_pinned_[2];
-    trt_bev_occ::CudaPinnedBuffer s4d_pred_feat_pinned_;
-    trt_bev_occ::CudaPinnedBuffer s4d_pred_anchor_pinned_;
-    trt_bev_occ::CudaPinnedBuffer s4d_pred_cls_pinned_;
-    trt_bev_occ::CudaPinnedBuffer s4d_pred_quality_pinned_;
-    trt_bev_occ::CudaPinnedBuffer s4d_pred_track_id_pinned_;
-    std::vector<float> s4d_fp32_feat_tmp_;
-    std::vector<float> s4d_fp32_anchor_tmp_;
-    std::vector<float> s4d_fp32_cls_tmp_;
-    std::vector<float> s4d_fp32_quality_tmp_;
-    camParams s4d_last_slot_param_;
-
-    // Sparse4D v1 H=4 GPU Historical Feature Queue (zero per-frame cudaMalloc, 100% CUDA-Graph safe)
-    struct Sparse4DV1HistEntry {
-        trt_bev_occ::CudaDeviceBuffer feat_dev;
-        std::vector<float> lidar2img;
-        Eigen::Matrix4d lidar2global = Eigen::Matrix4d::Identity();
-        double timestamp_sec = 0.0;
-    };
-    int s4d_v1_engine_queue_len_ = 0;   // engine hist_feats.d[0] (3 for H=4, 0 for H=1/v2/v3)
-    int s4d_v1_active_queue_cap_ = 0;   // effective cap (can be set to 0 via YAML max_queue_length=0 for H=1!)
-    size_t s4d_v1_feat_bytes_ = 0;      // bytes of curr_mc_ms_feat (65.28 MB in FP16 for 640x1600)
-    std::deque<Sparse4DV1HistEntry> s4d_v1_queue_;  // front() = most recent (t-1), back() = oldest
-    std::vector<Sparse4DV1HistEntry> s4d_v1_pool_;  // pre-allocated GPU buffer pool (zero runtime alloc)
-    std::vector<float> s4d_v1_cur_l2i_;
-    Eigen::Matrix4d s4d_v1_cur_l2g_ = Eigen::Matrix4d::Identity();
-    double s4d_v1_cur_ts_sec_ = 0.0;
-    std::string s4d_v1_cur_scene_;
-    std::string s4d_v1_last_scene_;
-    double s4d_v1_last_ts_sec_ = 0.0;
-    bool s4d_v1_has_last_ts_ = false;
-    trt_bev_occ::CudaPinnedBuffer s4d_v1_hl2i_pinned_[2];
-    trt_bev_occ::CudaPinnedBuffer s4d_v1_hT_pinned_[2];
-    trt_bev_occ::CudaPinnedBuffer s4d_v1_hdt_pinned_[2];
-    trt_bev_occ::CudaPinnedBuffer s4d_v1_hmask_pinned_[2];
+    Sparse4DRuntimeState s4d_;
 
     std::vector<int> panoptic_thing_classes;
     float panoptic_center_thresh = 0.1f;
@@ -408,13 +505,11 @@ private:
     Eigen::Matrix3f post_rot = Eigen::Matrix3f::Identity();
     Eigen::Translation3f post_trans = Eigen::Translation3f(0.f, 0.f, 0.f);
 
-    // TRT 10 Tensor-Name Buffer Registry (RAII managed)
     std::vector<std::string> tensor_names_;
     std::vector<trt_bev_occ::CudaDeviceBuffer> trt_buffers_;
     std::vector<void*> post_buffer_vec_;
     std::map<std::string, int> buffer_map;
 
-    // Double-buffered pinned host staging buffers (zero DMA race between pipeline / async slots!)
     trt_bev_occ::CudaPinnedBuffer cam_params_pinned_;
     trt_bev_occ::CudaPinnedBuffer transforms_pinned_[2];
     trt_bev_occ::CudaPinnedBuffer flag_pinned_[2];
@@ -455,13 +550,11 @@ private:
     trt_bev_occ::CudaDeviceBuffer occ_inst_id_dev_;
     trt_bev_occ::CudaPinnedBuffer occ_inst_id_host_;
 
-    // TRT Core Execution CUDA Graph (shared across Infer / InferDevice / DoInfer / Panoptic)
     cudaGraph_t infer_graph = nullptr;
     cudaGraphExec_t infer_graph_exec = nullptr;
     bool graph_captured = false;
     bool graph_capture_failed_ = false;
 
-    // Double-Buffer Pipeline Full Slot CUDA Graphs
     cudaGraph_t slot_graph[2] = {nullptr, nullptr};
     cudaGraphExec_t slot_graph_exec[2] = {nullptr, nullptr};
     bool slot_graph_ready[2] = {false, false};
@@ -469,7 +562,6 @@ private:
     uint8_t* slot_occ_host[2] = {nullptr, nullptr};
     int slot_src_y_offset[2] = {0, 0};
 
-    // Runtime health telemetry & temporal safety state
     uint64_t frames_completed_ = 0;
     uint64_t frames_failed_ = 0;
     uint64_t temporal_resets_ = 0;

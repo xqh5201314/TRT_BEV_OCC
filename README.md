@@ -14,8 +14,8 @@
      - 100% 精确加载官方 `sparse4dv1_r101_H4_release.pth` 全部 **1,024 / 1,024** 权重（ResNet-101 Caffe BGR + 26 层 `DCNv2` + FPN `start_level=1` + `DepthReweightModule` + `LinearFusionModule`）。
      - 零拷贝复用 `DeformableAttentionAggrPlugin`（将 `(Q=900, Pts=13)` 展平为 `11700×1`，彻底省去 287 MB `grid_sample` 中间张量）；`H=4` 在 C++ 运行时维护预分配 **3 槽 FP16 GPU 环形特征队列（`3 × 62.3 MB`，运行期零 `cudaMalloc`）**，通过 `hist_valid_mask` 在单一静态引擎内对 `queue_len = 0, 1, 2, 3` 实现与官方 PyTorch 比特级一致（`0.00e+00`），实测 81 帧 `mini_val` 上 `H=4` 相比 `H=1` 提升 **`+6.74 mAP / +8.12 NDS`** 并将速度误差 `mAVE` 降低 **41.7%**（`0.7517 -> 0.4380 m/s`）。
 2. **原生 FP32 / FP16 `ModulatedDeformConv2dPlugin` (DCNv2) 与无原子冲突 `DeformableAttentionAggrPlugin`**
-   - **`ModulatedDeformConv2dPlugin`**（[include/dcnv2_plugin.h](include/dcnv2_plugin.h) / [src/dcnv2_plugin.cpp](src/dcnv2_plugin.cpp) / [src/dcnv2_plugin.cu](src/dcnv2_plugin.cu)）：采用 **Batched 通道分块 `im2col`（`C_TILE=32`，消除 32× 冗余偏移/掩码读取与双线性坐标计算，100% 合并写）+ `cublasGemmStridedBatchedEx`（`strideB=0` 权重 L2 驻留，TensorCore FP32 累加）**，共享 TensorRT Workspace（上限 128 MB，零私有 `cudaMalloc`）、支持可选偏置、IEEE-754 `NaN`/越界安全保护且兼容 CUDA Graph；单层 R101 `layer3` DCNv2 耗时由 `3.71 ms` 压降至 **`2.20 ms`**（41% 提速）。
-   - **`DeformableAttentionAggrPlugin`**（[include/dfa_plugin.h](include/dfa_plugin.h) / [src/dfa_plugin.cpp](src/dfa_plugin.cpp) / [src/dfa_plugin.cu](src/dfa_plugin.cu)）：保持精确 ONNX 插件名与版本 `"DeformableAttentionAggrPlugin" v1`（100% 兼容 `SparseEnd2End`），改用 **Warp 合并访存 + 零 `atomicAdd` 线程映射**，无需 `cudaMemsetAsync` 且彻底消除原子冲突与非确定性；越界 `(pts, cam)` 在整个 Warp 内统一提前退出，原生支持 FP32/FP16 双精度内核且 100% 兼容 CUDA Graph。
+   - **`ModulatedDeformConv2dPlugin`**（[include/plugins/dcnv2_plugin.h](include/plugins/dcnv2_plugin.h) / [src/plugins/dcnv2_plugin.cpp](src/plugins/dcnv2_plugin.cpp) / [src/plugins/dcnv2_plugin.cu](src/plugins/dcnv2_plugin.cu)）：采用 **Batched 通道分块 `im2col`（`C_TILE=32`，消除 32× 冗余偏移/掩码读取与双线性坐标计算，100% 合并写）+ `cublasGemmStridedBatchedEx`（`strideB=0` 权重 L2 驻留，TensorCore FP32 累加）**，共享 TensorRT Workspace（上限 128 MB，零私有 `cudaMalloc`）、支持可选偏置、IEEE-754 `NaN`/越界安全保护且兼容 CUDA Graph；单层 R101 `layer3` DCNv2 耗时由 `3.71 ms` 压降至 **`2.20 ms`**（41% 提速）。
+   - **`DeformableAttentionAggrPlugin`**（[include/plugins/dfa_plugin.h](include/plugins/dfa_plugin.h) / [src/plugins/dfa_plugin.cpp](src/plugins/dfa_plugin.cpp) / [src/plugins/dfa_plugin.cu](src/plugins/dfa_plugin.cu)）：保持精确 ONNX 插件名与版本 `"DeformableAttentionAggrPlugin" v1`（100% 兼容 `SparseEnd2End`），改用 **Warp 合并访存 + 零 `atomicAdd` 线程映射**，无需 `cudaMemsetAsync` 且彻底消除原子冲突与非确定性；越界 `(pts, cam)` 在整个 Warp 内统一提前退出，原生支持 FP32/FP16 双精度内核且 100% 兼容 CUDA Graph。
 3. **纯 C++17 `SparseInstanceBank` 时序记忆库与 3D MOT 跟踪解码器（[include/sparse4d_instance_bank.h](include/sparse4d_instance_bank.h) / [src/sparse4d_instance_bank.cpp](src/sparse4d_instance_bank.cpp)）**
    - 双精度 `T_temp2cur = global2lidar_cur @ lidar2global_prev` 自车运动补偿、恒速目标外推、置信度衰减融合（`max(prev * 0.6, cur)`）、Top-600 缓存、跨帧持久化 `track_id` 分配与场景切换/超时自动重置。
    - 自动适配 v3（`cls * sigmoid(quality_cns)`）与 v2（纯分类分数），并将 Sparse4D LiDAR 系 3D 框无缝统一转换到框架标准 Ego 坐标系（含 `Detection3D::track_id`），在 `PerceptionEngine` SDK（`HasTracking()`）、纯 C++ `Visualizer`（`#ID` 彩色标注 + `TID` 列表）和官方 `TrackingEval`（[tools/eval_nuscenes_official.py](tools/eval_nuscenes_official.py) `--track`）中全链路贯通。
@@ -35,8 +35,8 @@
    - 新增实车安全护栏：时间戳回退 / 超时断层自动重置 4D/Stereo 历史（`max_temporal_gap_us`）、多相机时间戳偏斜检测（`max_cam_skew_us`）、最小有效相机数门槛（`min_valid_cams`）、四元数有限性与归一化校验、以及标定变更前的 TRT Optimization Profile 越界检查。
    - 移除库内所有 `exit()` 强退，并清理 ~1,150 LOC 废弃插件与调试死代码（`preprocess_plugin` / `bevpool_plugin` / `debug.cpp`）。
 3. **CUDA 算子与插件生产级加固（全 5 个活跃插件 + 预处理 + CUB 零分配后处理）**
-   - **`StereoCostVolumePlugin`**（[src/stereo_cost_volume_plugin.cpp](src/stereo_cost_volume_plugin.cpp) / [src/stereo_cost_volume_plugin.cu](src/stereo_cost_volume_plugin.cu)）：移除私有常驻 `cudaMalloc` 缓冲，改用 TensorRT `getWorkspaceSize()` 共享显存（**M3 节省 ~276 MB 常驻显存**，同时消除多上下文竞态并兼容 CUDA Graph）。
-   - **`TRTFusedOccHead`**（[src/occhead_plugin.cu](src/occhead_plugin.cu)）：添加 `#if __CUDA_ARCH__ >= 800` 架构保护、按设备 `attr_inited[16]` 初始化与 `B > 1` 批循环支持。
+   - **`StereoCostVolumePlugin`**（[src/plugins/stereo_cost_volume_plugin.cpp](src/plugins/stereo_cost_volume_plugin.cpp) / [src/plugins/stereo_cost_volume_plugin.cu](src/plugins/stereo_cost_volume_plugin.cu)）：移除私有常驻 `cudaMalloc` 缓冲，改用 TensorRT `getWorkspaceSize()` 共享显存（**M3 节省 ~276 MB 常驻显存**，同时消除多上下文竞态并兼容 CUDA Graph）。
+   - **`TRTFusedOccHead`**（[src/plugins/occhead_plugin.cu](src/plugins/occhead_plugin.cu)）：添加 `#if __CUDA_ARCH__ >= 800` 架构保护、按设备 `attr_inited[16]` 初始化与 `B > 1` 批循环支持。
    - **`PreprocessGPU`**（[src/preprocess.cu](src/preprocess.cu)）：清理冗余中间显存（节省 13–52 MB VRAM）；`NaN`/`Inf` 去畸变 LUT 坐标安全清零防越界；奇数宽高 `NV12`/`UYVY` 色度边界钳制；`kNearest` 边界钳制与 `src_y_offset` 校验。
    - **`PostprocessGPU` + `Iou3dNmsCuda`**（[src/postprocess.cu](src/postprocess.cu) / [src/iou3d_nms.cu](src/iou3d_nms.cu)）：以预分配 **`cub::DeviceRadixSort`** 替代 `thrust::sort_by_key`（**每帧零 `cudaMalloc`/`cudaFree`**，Det3D 后处理降至 **`0.60–0.78 ms`**）；NMS 关闭 `--use_fast_math` 并修复共线重合框 `0/0 NaN` 穿透问题；同步事件全部采用 **`cudaEventBlockingSync`**（`xprobe` 实测 `FlashOCC-M2` 流水线主线程 CPU 占用由 `85.8%` 降至 `62.4%`，`libcuda` 自旋占比由 `23.6%` 降至 `5%`）。
    - **`PanopticPostprocessGPU`**（[src/panoptic_postprocess.cu](src/panoptic_postprocess.cu)）：GPU 确定性 Top-K 排序 + Pinned 异步计数回传，**100% 兼容 CUDA Graph 且跨次运行实例 ID 完全确定**。
@@ -268,6 +268,38 @@ auto health = engine->GetHealthStats();
 | **Panoptic-FlashOCC** | [cfgs/panoptic_flashocc_r50_tiny.yaml](cfgs/panoptic_flashocc_r50_tiny.yaml) | 语义占据 + 确定性 CUDA-Graph 兼容 `PanopticPostprocessGPU` |
 
 模型导出与转换工具保留在 [`tools/`](tools/)（[export_sparse4d_onnx.py](tools/export_sparse4d_onnx.py)、[sparse4d_v1_model.py](tools/sparse4d_v1_model.py)、[export_ckpt_standalone.py](tools/export_ckpt_standalone.py)、[export_flashocc_onnx.py](tools/export_flashocc_onnx.py)、[fuse_occhead_onnx.py](tools/fuse_occhead_onnx.py)、[export_qdq_modelopt.py](tools/export_qdq_modelopt.py)）；**运行时推理与可视化均 100% 纯 C++17，无需 Python 环境**。
+
+---
+
+## 项目目录结构（Modular Architecture）
+
+```text
+├── include/
+│   ├── trt_bev_occ_sdk.h           # 公开纯 C++17 SDK 接口（零 CUDA/TRT/YAML 依赖）
+│   ├── status.h                    # 公开 Status / StatusOr 错误码
+│   ├── visualizer.h                # 公开零 Python 纯 C++17 可视化渲染接口
+│   ├── bevdet.h                    # 核心运行时、共享 LSS 几何与 Sparse4DRuntimeState
+│   ├── sparse4d_instance_bank.h    # Sparse4D v2/v3 时序实例库与 3D MOT 跟踪
+│   ├── pipeline.h / preprocess.h / postprocess.h / panoptic_postprocess.h
+│   └── plugins/
+│       ├── plugin_base.h           # TrtDynamicPluginBase / TrtPluginCreatorBase 公共基类
+│       └── {alignbev,bevpoolv2,dcnv2,dfa,gatherbev,occhead,stereo_cost_volume}_plugin.h
+├── src/
+│   ├── bevdet.cpp                  # 核心引擎生命周期、推理管线与 CUDA Graph 调度
+│   ├── bevdet_temporal.cpp         # 共享 LSS 视图变换、在线标定与 Dense 4D/Stereo 时序
+│   ├── bevdet_sparse4d.cpp         # Sparse4D v1(H=4/H=1) 环形特征队列与 v2/v3 桥接
+│   ├── bevdet_benchmark.cpp        # 逐层 Profiler 与稳态 GPU 基准测试
+│   ├── sdk_runtime.cpp             # PerceptionEngine 纯 C++17 门面实现
+│   ├── sparse4d_instance_bank.cpp  # 运动补偿、Top-K 缓存与跨帧 track_id 解码
+│   ├── preprocess.cu / postprocess.cu / iou3d_nms.cu / panoptic_postprocess.cu
+│   ├── pipeline.cpp / data.cpp / cpu_jpegdecoder.cpp / nvjpegdecoder.cpp / visualizer.cpp
+│   └── plugins/                    # 7 个活跃 TRT 10.9 自定义插件 (.cpp + .cu)
+├── cfgs/                           # 纯模型算法/几何规格 YAML（供 SDK 与 export 使用）
+├── launch/                         # bevdemo CLI 启动配置 YAML
+├── tools/                          # ONNX 导出、TensorRT 引擎构建 (export_engine.cpp) 与官方评测脚本
+├── tests/test_framework.cpp        # 16 项 CTest 单元、插件对齐与实机 SDK 并发测试
+└── demo_bevdet.cpp                 # CLI 入口（推理 / --bench / --eval-dataset / --vis）
+```
 
 ---
 

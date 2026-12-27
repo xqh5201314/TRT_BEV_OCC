@@ -19,24 +19,15 @@
 #include <unistd.h>
 #include <vector>
 
-#include "common.h"
-#include "cuda_utils.h"
-#include "status.h"
-#include "engine_manifest.h"
+#include "bevdet.h"
 #include "cpu_jpegdecoder.h"
-#include "data.h"
-#include "preprocess.h"
-#include "alignbev_plugin.h"
-#include "bevpoolv2_plugin.h"
-#include "dfa_plugin.h"
-#include "gatherbev_plugin.h"
-#include "occhead_plugin.h"
-#include "stereo_cost_volume_plugin.h"
 
 using namespace nvinfer1;
 using trt_bev_occ::TrtUniquePtr;
 using trt_bev_occ::EngineManifest;
 using trt_bev_occ::TensorSpecMeta;
+using trt_bev_occ::detail::DimsVolume;
+using trt_bev_occ::detail::HasDynamicDim;
 
 static Logger gLogger(ILogger::Severity::kERROR);
 
@@ -212,22 +203,6 @@ static ExportProfileCfg LoadExportProfile(const std::string &yaml_path,
     return c;
 }
 
-static bool hasDynamicDim(const Dims &d) {
-    for (int i = 0; i < d.nbDims; ++i) {
-        if (d.d[i] < 0) return true;
-    }
-    return false;
-}
-
-static size_t dimsVolume(const Dims &d) {
-    size_t v = 1;
-    for (int i = 0; i < d.nbDims; ++i) {
-        int64_t dim = static_cast<int64_t>(d.d[i]);
-        v *= static_cast<size_t>(dim > 0 ? dim : 1);
-    }
-    return v;
-}
-
 static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
                                 Dims &d_min, Dims &d_opt, Dims &d_max) {
     std::string name(it->getName());
@@ -252,7 +227,7 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
         d_opt = Dims{1, {cfg.intervals_opt}};
         d_max = Dims{1, {cfg.intervals_max}};
     } else if (name == "adj_feats") {
-        if (hasDynamicDim(orig)) {
+        if (HasDynamicDim(orig)) {
             int adj = std::max(1, cfg.adj_num);
             int temporal_c = cfg.bevpool_channels * std::max(1, cfg.bev_z);
             Dims d{};
@@ -265,7 +240,7 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
             d_min = d_opt = d_max = d;
         }
     } else if (name == "transforms") {
-        if (hasDynamicDim(orig)) {
+        if (HasDynamicDim(orig)) {
             int adj = std::max(1, cfg.adj_num);
             Dims d{};
             d.nbDims = orig.nbDims;
@@ -280,7 +255,7 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
             d_min = d_opt = d_max = d;
         }
     } else if (name == "flag") {
-        if (hasDynamicDim(orig)) {
+        if (HasDynamicDim(orig)) {
             Dims d = orig;
             for (int i = 0; i < d.nbDims; ++i) {
                 if (d.d[i] < 0) d.d[i] = 1;
@@ -288,7 +263,7 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
             d_min = d_opt = d_max = d;
         }
     } else if (name == "cam_params" || name == "mlp_input") {
-        if (hasDynamicDim(orig)) {
+        if (HasDynamicDim(orig)) {
             Dims d = orig;
             if (d.nbDims == 3) {
                 if (d.d[0] < 0) d.d[0] = 1;
@@ -301,7 +276,7 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
             d_min = d_opt = d_max = d;
         }
     } else if (name == "prev_stereo_feat" || name == "adj_stereo_feat" || name == "stereo_feat") {
-        if (hasDynamicDim(orig)) {
+        if (HasDynamicDim(orig)) {
             Dims d = orig;
             int sh = std::max(1, cfg.img_h / cfg.stereo_downsample);
             int sw = std::max(1, cfg.img_w / cfg.stereo_downsample);
@@ -314,7 +289,7 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
             d_min = d_opt = d_max = d;
         }
     } else if (name == "curr2adjsensor" || name == "stereo_trans") {
-        if (hasDynamicDim(orig)) {
+        if (HasDynamicDim(orig)) {
             Dims d = orig;
             if (d.nbDims == 4) {
                 if (d.d[0] < 0) d.d[0] = 1;
@@ -324,7 +299,7 @@ static void ResolveInputProfile(ITensor *it, const ExportProfileCfg &cfg,
             }
             d_min = d_opt = d_max = d;
         }
-    } else if (hasDynamicDim(orig)) {
+    } else if (HasDynamicDim(orig)) {
         Dims d = orig;
         for (int i = 0; i < d.nbDims; ++i) {
             if (d.d[i] < 0) d.d[i] = 1;
@@ -503,131 +478,35 @@ static void ProtectSensitiveLayersFP16(INetworkDefinition *network, bool is_spar
 }
 
 struct CalibLSSGeometry {
-    std::vector<int> ranks_depth;
-    std::vector<int> ranks_feat;
-    std::vector<int> ranks_bev;
-    std::vector<int> interval_starts;
-    std::vector<int> interval_lengths;
+    LSSGeometryResult lss;
     std::vector<float> cam_params;
 };
 
 static CalibLSSGeometry ComputeCalibGeometry(const ExportProfileCfg &cfg, const camParams &cp) {
     CalibLSSGeometry g;
-    float resize_radio = std::max(static_cast<float>(cfg.img_h) / cfg.src_h,
-                                  static_cast<float>(cfg.img_w) / cfg.src_w) + cfg.resize_test;
-    Eigen::Matrix3f post_rot;
-    post_rot << resize_radio, 0, 0,
-                0, resize_radio, 0,
-                0, 0, 1;
-    Eigen::Translation3f post_trans(-static_cast<float>(cfg.crop_w), -static_cast<float>(cfg.crop_h), 0.0f);
+    const float resize_radio = std::max(static_cast<float>(cfg.img_h) / cfg.src_h,
+                                        static_cast<float>(cfg.img_w) / cfg.src_w) + cfg.resize_test;
+    LSSGeometryConfig lss_cfg;
+    lss_cfg.n_img = cfg.ncams;
+    lss_cfg.input_h = cfg.img_h;
+    lss_cfg.input_w = cfg.img_w;
+    lss_cfg.feat_h = cfg.img_h / cfg.down_sample;
+    lss_cfg.feat_w = cfg.img_w / cfg.down_sample;
+    lss_cfg.depth_start = cfg.depth_start;
+    lss_cfg.depth_end = cfg.depth_end;
+    lss_cfg.depth_step = cfg.depth_step;
+    lss_cfg.depth_num = cfg.depth_num;
+    lss_cfg.use_sid = cfg.use_sid;
+    lss_cfg.x_start = cfg.x_start; lss_cfg.x_step = cfg.x_step; lss_cfg.xgrid_num = cfg.bev_w;
+    lss_cfg.y_start = cfg.y_start; lss_cfg.y_step = cfg.y_step; lss_cfg.ygrid_num = cfg.bev_h;
+    lss_cfg.z_start = cfg.z_start; lss_cfg.z_step = cfg.z_step; lss_cfg.zgrid_num = cfg.bev_z;
+    lss_cfg.post_rot << resize_radio, 0, 0, 0, resize_radio, 0, 0, 0, 1;
+    lss_cfg.post_trans = Eigen::Translation3f(-static_cast<float>(cfg.crop_w), -static_cast<float>(cfg.crop_h), 0.0f);
 
-    const int feat_h = cfg.img_h / cfg.down_sample;
-    const int feat_w = cfg.img_w / cfg.down_sample;
-    const int num_points = cfg.ncams * cfg.depth_num * feat_h * feat_w;
-
-    std::vector<Eigen::Vector3f> frustum(num_points);
-    for (int i = 0; i < cfg.ncams; ++i) {
-        Eigen::Matrix3f inv_intrin = cp.cams_intrin[i].inverse();
-        Eigen::Matrix3f inv_post = post_rot.inverse();
-        for (int d_ = 0; d_ < cfg.depth_num; ++d_) {
-            float depth_val = cfg.use_sid
-                ? std::exp(std::log(cfg.depth_start) +
-                           static_cast<float>(d_) / static_cast<float>(cfg.depth_num - 1) *
-                           std::log((cfg.depth_end - 1.0f) / cfg.depth_start))
-                : (static_cast<float>(d_) * cfg.depth_step + cfg.depth_start);
-            for (int h_ = 0; h_ < feat_h; ++h_) {
-                float py = static_cast<float>(h_) * (cfg.img_h - 1) / (feat_h - 1);
-                for (int w_ = 0; w_ < feat_w; ++w_) {
-                    int offset = i * cfg.depth_num * feat_h * feat_w + d_ * feat_h * feat_w + h_ * feat_w + w_;
-                    Eigen::Vector3f pt(static_cast<float>(w_) * (cfg.img_w - 1) / (feat_w - 1), py, depth_val);
-                    pt -= post_trans.translation();
-                    pt = inv_post * pt;
-                    pt.x() *= pt.z();
-                    pt.y() *= pt.z();
-                    pt = cp.cams2ego_rot[i] * (inv_intrin * pt) + cp.cams2ego_trans[i].translation();
-                    pt -= Eigen::Vector3f(cfg.x_start, cfg.y_start, cfg.z_start);
-                    pt.x() = static_cast<float>(static_cast<int>(pt.x() / cfg.x_step));
-                    pt.y() = static_cast<float>(static_cast<int>(pt.y() / cfg.y_step));
-                    pt.z() = static_cast<float>(static_cast<int>(pt.z() / cfg.z_step));
-                    frustum[offset] = pt;
-                }
-            }
-        }
-    }
-
-    std::vector<int> kept;
-    kept.reserve(num_points);
-    for (int i = 0; i < num_points; ++i) {
-        int gx = static_cast<int>(frustum[i].x());
-        int gy = static_cast<int>(frustum[i].y());
-        int gz = static_cast<int>(frustum[i].z());
-        if (gx >= 0 && gx < cfg.bev_w && gy >= 0 && gy < cfg.bev_h && gz >= 0 && gz < cfg.bev_z) {
-            kept.push_back(i);
-        }
-    }
-
-    const int valid_n = static_cast<int>(kept.size());
-    std::vector<int> raw_bev(valid_n);
-    std::vector<int> order(valid_n);
-    for (int i = 0; i < valid_n; ++i) {
-        const Eigen::Vector3f &p = frustum[kept[i]];
-        raw_bev[i] = static_cast<int>(p.z()) * cfg.bev_w * cfg.bev_h +
-                     static_cast<int>(p.y()) * cfg.bev_w + static_cast<int>(p.x());
-        order[i] = i;
-    }
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        return raw_bev[a] < raw_bev[b];
-    });
-
-    g.ranks_bev.resize(valid_n);
-    g.ranks_depth.resize(valid_n);
-    g.ranks_feat.resize(valid_n);
-    const int hw = feat_h * feat_w;
-    const int dhw = cfg.depth_num * hw;
-    for (int i = 0; i < valid_n; ++i) {
-        int orig_idx = kept[order[i]];
-        g.ranks_bev[i] = raw_bev[order[i]];
-        g.ranks_depth[i] = orig_idx;
-        int cam_i = orig_idx / dhw;
-        int u = orig_idx % hw;
-        g.ranks_feat[i] = cam_i * hw + u;
-    }
-
-    if (valid_n > 0) {
-        g.interval_starts.push_back(0);
-        int len = 1;
-        for (int i = 1; i < valid_n; ++i) {
-            if (g.ranks_bev[i] != g.ranks_bev[i - 1]) {
-                g.interval_starts.push_back(i);
-                g.interval_lengths.push_back(len);
-                len = 1;
-            } else {
-                len++;
-            }
-        }
-        g.interval_lengths.push_back(len);
-    }
-
-    g.cam_params.assign(cfg.ncams * cfg.cam_params_size, 0.0f);
-    for (int i = 0; i < cfg.ncams; ++i) {
-        float *dst = g.cam_params.data() + i * cfg.cam_params_size;
-        dst[0] = cp.cams_intrin[i](0, 0);
-        dst[1] = cp.cams_intrin[i](1, 1);
-        dst[2] = cp.cams_intrin[i](0, 2);
-        dst[3] = cp.cams_intrin[i](1, 2);
-        dst[4] = post_rot(0, 0);
-        dst[5] = post_rot(0, 1);
-        dst[6] = post_trans.translation()(0);
-        dst[7] = post_rot(1, 0);
-        dst[8] = post_rot(1, 1);
-        dst[9] = post_trans.translation()(1);
-        dst[10] = 1.f; dst[11] = 0.f; dst[12] = 0.f; dst[13] = 1.f; dst[14] = 1.f;
-        Eigen::Matrix3f R = cp.cams2ego_rot[i].matrix();
-        Eigen::Vector3f T = cp.cams2ego_trans[i].translation();
-        dst[15] = R(0, 0); dst[16] = R(0, 1); dst[17] = R(0, 2); dst[18] = T(0);
-        dst[19] = R(1, 0); dst[20] = R(1, 1); dst[21] = R(1, 2); dst[22] = T(1);
-        dst[23] = R(2, 0); dst[24] = R(2, 1); dst[25] = R(2, 2); dst[26] = T(2);
-    }
+    ComputeLSSGeometry(lss_cfg, cp.cams_intrin, cp.cams2ego_rot, cp.cams2ego_trans, g.lss);
+    g.cam_params.assign(static_cast<size_t>(cfg.ncams) * cfg.cam_params_size, 0.0f);
+    FillCamParamsMatrix(cfg.ncams, cfg.cam_params_size, lss_cfg.post_rot, lss_cfg.post_trans,
+                        cp.cams_intrin, cp.cams2ego_rot, cp.cams2ego_trans, g.cam_params.data());
     return g;
 }
 
@@ -749,8 +628,7 @@ public:
             cfg_.mean, cfg_.std, offset_h, offset_w, resize_radio,
             cfg_.sampling_mode, cfg_.to_rgb));
 
-        CHECK_CUDA(cudaMalloc(&raw_imgs_dev_,
-                              static_cast<size_t>(cfg_.ncams) * 3 * cfg_.src_w * cfg_.src_h * sizeof(uchar)));
+        raw_imgs_dev_.Reserve(static_cast<size_t>(cfg_.ncams) * 3 * cfg_.src_w * cfg_.src_h * sizeof(uchar), false);
 
         // Precompute realistic lidar2img [1, Ncams, 4, 4] for Sparse4D PTQ calibration
         std::vector<float> s4d_l2i(static_cast<size_t>(cfg_.ncams) * 16, 0.0f);
@@ -792,33 +670,33 @@ public:
             std::string name(it->getName());
             Dims d = calib_profile.getDimensions(it->getName(), OptProfileSelector::kOPT);
             if (d.nbDims <= 0) d = it->getDimensions();
-            size_t vol = dimsVolume(d);
+            size_t vol = DimsVolume(d);
             DataType dt = it->getType();
             size_t elem_sz = dataTypeToSize(dt);
             size_t bytes = vol * elem_sz;
-            void *dev_ptr = nullptr;
-            CHECK_CUDA(cudaMalloc(&dev_ptr, bytes));
-            CHECK_CUDA(cudaMemset(dev_ptr, 0, bytes));
+            auto &buf = dev_bufs_[name];
+            buf.Reserve(bytes, true);
+            void *dev_ptr = buf.data();
 
-            if (name == "ranks_depth" && !geom.ranks_depth.empty()) {
-                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.ranks_depth.data(),
-                                      std::min(bytes, geom.ranks_depth.size() * sizeof(int)),
+            if (name == "ranks_depth" && !geom.lss.ranks_depth.empty()) {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.lss.ranks_depth.data(),
+                                      std::min(bytes, geom.lss.ranks_depth.size() * sizeof(int)),
                                       cudaMemcpyHostToDevice));
-            } else if (name == "ranks_feat" && !geom.ranks_feat.empty()) {
-                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.ranks_feat.data(),
-                                      std::min(bytes, geom.ranks_feat.size() * sizeof(int)),
+            } else if (name == "ranks_feat" && !geom.lss.ranks_feat.empty()) {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.lss.ranks_feat.data(),
+                                      std::min(bytes, geom.lss.ranks_feat.size() * sizeof(int)),
                                       cudaMemcpyHostToDevice));
-            } else if (name == "ranks_bev" && !geom.ranks_bev.empty()) {
-                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.ranks_bev.data(),
-                                      std::min(bytes, geom.ranks_bev.size() * sizeof(int)),
+            } else if (name == "ranks_bev" && !geom.lss.ranks_bev.empty()) {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.lss.ranks_bev.data(),
+                                      std::min(bytes, geom.lss.ranks_bev.size() * sizeof(int)),
                                       cudaMemcpyHostToDevice));
-            } else if (name == "interval_starts" && !geom.interval_starts.empty()) {
-                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.interval_starts.data(),
-                                      std::min(bytes, geom.interval_starts.size() * sizeof(int)),
+            } else if (name == "interval_starts" && !geom.lss.interval_starts.empty()) {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.lss.interval_starts.data(),
+                                      std::min(bytes, geom.lss.interval_starts.size() * sizeof(int)),
                                       cudaMemcpyHostToDevice));
-            } else if (name == "interval_lengths" && !geom.interval_lengths.empty()) {
-                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.interval_lengths.data(),
-                                      std::min(bytes, geom.interval_lengths.size() * sizeof(int)),
+            } else if (name == "interval_lengths" && !geom.lss.interval_lengths.empty()) {
+                CHECK_CUDA(cudaMemcpy(dev_ptr, geom.lss.interval_lengths.data(),
+                                      std::min(bytes, geom.lss.interval_lengths.size() * sizeof(int)),
                                       cudaMemcpyHostToDevice));
             } else if ((name == "cam_params" || name == "mlp_input") && !geom.cam_params.empty()) {
                 CHECK_CUDA(cudaMemcpy(dev_ptr, geom.cam_params.data(),
@@ -852,16 +730,10 @@ public:
                 std::vector<int32_t> tids(vol, -1);
                 CHECK_CUDA(cudaMemcpy(dev_ptr, tids.data(), bytes, cudaMemcpyHostToDevice));
             }
-            dev_bufs_[name] = dev_ptr;
         }
     }
 
-    ~BEVInt8Calibrator() override {
-        for (auto &kv : dev_bufs_) {
-            if (kv.second) cudaFree(kv.second);
-        }
-        if (raw_imgs_dev_) cudaFree(raw_imgs_dev_);
-    }
+    ~BEVInt8Calibrator() override = default;
 
     int32_t getBatchSize() const noexcept override { return 1; }
 
@@ -875,11 +747,11 @@ public:
             std::vector<std::string> files = dataset_.sample_img_files[cur_batch_];
             std::vector<std::vector<char>> raw_jpegs;
             read_sample(files, raw_jpegs);
-            decode_cpu(raw_jpegs, raw_imgs_dev_, cfg_.src_w, cfg_.src_h, 0);
-            void *img_dst = dev_bufs_.count("img") ? dev_bufs_["img"]
-                          : (dev_bufs_.count("images") ? dev_bufs_["images"] : nullptr);
+            decode_cpu(raw_jpegs, raw_imgs_dev_.as<uchar>(), cfg_.src_w, cfg_.src_h, 0);
+            void *img_dst = dev_bufs_.count("img") ? dev_bufs_["img"].data()
+                          : (dev_bufs_.count("images") ? dev_bufs_["images"].data() : nullptr);
             if (img_dst) {
-                preprocess_->DoPreprocess(raw_imgs_dev_, img_dst, 0, 0);
+                preprocess_->DoPreprocess(raw_imgs_dev_.as<uchar>(), img_dst, 0, 0);
                 cudaDeviceSynchronize();
             }
             cur_batch_++;
@@ -887,7 +759,7 @@ public:
 
         for (int32_t i = 0; i < nbBindings; ++i) {
             auto it = dev_bufs_.find(names[i]);
-            bindings[i] = (it != dev_bufs_.end()) ? it->second : nullptr;
+            bindings[i] = (it != dev_bufs_.end()) ? it->second.data() : nullptr;
         }
         return true;
     }
@@ -922,8 +794,8 @@ private:
     std::string cache_file_;
     size_t cur_batch_;
     std::unique_ptr<PreprocessGPU> preprocess_;
-    uchar *raw_imgs_dev_ = nullptr;
-    std::map<std::string, void *> dev_bufs_;
+    trt_bev_occ::CudaDeviceBuffer raw_imgs_dev_;
+    std::map<std::string, trt_bev_occ::CudaDeviceBuffer> dev_bufs_;
     std::vector<char> cache_data_;
 };
 
@@ -1164,7 +1036,7 @@ int main(int argc, char *argv[]) {
             Dims d_min, d_opt, d_max;
             ResolveInputProfile(it, prof_cfg, d_min, d_opt, d_max);
             opt_shapes_by_name[name] = d_opt;
-            if (hasDynamicDim(it->getDimensions())) {
+            if (HasDynamicDim(it->getDimensions())) {
                 need_profile = true;
             }
             profile->setDimensions(it->getName(), OptProfileSelector::kMIN, d_min);
@@ -1251,7 +1123,7 @@ int main(int argc, char *argv[]) {
                 if (!is_sparse4d_net && !ds.cam_param.cams_intrin.empty()) {
                     geom = ComputeCalibGeometry(prof_cfg, ds.cam_param);
                     printf("[INT8-PTQ] Calibration LSS geometry: valid_feat=%zu, unique_bev=%zu\n",
-                           geom.ranks_bev.size(), geom.interval_starts.size());
+                           geom.lss.ranks_bev.size(), geom.lss.interval_starts.size());
                 }
 
                 IOptimizationProfile *calib_profile = builder->createOptimizationProfile();
@@ -1259,10 +1131,10 @@ int main(int argc, char *argv[]) {
                     ITensor *it = network->getInput(i);
                     std::string name(it->getName());
                     Dims d = opt_shapes_by_name[name];
-                    if ((name == "ranks_depth" || name == "ranks_feat" || name == "ranks_bev") && !geom.ranks_bev.empty()) {
-                        d = Dims{1, {static_cast<int32_t>(geom.ranks_bev.size())}};
-                    } else if ((name == "interval_starts" || name == "interval_lengths") && !geom.interval_starts.empty()) {
-                        d = Dims{1, {static_cast<int32_t>(geom.interval_starts.size())}};
+                    if ((name == "ranks_depth" || name == "ranks_feat" || name == "ranks_bev") && !geom.lss.ranks_bev.empty()) {
+                        d = Dims{1, {static_cast<int32_t>(geom.lss.ranks_bev.size())}};
+                    } else if ((name == "interval_starts" || name == "interval_lengths") && !geom.lss.interval_starts.empty()) {
+                        d = Dims{1, {static_cast<int32_t>(geom.lss.interval_starts.size())}};
                     }
                     calib_profile->setDimensions(it->getName(), OptProfileSelector::kMIN, d);
                     calib_profile->setDimensions(it->getName(), OptProfileSelector::kOPT, d);
@@ -1341,7 +1213,7 @@ int main(int argc, char *argv[]) {
             Dims d = engine->getTensorShape(name);
             if (opt_shapes_by_name.count(name)) {
                 d = opt_shapes_by_name[name];
-            } else if (hasDynamicDim(d)) {
+            } else if (HasDynamicDim(d)) {
                 d = engine->getProfileShape(name, 0, OptProfileSelector::kOPT);
             }
             if (!context->setInputShape(name, d)) {
@@ -1358,7 +1230,7 @@ int main(int argc, char *argv[]) {
         bool is_in = (engine->getTensorIOMode(name) == TensorIOMode::kINPUT);
         Dims dim = context->getTensorShape(name);
         DataType dt = engine->getTensorDataType(name);
-        vTensorBytes[i] = dimsVolume(dim) * dataTypeToSize(dt);
+        vTensorBytes[i] = DimsVolume(dim) * dataTypeToSize(dt);
         std::cout << "Tensor[" << i << (is_in ? "]:IN  " : "]:OUT ")
                   << dataTypeToString(dt) << " " << shapeToString(dim) << " "
                   << name << " (" << vTensorBytes[i] << " bytes)" << std::endl;
