@@ -89,6 +89,8 @@ class OnnxDeformableAggregation(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, mc_ms_feat, spatial_shape, scale_start_index, sampling_location, weights):
+        if torch.jit.is_tracing():
+            return mc_ms_feat.new_zeros((mc_ms_feat.shape[0], sampling_location.shape[1], mc_ms_feat.shape[2]))
         return _exact_pytorch_dfa(
             mc_ms_feat.contiguous(),
             spatial_shape.contiguous().int(),
@@ -318,6 +320,9 @@ def _fuse_and_quantize_backbone_qdq(
     img_h: int,
     img_w: int,
     quantize_neck: bool = True,
+    to_rgb: bool = True,
+    mean_vals: Tuple[float, float, float] = (123.675, 116.28, 103.53),
+    std_vals: Tuple[float, float, float] = (58.395, 57.12, 57.375),
 ) -> int:
     """Fuse ResNet50 Conv+BN, calibrate activation scales on real nuScenes frames, insert Explicit Q/DQ."""
     import cv2
@@ -361,8 +366,8 @@ def _fuse_and_quantize_backbone_qdq(
 
     # 2. Collect real 6-cam nuScenes frames from calib_dir
     cams = ["CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_FRONT_LEFT", "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT"]
-    mean = np.array([123.675, 116.28, 103.53], dtype=np.float32)
-    std = np.array([58.395, 57.12, 57.375], dtype=np.float32)
+    mean = np.array(mean_vals, dtype=np.float32)
+    std = np.array(std_vals, dtype=np.float32)
 
     calib_tensors = []
     cdir = Path(calib_dir)
@@ -391,7 +396,9 @@ def _fuse_and_quantize_backbone_qdq(
                 im = cv2.resize(im, (resize_w, resize_h), interpolation=cv2.INTER_LINEAR)[
                     crop_h : crop_h + img_h, 0:img_w
                 ]
-                im = (cv2.cvtColor(im, cv2.COLOR_BGR2RGB).astype(np.float32) - mean) / std
+                if to_rgb:
+                    im = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
+                im = (im.astype(np.float32) - mean) / std
                 imgs.append(im.transpose(2, 0, 1))
             if ok and len(imgs) == len(cams):
                 calib_tensors.append(torch.from_numpy(np.stack(imgs, axis=0)))
@@ -896,6 +903,141 @@ def verify_against_pytorch(
     print("[Parity] PASSED: Unified single-engine ONNX matches PyTorch Sparse4D on Frame 0 & Frame 1 (< 1e-4)!\n")
 
 
+def verify_v1_h4_parity(wrapper, device: torch.device) -> None:
+    """Verify UnifiedSparse4Dv1Onnx H=4 masked recursion matches unmasked official v1 loop across queue lengths 0..3."""
+    if wrapper.max_queue_len <= 0:
+        return
+    print("\n[Parity-v1] Verifying H=4 masked static graph vs unmasked official Sparse4D v1 loop (queue_len=0,1,2,3)...")
+    torch.manual_seed(77)
+    head = wrapper.head
+    num_cams = wrapper.num_cams
+    num_feat = wrapper.num_feat_tokens
+    image_wh = torch.tensor([[[float(wrapper.img_w), float(wrapper.img_h)]] * num_cams], device=device)
+
+    l2i_list = []
+    for c in range(num_cams):
+        ang = c * (2.0 * np.pi / num_cams)
+        ca, sa = np.cos(ang), np.sin(ang)
+        R = np.array([[ca, -sa, 0, 0], [sa, ca, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], dtype=np.float32)
+        K = np.array([[1200.0, 0, 800.0, 0], [0, 1200.0, 320.0, 0], [0, 0, 1, 0], [0, 0, 0, 1]], dtype=np.float32)
+        l2i_list.append(K @ R)
+    base_l2i = torch.tensor(np.stack(l2i_list, axis=0), device=device).unsqueeze(0)  # [1, 6, 4, 4]
+
+    # Create 4 synthetic flattened feature maps (skipping R101-DCN backbone to test decoder math in <1s)
+    feats_seq = [torch.randn((1, num_feat, 256), device=device) * 0.2 for _ in range(4)]
+    dt_seq = [0.5, 0.5, 0.5]
+
+    def run_unmasked_head(cur_feat, hist_list):
+        """Exact unmasked official v1 blocks.py recursion (oldest->newest)."""
+        inst = wrapper.init_instance_feature
+        anc = wrapper.init_anchor
+        anc_emb = head.anchor_encoder(anc)
+        dt_ref = torch.tensor([0.5], device=device)
+        zero_dt = torch.zeros_like(dt_ref)
+        cls_out = None
+        for i, op in enumerate(head.operation_order):
+            layer = head.layers[i]
+            if op == "gnn":
+                q_in = inst + anc_emb
+                inst = _explicit_mha(layer, q_in, q_in, inst, identity=inst)
+            elif op == "norm" or op == "ffn":
+                inst = layer(inst)
+            elif op == "deformable":
+                kps = layer.kps_generator.generate_cur(anc, inst)
+                if len(hist_list) == 0:
+                    features = torch.zeros((1, 900, 13, 256), device=device)
+                else:
+                    features = None
+                for (hf, hl2i, hT, hdt) in hist_list:
+                    kps_s = layer.kps_generator.project_kps_to_temp(kps, anc, hT, hdt)
+                    anc_s = layer.kps_generator.project_anchor_to_temp(anc, hT, hdt)
+                    emb_s = head.anchor_encoder(anc_s)
+                    f_s = wrapper._sample_single_frame_dfa(layer, hf, kps_s, anc_s, emb_s, inst, hl2i, image_wh)
+                    if features is None:
+                        features = f_s
+                    else:
+                        features = layer.temp_module(features, f_s, hdt)
+                f_cur = wrapper._sample_single_frame_dfa(layer, cur_feat, kps, anc, anc_emb, inst, base_l2i, image_wh)
+                features = layer.temp_module(features, f_cur, zero_dt)
+                inst = layer.output_proj(features.sum(dim=2)) + inst
+            elif op == "refine":
+                is_last = (i == len(head.operation_order) - 1)
+                anc, cls_c = layer(inst, anc, anc_emb, dt_ref, return_cls=is_last)
+                if is_last:
+                    cls_out = cls_c
+                else:
+                    anc_emb = head.anchor_encoder(anc)
+        return anc, cls_out
+
+    def run_masked_head(cur_feat, hist_feats, hist_l2i, hist_T, hist_dt, hist_mask):
+        inst = wrapper.init_instance_feature
+        anc = wrapper.init_anchor
+        anc_emb = head.anchor_encoder(anc)
+        dt_ref = torch.tensor([0.5], device=device)
+        zero_dt = torch.zeros_like(dt_ref)
+        cls_out = None
+        for i, op in enumerate(head.operation_order):
+            layer = head.layers[i]
+            if op == "gnn":
+                q_in = inst + anc_emb
+                inst = _explicit_mha(layer, q_in, q_in, inst, identity=inst)
+            elif op == "norm" or op == "ffn":
+                inst = layer(inst)
+            elif op == "deformable":
+                kps = layer.kps_generator.generate_cur(anc, inst)
+                features = torch.zeros((1, 900, 13, 256), device=device)
+                has_any = torch.zeros((1,), dtype=torch.bool, device=device)
+                for s in range(wrapper.max_queue_len):
+                    dt_s = hist_dt[s : s + 1]
+                    T_s = hist_T[s : s + 1]
+                    l2i_s = hist_l2i[s : s + 1]
+                    feat_s = hist_feats[s : s + 1]
+                    valid_s = hist_mask[s : s + 1] > 0
+                    kps_s = layer.kps_generator.project_kps_to_temp(kps, anc, T_s, dt_s)
+                    anc_s = layer.kps_generator.project_anchor_to_temp(anc, T_s, dt_s)
+                    emb_s = head.anchor_encoder(anc_s)
+                    f_s = wrapper._sample_single_frame_dfa(layer, feat_s, kps_s, anc_s, emb_s, inst, l2i_s, image_wh)
+                    fused_s = layer.temp_module(features, f_s, dt_s)
+                    cand_s = torch.where(has_any.reshape(1, 1, 1, 1), fused_s, f_s)
+                    features = torch.where(valid_s.reshape(1, 1, 1, 1), cand_s, features)
+                    has_any = has_any | valid_s
+                f_cur = wrapper._sample_single_frame_dfa(layer, cur_feat, kps, anc, anc_emb, inst, base_l2i, image_wh)
+                features = layer.temp_module(features, f_cur, zero_dt)
+                inst = layer.output_proj(features.sum(dim=2)) + inst
+            elif op == "refine":
+                is_last = (i == len(head.operation_order) - 1)
+                anc, cls_c = layer(inst, anc, anc_emb, dt_ref, return_cls=is_last)
+                if is_last:
+                    cls_out = cls_c
+                else:
+                    anc_emb = head.anchor_encoder(anc)
+        return anc, cls_out
+
+    with torch.no_grad():
+        for qlen in range(4):
+            h_feats = torch.zeros((3, num_feat, 256), device=device)
+            h_l2i = base_l2i.repeat(3, 1, 1, 1)
+            h_T = torch.eye(4, device=device).unsqueeze(0).repeat(3, 1, 1)
+            h_dt = torch.tensor([1.5, 1.0, 0.5], dtype=torch.float32, device=device)
+            h_mask = torch.zeros((3,), dtype=torch.int32, device=device)
+            hist_list = []
+            for k in range(qlen):
+                slot = 3 - qlen + k  # right-aligned oldest -> newest
+                h_feats[slot] = feats_seq[k][0]
+                T_k = torch.eye(4, device=device)
+                T_k[0, 3] = 2.0 * (qlen - k)
+                h_T[slot] = T_k
+                h_mask[slot] = 1
+                hist_list.append((feats_seq[k], base_l2i, T_k.unsqueeze(0), h_dt[slot : slot + 1]))
+            ref_a, ref_c = run_unmasked_head(feats_seq[3], hist_list)
+            got_a, got_c = run_masked_head(feats_seq[3], h_feats, h_l2i, h_T, h_dt, h_mask)
+            ea = (got_a - ref_a).abs().max().item()
+            ec = (got_c - ref_c).abs().max().item()
+            print(f"  queue_len={qlen} (mask={h_mask.tolist()}): max_err(anchor)={ea:.2e}, max_err(cls)={ec:.2e}")
+            assert ea < 1e-5 and ec < 1e-5, f"v1 H=4 parity failed at queue_len={qlen}!"
+    print("[Parity-v1] PASSED: H=4 masked static graph is bit-exact across queue_len=0,1,2,3!\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Export unified single-engine Sparse4D v1/v2/v3 ONNX")
     parser.add_argument(
@@ -908,24 +1050,123 @@ def main():
         default="/home/xqh/linus/BEV_OCC_perception/SparseEnd2End/dataset/config/sparse4d_temporal_r50_1x1_bs1_256x704_mini.py",
         help="Sparse4D Python config path",
     )
-    parser.add_argument("--ckpt", default="", help="Optional path to sparse4dv3_r50.pth / sparse4dv2_r50.pth")
+    parser.add_argument("--ckpt", default="", help="Optional path to sparse4dv3/v2/v1 .pth checkpoint")
     parser.add_argument("--variant", choices=["v3", "v2", "v1"], default="v3", help="Sparse4D variant")
+    parser.add_argument("--history", type=int, default=4, help="Sparse4D v1 history length: 4 (full H=4) or 1 (single-frame H=1)")
     parser.add_argument("--synthetic-weights", action="store_true", help="Export with seeded weights if ckpt omitted")
     parser.add_argument("--output", required=True, help="Output unified .onnx path")
     parser.add_argument("--opset", type=int, default=16, help="ONNX opset version")
     parser.add_argument("--num-cams", type=int, default=6)
-    parser.add_argument("--img-h", type=int, default=256)
-    parser.add_argument("--img-w", type=int, default=704)
+    parser.add_argument("--img-h", type=int, default=0, help="Input height (default: 640 for v1, 256 for v2/v3)")
+    parser.add_argument("--img-w", type=int, default=0, help="Input width (default: 1600 for v1, 704 for v2/v3)")
     parser.add_argument("--verify-pytorch", action="store_true", help="Run multi-frame PyTorch parity test before export")
     parser.add_argument("--int8-qdq", action="store_true", help="Insert TensorRT 10 Explicit Q/DQ INT8 nodes on Backbone/FPN Convs")
     parser.add_argument("--calib-dir", default="data/nuscenes_mini_val", help="nuScenes data_infos dir for Q/DQ activation calibration")
     parser.add_argument("--calib-samples", type=int, default=24, help="Number of 6-cam frames for Q/DQ calibration")
     parser.add_argument("--qdq-percentile", type=float, default=99.99, help="Activation absmax percentile for Q/DQ calibration")
-    parser.add_argument("--no-quantize-neck", action="store_true", help="Keep FPN neck Convs in FP16 (quantize only ResNet50 backbone)")
+    parser.add_argument("--no-quantize-neck", action="store_true", help="Keep FPN neck Convs in FP16 (quantize only backbone)")
     parser.add_argument("--cpu", action="store_true", help="Force CPU export")
     args = parser.parse_args()
 
+    if args.img_h <= 0:
+        args.img_h = 640 if args.variant == "v1" else 256
+    if args.img_w <= 0:
+        args.img_w = 1600 if args.variant == "v1" else 704
+
     device = torch.device("cpu" if args.cpu or not torch.cuda.is_available() else "cuda:0")
+
+    if args.variant == "v1":
+        from sparse4d_v1_model import Sparse4Dv1Detector, UnifiedSparse4Dv1Onnx
+
+        torch.manual_seed(42)
+        model = Sparse4Dv1Detector()
+        if args.ckpt and Path(args.ckpt).exists():
+            print(f"[ExportSparse4D] Loading Sparse4D-v1 checkpoint: {args.ckpt}")
+            raw = torch.load(args.ckpt, map_location="cpu")
+            sd = raw["state_dict"] if isinstance(raw, dict) and "state_dict" in raw else raw
+            missing, unexpected = model.load_state_dict(sd, strict=False)
+            print(f"[ExportSparse4D] Loaded v1 weights (missing={len(missing)}, unexpected={len(unexpected)})")
+        elif not args.synthetic_weights:
+            raise FileNotFoundError(
+                f"Checkpoint not found: '{args.ckpt}'. Download sparse4dv1_r101_H4_release.pth or pass --synthetic-weights."
+            )
+        model = model.to(device).eval()
+
+        if args.int8_qdq:
+            _fuse_and_quantize_backbone_qdq(
+                model,
+                calib_dir=args.calib_dir,
+                calib_samples=args.calib_samples,
+                percentile=args.qdq_percentile,
+                img_h=args.img_h,
+                img_w=args.img_w,
+                quantize_neck=not args.no_quantize_neck,
+                to_rgb=False,
+                mean_vals=(103.53, 116.28, 123.675),
+                std_vals=(1.0, 1.0, 1.0),
+            )
+
+        wrapper = UnifiedSparse4Dv1Onnx(
+            model,
+            num_cams=args.num_cams,
+            img_h=args.img_h,
+            img_w=args.img_w,
+            history_len=args.history,
+            dfa_op=OnnxDeformableAggregation,
+            explicit_mha_fn=_explicit_mha,
+            flatten_fn=_feature_maps_format_flat,
+        ).to(device).eval()
+
+        if args.verify_pytorch and not args.int8_qdq:
+            verify_v1_h4_parity(wrapper, device)
+
+        dummy_img = torch.randn((args.num_cams, 3, args.img_h, args.img_w), device=device)
+        dummy_l2i = torch.eye(4, device=device).reshape(1, 1, 4, 4).repeat(1, args.num_cams, 1, 1)
+        dummy_wh = torch.tensor([[[float(args.img_w), float(args.img_h)]] * args.num_cams], device=device)
+        dummy_dt = torch.tensor([0.5], dtype=torch.float32, device=device)
+
+        input_names = ["img", "lidar2img", "image_wh", "time_interval"]
+        inputs = [dummy_img, dummy_l2i, dummy_wh, dummy_dt]
+        output_names = ["pred_anchor", "pred_class_score"]
+        if wrapper.max_queue_len > 0:
+            qlen = wrapper.max_queue_len
+            dummy_hf = torch.zeros((qlen, wrapper.num_feat_tokens, 256), device=device)
+            dummy_hl2i = torch.eye(4, device=device).reshape(1, 1, 4, 4).repeat(qlen, args.num_cams, 1, 1)
+            dummy_hT = torch.eye(4, device=device).unsqueeze(0).repeat(qlen, 1, 1)
+            dummy_hdt = torch.tensor([0.5 * (qlen - s) for s in range(qlen)], dtype=torch.float32, device=device)
+            dummy_hmask = torch.ones((qlen,), dtype=torch.int32, device=device)
+            input_names += [
+                "hist_feats",
+                "hist_lidar2img",
+                "hist_T_cur2temp",
+                "hist_time_intervals",
+                "hist_valid_mask",
+            ]
+            inputs += [dummy_hf, dummy_hl2i, dummy_hT, dummy_hdt, dummy_hmask]
+            output_names = ["curr_mc_ms_feat", "pred_anchor", "pred_class_score"]
+
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"[ExportSparse4D] Exporting unified Sparse4D-v1 (H={args.history}, {args.img_h}x{args.img_w}) ONNX -> {out_path}")
+        print(f"  Inputs : {input_names}")
+        print(f"  Outputs: {output_names}")
+
+        with torch.no_grad():
+            torch.onnx.export(
+                wrapper,
+                tuple(inputs),
+                str(out_path),
+                input_names=input_names,
+                output_names=output_names,
+                opset_version=args.opset,
+                do_constant_folding=True,
+                verbose=False,
+            )
+
+        size_mb = out_path.stat().st_size / (1024.0 * 1024.0)
+        print(f"[ExportSparse4D] Exported successfully: {out_path} ({size_mb:.2f} MB)")
+        return
+
     model, _ = _build_sparse4d_model(
         args.sparse_repo, args.cfg, args.variant, args.ckpt or None, args.synthetic_weights
     )

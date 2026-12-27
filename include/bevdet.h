@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -357,6 +358,30 @@ private:
     std::vector<float> s4d_fp32_cls_tmp_;
     std::vector<float> s4d_fp32_quality_tmp_;
     camParams s4d_last_slot_param_;
+
+    // Sparse4D v1 H=4 GPU Historical Feature Queue (zero per-frame cudaMalloc, 100% CUDA-Graph safe)
+    struct Sparse4DV1HistEntry {
+        trt_bev_occ::CudaDeviceBuffer feat_dev;
+        std::vector<float> lidar2img;
+        Eigen::Matrix4d lidar2global = Eigen::Matrix4d::Identity();
+        double timestamp_sec = 0.0;
+    };
+    int s4d_v1_engine_queue_len_ = 0;   // engine hist_feats.d[0] (3 for H=4, 0 for H=1/v2/v3)
+    int s4d_v1_active_queue_cap_ = 0;   // effective cap (can be set to 0 via YAML max_queue_length=0 for H=1!)
+    size_t s4d_v1_feat_bytes_ = 0;      // bytes of curr_mc_ms_feat (65.28 MB in FP16 for 640x1600)
+    std::deque<Sparse4DV1HistEntry> s4d_v1_queue_;  // front() = most recent (t-1), back() = oldest
+    std::vector<Sparse4DV1HistEntry> s4d_v1_pool_;  // pre-allocated GPU buffer pool (zero runtime alloc)
+    std::vector<float> s4d_v1_cur_l2i_;
+    Eigen::Matrix4d s4d_v1_cur_l2g_ = Eigen::Matrix4d::Identity();
+    double s4d_v1_cur_ts_sec_ = 0.0;
+    std::string s4d_v1_cur_scene_;
+    std::string s4d_v1_last_scene_;
+    double s4d_v1_last_ts_sec_ = 0.0;
+    bool s4d_v1_has_last_ts_ = false;
+    trt_bev_occ::CudaPinnedBuffer s4d_v1_hl2i_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer s4d_v1_hT_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer s4d_v1_hdt_pinned_[2];
+    trt_bev_occ::CudaPinnedBuffer s4d_v1_hmask_pinned_[2];
 
     std::vector<int> panoptic_thing_classes;
     float panoptic_center_thresh = 0.1f;

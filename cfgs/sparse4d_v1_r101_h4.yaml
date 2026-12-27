@@ -1,0 +1,36 @@
+# Sparse4D v1 (ResNet101-Caffe + DCNv2, 640x1600, Full H=4 Multi-Frame Feature Queue)
+paradigm: sparse4d
+use_sparse4d: true
+to_rgb: false
+sampling: bilinear
+mean: [103.53, 116.28, 123.675]
+std: [1.0, 1.0, 1.0]
+pred_det3d: true
+pred_occ: false
+pred_panoptic: false
+
+data_config:
+    Ncams: 6
+    cams: [CAM_FRONT, CAM_FRONT_RIGHT, CAM_FRONT_LEFT, CAM_BACK, CAM_BACK_LEFT, CAM_BACK_RIGHT]
+    src_size: [900, 1600]
+    input_size: [640, 1600]
+    crop: [260, 0]
+    resize_test: 0.0
+
+model:
+    down_sample: 8
+
+sparse4d:
+    num_anchor: 900
+    num_temp_instances: 0
+    max_queue_length: 3
+    embed_dims: 256
+    anchor_dims: 11
+    num_classes: 10
+    max_output_boxes: 300
+    max_time_interval: 5.0
+    default_time_interval: 0.5
+    score_threshold: 0.0
+    enable_tracking: false
+    convert_lidar_to_ego: true
+    max_det_radius: 0.0

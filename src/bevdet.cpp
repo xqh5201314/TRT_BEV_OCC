@@ -283,11 +283,65 @@ void BEVDet::InitializeInternal(const std::string &config_file, int n_img,
         }
         sparse4d_bank_ = std::make_unique<trt_bev_occ::SparseInstanceBank>(sparse4d_cfg_);
         const bool has_quality = buffer_map.count("pred_quality_score") > 0;
-        TRT_LOG_INFO("BEVDet", "Sparse4D Head: Q=%d, K_temp=%d, C=%d, D=%d, cls=%d, quality=%s, tracking=%s",
-                     sparse4d_cfg_.num_anchor, sparse4d_cfg_.num_temp_instances,
+        const bool has_v1_hist = buffer_map.count("hist_feats") > 0 && buffer_map.count("curr_mc_ms_feat") > 0;
+        s4d_v1_engine_queue_len_ = 0;
+        s4d_v1_active_queue_cap_ = 0;
+        s4d_v1_feat_bytes_ = 0;
+        s4d_v1_queue_.clear();
+        s4d_v1_pool_.clear();
+        if (has_v1_hist) {
+            nvinfer1::Dims hf_dim = trt_context->getTensorShape("hist_feats");
+            int qlen = (hf_dim.nbDims >= 1 && hf_dim.d[0] > 0) ? static_cast<int>(hf_dim.d[0]) : 0;
+            size_t curr_bytes = trt_buffers_[buffer_map["curr_mc_ms_feat"]].size();
+            size_t hist_bytes = trt_buffers_[buffer_map["hist_feats"]].size();
+            if (qlen <= 0 || curr_bytes == 0 || hist_bytes != curr_bytes * static_cast<size_t>(qlen)) {
+                init_status_ = Status::IncompatibleEngine(
+                    "Sparse4D v1 hist_feats/curr_mc_ms_feat size mismatch: hist=" +
+                    std::to_string(hist_bytes) + ", curr=" + std::to_string(curr_bytes) +
+                    ", qlen=" + std::to_string(qlen));
+                return;
+            }
+            s4d_v1_engine_queue_len_ = qlen;
+            s4d_v1_active_queue_cap_ = (sparse4d_cfg_.max_queue_length >= 0)
+                                           ? std::min(qlen, sparse4d_cfg_.max_queue_length)
+                                           : qlen;
+            s4d_v1_feat_bytes_ = curr_bytes;
+            s4d_v1_pool_.resize(static_cast<size_t>(s4d_v1_active_queue_cap_));
+            for (int q = 0; q < s4d_v1_active_queue_cap_; ++q) {
+                init_status_ = s4d_v1_pool_[q].feat_dev.Reserve(curr_bytes, true);
+                if (!init_status_.ok()) return;
+            }
+            for (int s = 0; s < 2; ++s) {
+                if (buffer_map.count("hist_lidar2img")) {
+                    init_status_ = s4d_v1_hl2i_pinned_[s].Reserve(trt_buffers_[buffer_map["hist_lidar2img"]].size());
+                    if (!init_status_.ok()) return;
+                }
+                if (buffer_map.count("hist_T_cur2temp")) {
+                    init_status_ = s4d_v1_hT_pinned_[s].Reserve(trt_buffers_[buffer_map["hist_T_cur2temp"]].size());
+                    if (!init_status_.ok()) return;
+                }
+                if (buffer_map.count("hist_time_intervals")) {
+                    init_status_ = s4d_v1_hdt_pinned_[s].Reserve(trt_buffers_[buffer_map["hist_time_intervals"]].size());
+                    if (!init_status_.ok()) return;
+                }
+                if (buffer_map.count("hist_valid_mask")) {
+                    init_status_ = s4d_v1_hmask_pinned_[s].Reserve(trt_buffers_[buffer_map["hist_valid_mask"]].size());
+                    if (!init_status_.ok()) return;
+                }
+            }
+            // Zero-init hist_valid_mask on device so early graph warmup stays cleanly in H=1 mode
+            if (buffer_map.count("hist_valid_mask")) {
+                cudaMemset(trt_buffers_[buffer_map["hist_valid_mask"]].data(), 0,
+                           trt_buffers_[buffer_map["hist_valid_mask"]].size());
+            }
+        }
+        const char* ver_tag = has_quality ? "v3(quality)" : (has_v1_hist ? "v1(H=4 queue)" : (sparse4d_cfg_.num_temp_instances > 0 ? "v2(bank)" : "v1(H=1)"));
+        TRT_LOG_INFO("BEVDet", "Sparse4D Head: %s | Q=%d, K_temp=%d, V1_Q=%d/%d (%.1f MB/f), C=%d, D=%d, cls=%d, tracking=%s",
+                     ver_tag, sparse4d_cfg_.num_anchor, sparse4d_cfg_.num_temp_instances,
+                     s4d_v1_active_queue_cap_, s4d_v1_engine_queue_len_,
+                     s4d_v1_feat_bytes_ / (1024.0 * 1024.0),
                      sparse4d_cfg_.embed_dims, sparse4d_cfg_.anchor_dims,
-                     sparse4d_cfg_.num_classes, has_quality ? "v3(yes)" : "v2(no)",
-                     IsPredTracking() ? "ON" : "OFF");
+                     sparse4d_cfg_.num_classes, IsPredTracking() ? "ON" : "OFF");
 
         for (int s = 0; s < 2; ++s) {
             if (buffer_map.count("lidar2img")) {
@@ -633,6 +687,7 @@ Status BEVDet::InitParams(const std::string &config_file) {
                 if (sc["legacy_yaw_projection"]) sparse4d_cfg_.legacy_yaw_projection = sc["legacy_yaw_projection"].as<bool>();
                 if (sc["convert_lidar_to_ego"]) sparse4d_cfg_.convert_lidar_to_ego = sc["convert_lidar_to_ego"].as<bool>();
                 if (sc["max_det_radius"]) sparse4d_cfg_.max_det_radius = sc["max_det_radius"].as<float>();
+                if (sc["max_queue_length"]) sparse4d_cfg_.max_queue_length = sc["max_queue_length"].as<int>();
             }
             if (opts_.max_temporal_gap_us > 0) {
                 sparse4d_cfg_.max_time_interval = std::min(
@@ -1194,6 +1249,13 @@ void BEVDet::ResetTemporalState() {
     if (adj_frame_ptr) adj_frame_ptr->reset();
     if (stereo_frame_ptr) stereo_frame_ptr->reset();
     if (sparse4d_bank_) sparse4d_bank_->Reset();
+    while (!s4d_v1_queue_.empty()) {
+        s4d_v1_pool_.push_back(std::move(s4d_v1_queue_.back()));
+        s4d_v1_queue_.pop_back();
+    }
+    s4d_v1_last_scene_.clear();
+    s4d_v1_last_ts_sec_ = 0.0;
+    s4d_v1_has_last_ts_ = false;
     has_last_timestamp_ = false;
     last_timestamp_us_ = 0;
 }
@@ -1210,7 +1272,8 @@ trt_bev_occ::RuntimeHealthStats BEVDet::GetHealthStats() const {
     st.cuda_graph_active = graph_captured && (infer_graph_exec != nullptr);
     st.temporal_warm = (adj_frame_ptr && adj_frame_ptr->isInit()) ||
                        (stereo_frame_ptr && stereo_frame_ptr->isInit()) ||
-                       (sparse4d_bank_ && sparse4d_bank_->IsWarm());
+                       (sparse4d_bank_ && sparse4d_bank_->IsWarm()) ||
+                       !s4d_v1_queue_.empty();
     ScopedCudaDevice dev_guard(device_id_);
     if (dev_guard.status().ok()) {
         size_t free_b = 0, total_b = 0;
@@ -1389,10 +1452,46 @@ Status BEVDet::PrepareSparse4DInputs(const camParams &param,
     auto temp_in = sparse4d_bank_->PrepareFrame(param.scene_token, timestamp_sec, T_l2g_d);
     out_was_reset = temp_in.was_reset;
 
+    // Sparse4D v1 H=4 temporal feature queue reset check & refine time_interval
+    float effective_time_interval = temp_in.time_interval;
+    if (s4d_v1_engine_queue_len_ > 0) {
+        bool v1_reset = false;
+        if (!s4d_v1_queue_.empty()) {
+            const bool scene_changed =
+                (!param.scene_token.empty() && !s4d_v1_last_scene_.empty() && param.scene_token != s4d_v1_last_scene_);
+            if (scene_changed) {
+                v1_reset = true;
+            } else if (s4d_v1_has_last_ts_ && timestamp_sec > 0.0 && s4d_v1_last_ts_sec_ > 0.0) {
+                double raw_dt = timestamp_sec - s4d_v1_last_ts_sec_;
+                if (raw_dt < -1e-6 || std::fabs(raw_dt) > static_cast<double>(sparse4d_cfg_.max_time_interval) + 1e-6) {
+                    v1_reset = true;
+                }
+            }
+        }
+        if (v1_reset) {
+            while (!s4d_v1_queue_.empty()) {
+                s4d_v1_pool_.push_back(std::move(s4d_v1_queue_.back()));
+                s4d_v1_queue_.pop_back();
+            }
+            out_was_reset = true;
+        }
+        if (!s4d_v1_queue_.empty() && timestamp_sec > 0.0 && s4d_v1_queue_.front().timestamp_sec > 0.0) {
+            double dt0 = timestamp_sec - s4d_v1_queue_.front().timestamp_sec;
+            effective_time_interval = (std::fabs(dt0) > 1e-6)
+                                          ? static_cast<float>(dt0)
+                                          : sparse4d_cfg_.default_time_interval;
+        } else {
+            effective_time_interval = sparse4d_cfg_.default_time_interval;
+        }
+        s4d_v1_cur_l2g_ = T_l2g_d;
+        s4d_v1_cur_ts_sec_ = timestamp_sec;
+        s4d_v1_cur_scene_ = param.scene_token;
+    }
+
+    std::vector<float> cur_l2i_buf(static_cast<size_t>(N_img) * 16, 0.0f);
     if (buffer_map.count("lidar2img")) {
         int idx = buffer_map["lidar2img"];
         nvinfer1::DataType dt = trt_engine->getTensorDataType("lidar2img");
-        std::vector<float> l2i_buf(static_cast<size_t>(N_img) * 16, 0.0f);
         Eigen::Matrix4f P_aug = Eigen::Matrix4f::Identity();
         P_aug(0, 0) = resize_radio;
         P_aug(0, 2) = -static_cast<float>(crop_w);
@@ -1415,14 +1514,15 @@ Status BEVDet::PrepareSparse4DInputs(const camParams &param,
             T_c2e.block<3, 3>(0, 0) = c2e_q.matrix();
             T_c2e.block<3, 1>(0, 3) = c2e_t;
             Eigen::Matrix4f L2I = P_aug * K4 * T_c2e.inverse() * T_l2e_f;
-            float* dst = l2i_buf.data() + static_cast<size_t>(c) * 16;
+            float* dst = cur_l2i_buf.data() + static_cast<size_t>(c) * 16;
             for (int r = 0; r < 4; ++r) {
                 for (int k = 0; k < 4; ++k) {
                     dst[r * 4 + k] = L2I(r, k);
                 }
             }
         }
-        CopyFloatToPinnedBuf(l2i_buf.data(), s4d_lidar2img_pinned_[slot].data(), dt, l2i_buf.size());
+        s4d_v1_cur_l2i_ = cur_l2i_buf;
+        CopyFloatToPinnedBuf(cur_l2i_buf.data(), s4d_lidar2img_pinned_[slot].data(), dt, cur_l2i_buf.size());
         TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
             trt_buffers_[idx].data(), s4d_lidar2img_pinned_[slot].data(),
             trt_buffers_[idx].size(), cudaMemcpyHostToDevice, stream));
@@ -1445,10 +1545,89 @@ Status BEVDet::PrepareSparse4DInputs(const camParams &param,
     if (buffer_map.count("time_interval")) {
         int idx = buffer_map["time_interval"];
         nvinfer1::DataType dt = trt_engine->getTensorDataType("time_interval");
-        CopyFloatToPinnedBuf(&temp_in.time_interval, s4d_time_interval_pinned_[slot].data(), dt, 1);
+        CopyFloatToPinnedBuf(&effective_time_interval, s4d_time_interval_pinned_[slot].data(), dt, 1);
         TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
             trt_buffers_[idx].data(), s4d_time_interval_pinned_[slot].data(),
             trt_buffers_[idx].size(), cudaMemcpyHostToDevice, stream));
+    }
+
+    // Populate Sparse4D v1 H=4 historical feature queue inputs (right-aligned oldest -> newest)
+    if (s4d_v1_engine_queue_len_ > 0) {
+        const int Q_len = s4d_v1_engine_queue_len_;
+        const int n_hist = std::min<int>(static_cast<int>(s4d_v1_queue_.size()), s4d_v1_active_queue_cap_);
+        std::vector<float> hl2i_buf(static_cast<size_t>(Q_len) * N_img * 16, 0.0f);
+        std::vector<float> hT_buf(static_cast<size_t>(Q_len) * 16, 0.0f);
+        std::vector<float> hdt_buf(static_cast<size_t>(Q_len), sparse4d_cfg_.default_time_interval);
+        std::vector<int32_t> hmask_buf(static_cast<size_t>(Q_len), 0);
+
+        char* hist_feat_base = static_cast<char*>(trt_buffers_[buffer_map["hist_feats"]].data());
+        for (int s = 0; s < Q_len; ++s) {
+            const int k = s - (Q_len - n_hist);
+            float* dst_l2i = hl2i_buf.data() + static_cast<size_t>(s) * N_img * 16;
+            float* dst_T = hT_buf.data() + static_cast<size_t>(s) * 16;
+            if (k < 0) {
+                hmask_buf[s] = 0;
+                hdt_buf[s] = sparse4d_cfg_.default_time_interval;
+                std::memcpy(dst_l2i, cur_l2i_buf.data(), cur_l2i_buf.size() * sizeof(float));
+                dst_T[0] = 1.f; dst_T[5] = 1.f; dst_T[10] = 1.f; dst_T[15] = 1.f;
+            } else {
+                // s4d_v1_queue_[0] = t-1 (newest), s4d_v1_queue_[n_hist-1] = t-n_hist (oldest)
+                const auto& entry = s4d_v1_queue_[static_cast<size_t>(n_hist - 1 - k)];
+                hmask_buf[s] = 1;
+                double dt_s = (timestamp_sec > 0.0 && entry.timestamp_sec > 0.0)
+                                  ? std::max(0.0, timestamp_sec - entry.timestamp_sec)
+                                  : static_cast<double>(sparse4d_cfg_.default_time_interval) * (n_hist - k);
+                hdt_buf[s] = static_cast<float>(dt_s);
+                if (entry.lidar2img.size() == cur_l2i_buf.size()) {
+                    std::memcpy(dst_l2i, entry.lidar2img.data(), cur_l2i_buf.size() * sizeof(float));
+                } else {
+                    std::memcpy(dst_l2i, cur_l2i_buf.data(), cur_l2i_buf.size() * sizeof(float));
+                }
+                Eigen::Matrix4f T_cur2temp = (entry.lidar2global.inverse() * T_l2g_d).cast<float>();
+                for (int r = 0; r < 4; ++r) {
+                    for (int c = 0; c < 4; ++c) {
+                        dst_T[r * 4 + c] = T_cur2temp(r, c);
+                    }
+                }
+                TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+                    hist_feat_base + static_cast<size_t>(s) * s4d_v1_feat_bytes_,
+                    entry.feat_dev.data(), s4d_v1_feat_bytes_,
+                    cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+        if (buffer_map.count("hist_lidar2img")) {
+            int idx = buffer_map["hist_lidar2img"];
+            CopyFloatToPinnedBuf(hl2i_buf.data(), s4d_v1_hl2i_pinned_[slot].data(),
+                                 trt_engine->getTensorDataType("hist_lidar2img"), hl2i_buf.size());
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+                trt_buffers_[idx].data(), s4d_v1_hl2i_pinned_[slot].data(),
+                trt_buffers_[idx].size(), cudaMemcpyHostToDevice, stream));
+        }
+        if (buffer_map.count("hist_T_cur2temp")) {
+            int idx = buffer_map["hist_T_cur2temp"];
+            CopyFloatToPinnedBuf(hT_buf.data(), s4d_v1_hT_pinned_[slot].data(),
+                                 trt_engine->getTensorDataType("hist_T_cur2temp"), hT_buf.size());
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+                trt_buffers_[idx].data(), s4d_v1_hT_pinned_[slot].data(),
+                trt_buffers_[idx].size(), cudaMemcpyHostToDevice, stream));
+        }
+        if (buffer_map.count("hist_time_intervals")) {
+            int idx = buffer_map["hist_time_intervals"];
+            CopyFloatToPinnedBuf(hdt_buf.data(), s4d_v1_hdt_pinned_[slot].data(),
+                                 trt_engine->getTensorDataType("hist_time_intervals"), hdt_buf.size());
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+                trt_buffers_[idx].data(), s4d_v1_hdt_pinned_[slot].data(),
+                trt_buffers_[idx].size(), cudaMemcpyHostToDevice, stream));
+        }
+        if (buffer_map.count("hist_valid_mask")) {
+            int idx = buffer_map["hist_valid_mask"];
+            std::memcpy(s4d_v1_hmask_pinned_[slot].data(), hmask_buf.data(),
+                        hmask_buf.size() * sizeof(int32_t));
+            TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+                trt_buffers_[idx].data(), s4d_v1_hmask_pinned_[slot].data(),
+                std::min(trt_buffers_[idx].size(), hmask_buf.size() * sizeof(int32_t)),
+                cudaMemcpyHostToDevice, stream));
+        }
     }
 
     if (buffer_map.count("mask")) {
@@ -1531,6 +1710,33 @@ Status BEVDet::DecodeSparse4DOutputs(const camParams &param,
         TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
             s4d_pred_track_id_pinned_.data(), trt_buffers_[idx].data(),
             trt_buffers_[idx].size(), cudaMemcpyDeviceToHost, stream));
+    }
+
+    // Sparse4D v1 H=4: asynchronously cache current frame's flattened FP16 FPN features into GPU ring buffer
+    if (s4d_v1_active_queue_cap_ > 0 && buffer_map.count("curr_mc_ms_feat")) {
+        Sparse4DV1HistEntry next_entry;
+        if (static_cast<int>(s4d_v1_queue_.size()) >= s4d_v1_active_queue_cap_) {
+            next_entry = std::move(s4d_v1_queue_.back());
+            s4d_v1_queue_.pop_back();
+        } else if (!s4d_v1_pool_.empty()) {
+            next_entry = std::move(s4d_v1_pool_.back());
+            s4d_v1_pool_.pop_back();
+        } else {
+            TRT_RETURN_IF_ERROR(next_entry.feat_dev.Reserve(s4d_v1_feat_bytes_, true));
+        }
+        int cf_idx = buffer_map["curr_mc_ms_feat"];
+        TRT_RETURN_IF_CUDA_ERROR(cudaMemcpyAsync(
+            next_entry.feat_dev.data(), trt_buffers_[cf_idx].data(),
+            s4d_v1_feat_bytes_, cudaMemcpyDeviceToDevice, stream));
+        next_entry.lidar2img = s4d_v1_cur_l2i_;
+        next_entry.lidar2global = s4d_v1_cur_l2g_;
+        next_entry.timestamp_sec = s4d_v1_cur_ts_sec_;
+        s4d_v1_queue_.push_front(std::move(next_entry));
+        s4d_v1_last_scene_ = s4d_v1_cur_scene_;
+        if (s4d_v1_cur_ts_sec_ > 0.0) {
+            s4d_v1_last_ts_sec_ = s4d_v1_cur_ts_sec_;
+            s4d_v1_has_last_ts_ = true;
+        }
     }
 
     TRT_RETURN_IF_CUDA_ERROR(cudaEventRecord(ev_sync_, stream));

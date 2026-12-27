@@ -103,6 +103,8 @@ set(TRT_BEV_OCC_PLUGIN_SRCS
   src/stereo_cost_volume_plugin.cu
   src/dfa_plugin.cpp
   src/dfa_plugin.cu
+  src/dcnv2_plugin.cpp
+  src/dcnv2_plugin.cu
 )
 
 set(TRT_BEV_OCC_FAST_MATH_CU_SRCS
@@ -157,6 +159,7 @@ target_compile_options(trt_bev_occ PRIVATE
 target_link_libraries(trt_bev_occ
   PRIVATE
     CUDA::cudart
+    CUDA::cublas
     ${TENSORRT_LIB}
     yaml-cpp
     JPEG::JPEG

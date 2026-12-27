@@ -1158,7 +1158,7 @@ int main(int argc, char *argv[]) {
             std::string name(it->getName());
             if (use_fp16 && (name == "img" || name == "images" ||
                              name == "adj_feats" || name == "prev_stereo_feat" ||
-                             name == "adj_stereo_feat")) {
+                             name == "adj_stereo_feat" || name == "hist_feats")) {
                 it->setType(DataType::kHALF);
             }
             Dims d_min, d_opt, d_max;
@@ -1179,7 +1179,7 @@ int main(int argc, char *argv[]) {
             for (int i = 0; i < network->getNbOutputs(); ++i) {
                 ITensor *ot = network->getOutput(i);
                 std::string name(ot->getName());
-                if (name == "curr_bevfeat" || name == "curr_stereo_feat") {
+                if (name == "curr_bevfeat" || name == "curr_stereo_feat" || name == "curr_mc_ms_feat") {
                     ot->setType(DataType::kHALF);
                 }
             }

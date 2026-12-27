@@ -18,6 +18,7 @@
 #include "alignbev_plugin.h"
 #include "bevpoolv2_plugin.h"
 #include "cuda_utils.h"
+#include "dcnv2_plugin.h"
 #include "dfa_plugin.h"
 #include "engine_manifest.h"
 #include "gatherbev_plugin.h"
@@ -1060,6 +1061,7 @@ bool TestCustomPluginRegistry() {
         "TRT_FusedOccHead",
         "StereoCostVolume",
         "DeformableAttentionAggrPlugin",
+        "ModulatedDeformConv2dPlugin",
     };
     for (const char* name : active_plugins) {
         auto* creator = registry->getPluginCreator(name, "1", "");
@@ -1694,6 +1696,165 @@ bool TestLiveSparse4DTrackingEngineAndVis() {
     return true;
 }
 
+// ============================================================================
+// 16. Direct Plugin Parity: ModulatedDeformConv2dPlugin (FP32 + FP16 + Bias + NaN)
+// ============================================================================
+bool TestModulatedDeformConv2dPluginParity() {
+    using namespace nvinfer1;
+    const int N = 2, Ci = 4, Co = 6, H = 5, W = 6, kH = 3, kW = 3;
+    const int pad = 1, stride = 1, dil = 1;
+    const int Ho = H, Wo = W;
+
+    std::vector<float> inp(static_cast<size_t>(N) * Ci * H * W);
+    std::vector<float> off(static_cast<size_t>(N) * 18 * Ho * Wo);
+    std::vector<float> mask(static_cast<size_t>(N) * 9 * Ho * Wo);
+    std::vector<float> wt(static_cast<size_t>(Co) * Ci * kH * kW);
+    std::vector<float> bias(static_cast<size_t>(Co));
+
+    for (size_t i = 0; i < inp.size(); ++i) inp[i] = -0.6f + 0.07f * static_cast<float>(i % 19);
+    for (size_t i = 0; i < off.size(); ++i) off[i] = -0.8f + 0.13f * static_cast<float>(i % 13);
+    for (size_t i = 0; i < mask.size(); ++i) mask[i] = 0.2f + 0.08f * static_cast<float>(i % 10);
+    for (size_t i = 0; i < wt.size(); ++i) wt[i] = -0.3f + 0.05f * static_cast<float>(i % 11);
+    for (size_t i = 0; i < bias.size(); ++i) bias[i] = -0.2f + 0.1f * static_cast<float>(i);
+    // Inject NaN offset at one tap to verify IEEE-754 OOB safety guard!
+    off[0] = std::numeric_limits<float>::quiet_NaN();
+
+    // CPU float64 ground-truth reference
+    std::vector<double> ref(static_cast<size_t>(N) * Co * Ho * Wo, 0.0);
+    auto sample_cpu = [&](int n, int c, double hy, double wx) -> double {
+        if (!(hy > -1.0 && wx > -1.0 && hy < H && wx < W)) return 0.0;
+        int h0 = static_cast<int>(std::floor(hy));
+        int w0 = static_cast<int>(std::floor(wx));
+        int h1 = h0 + 1, w1 = w0 + 1;
+        double lh = hy - h0, lw = wx - w0, hh = 1.0 - lh, hw = 1.0 - lw;
+        auto at = [&](int y, int x) -> double {
+            if (y < 0 || x < 0 || y >= H || x >= W) return 0.0;
+            return inp[((static_cast<size_t>(n) * Ci + c) * H + y) * W + x];
+        };
+        return hh * hw * at(h0, w0) + hh * lw * at(h0, w1) + lh * hw * at(h1, w0) + lh * lw * at(h1, w1);
+    };
+    for (int n = 0; n < N; ++n) {
+        for (int co = 0; co < Co; ++co) {
+            for (int y = 0; y < Ho; ++y) {
+                for (int x = 0; x < Wo; ++x) {
+                    double acc = bias[co];
+                    for (int ci = 0; ci < Ci; ++ci) {
+                        for (int i = 0; i < kH; ++i) {
+                            for (int j = 0; j < kW; ++j) {
+                                int tap = i * kW + j;
+                                double oh = off[((static_cast<size_t>(n) * 18 + 2 * tap) * Ho + y) * Wo + x];
+                                double ow = off[((static_cast<size_t>(n) * 18 + 2 * tap + 1) * Ho + y) * Wo + x];
+                                double mv = mask[((static_cast<size_t>(n) * 9 + tap) * Ho + y) * Wo + x];
+                                double hy = y * stride - pad + i * dil + oh;
+                                double wx = x * stride - pad + j * dil + ow;
+                                double wv = wt[((static_cast<size_t>(co) * Ci + ci) * kH + i) * kW + j];
+                                acc += wv * sample_cpu(n, ci, hy, wx) * mv;
+                            }
+                        }
+                    }
+                    ref[((static_cast<size_t>(n) * Co + co) * Ho + y) * Wo + x] = acc;
+                }
+            }
+        }
+    }
+
+    Dcnv2Params p{};
+    p.stride_h = p.stride_w = stride;
+    p.pad_h = p.pad_w = pad;
+    p.dilation_h = p.dilation_w = dil;
+    ModulatedDeformConv2dPlugin orig("dcn_test", p);
+    DynamicPluginTensorDesc dyn_in[5]{}, dyn_out[1]{};
+    orig.configurePlugin(dyn_in, 5, dyn_out, 1);
+
+    std::vector<uint8_t> ser(orig.getSerializationSize());
+    orig.serialize(ser.data());
+    ModulatedDeformConv2dPlugin plugin("dcn_deser", ser.data(), ser.size());
+    EXPECT_TRUE(plugin.initialize() == 0, "DCNv2 initialize failed");
+
+    cudaStream_t stream = nullptr;
+    cudaStreamCreate(&stream);
+
+    auto run_case = [&](DataType dt, double tol, const char* label) -> bool {
+        PluginTensorDesc in_d[5]{}, out_d[1]{};
+        in_d[0].dims = Dims4{N, Ci, H, W};
+        in_d[1].dims = Dims4{N, 18, Ho, Wo};
+        in_d[2].dims = Dims4{N, 9, Ho, Wo};
+        in_d[3].dims = Dims4{Co, Ci, kH, kW};
+        in_d[4].dims = Dims{1, {Co}};
+        out_d[0].dims = Dims4{N, Co, Ho, Wo};
+        for (int i = 0; i < 5; ++i) { in_d[i].type = dt; in_d[i].format = TensorFormat::kLINEAR; }
+        out_d[0].type = dt; out_d[0].format = TensorFormat::kLINEAR;
+
+        size_t ws_bytes = plugin.getWorkspaceSize(in_d, 5, out_d, 1);
+        EXPECT_TRUE(ws_bytes > 0, "DCNv2 workspace size must be > 0");
+
+        trt_bev_occ::CudaDeviceBuffer d_in, d_off, d_mask, d_wt, d_b, d_out, d_ws;
+        d_ws.Allocate(ws_bytes, true);
+        if (dt == DataType::kFLOAT) {
+            d_in.Allocate(inp.size() * sizeof(float));
+            d_off.Allocate(off.size() * sizeof(float));
+            d_mask.Allocate(mask.size() * sizeof(float));
+            d_wt.Allocate(wt.size() * sizeof(float));
+            d_b.Allocate(bias.size() * sizeof(float));
+            d_out.Allocate(ref.size() * sizeof(float));
+            cudaMemcpy(d_in.get(), inp.data(), d_in.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_off.get(), off.data(), d_off.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_mask.get(), mask.data(), d_mask.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_wt.get(), wt.data(), d_wt.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_b.get(), bias.data(), d_b.size(), cudaMemcpyHostToDevice);
+        } else {
+            auto to_h = [](const std::vector<float>& v) {
+                std::vector<__half> h(v.size());
+                for (size_t i = 0; i < v.size(); ++i) h[i] = __float2half(v[i]);
+                return h;
+            };
+            auto hi = to_h(inp), ho = to_h(off), hm = to_h(mask), hw = to_h(wt), hb = to_h(bias);
+            d_in.Allocate(hi.size() * sizeof(__half));
+            d_off.Allocate(ho.size() * sizeof(__half));
+            d_mask.Allocate(hm.size() * sizeof(__half));
+            d_wt.Allocate(hw.size() * sizeof(__half));
+            d_b.Allocate(hb.size() * sizeof(__half));
+            d_out.Allocate(ref.size() * sizeof(__half));
+            cudaMemcpy(d_in.get(), hi.data(), d_in.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_off.get(), ho.data(), d_off.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_mask.get(), hm.data(), d_mask.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_wt.get(), hw.data(), d_wt.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_b.get(), hb.data(), d_b.size(), cudaMemcpyHostToDevice);
+        }
+
+        const void* ins[5] = {d_in.get(), d_off.get(), d_mask.get(), d_wt.get(), d_b.get()};
+        void* outs[1] = {d_out.get()};
+        EXPECT_TRUE(plugin.enqueue(in_d, out_d, ins, outs, d_ws.get(), stream) == 0, label);
+        cudaStreamSynchronize(stream);
+
+        double max_err = 0.0;
+        if (dt == DataType::kFLOAT) {
+            std::vector<float> got(ref.size());
+            cudaMemcpy(got.data(), d_out.get(), d_out.size(), cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < ref.size(); ++i) {
+                EXPECT_TRUE(std::isfinite(got[i]), "DCNv2 FP32 output non-finite");
+                max_err = std::max(max_err, std::fabs(static_cast<double>(got[i]) - ref[i]));
+            }
+        } else {
+            std::vector<__half> got(ref.size());
+            cudaMemcpy(got.data(), d_out.get(), d_out.size(), cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < ref.size(); ++i) {
+                float fv = __half2float(got[i]);
+                EXPECT_TRUE(std::isfinite(fv), "DCNv2 FP16 output non-finite");
+                max_err = std::max(max_err, std::fabs(static_cast<double>(fv) - ref[i]));
+            }
+        }
+        EXPECT_TRUE(max_err < tol, label);
+        return true;
+    };
+
+    bool ok = run_case(DataType::kFLOAT, 1e-4, "DCNv2 FP32 parity failed") &&
+              run_case(DataType::kHALF, 2e-2, "DCNv2 FP16 parity failed");
+    plugin.terminate();
+    cudaStreamDestroy(stream);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1719,6 +1880,7 @@ int main() {
     RunTest("TestDfaPluginParityFp32AndFp16", TestDfaPluginParityFp32AndFp16);
     RunTest("TestSparseInstanceBankAndTracking", TestSparseInstanceBankAndTracking);
     RunTest("TestLiveSparse4DTrackingEngineAndVis", TestLiveSparse4DTrackingEngineAndVis);
+    RunTest("TestModulatedDeformConv2dPluginParity", TestModulatedDeformConv2dPluginParity);
 
     std::printf("================================================================================\n");
     std::printf("Result: %d passed, %d failed\n", g_passed, g_failed);

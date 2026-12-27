@@ -28,6 +28,7 @@ struct Sparse4DConfig {
     bool legacy_yaw_projection = true;  // true = exact Horizon/SparseEnd2End pretrained weight parity
     bool convert_lidar_to_ego = true;   // true = convert decoded boxes to unified Ego frame (bottom-center z)
     float max_det_radius = 0.0f;        // <= 0 = disabled
+    int max_queue_length = -1;          // Sparse4D v1 H=4 feature queue cap (-1 = engine default, 0 = force H=1)
 };
 
 struct Sparse4DTemporalInputs {

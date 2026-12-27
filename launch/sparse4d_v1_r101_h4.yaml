@@ -1,0 +1,31 @@
+# Sparse4D v1 (ResNet101-DCNv2, 640x1600, Full H=4 Temporal Feature Queue) Single-Engine TensorRT 10.9
+TestNuscenes: false
+is_result_save: false
+debug_file_save_path: c++_output/sparse4d_v1_h4/
+
+N: 6
+H: 900
+W: 1600
+
+cams:
+  - CAM_FRONT
+  - CAM_FRONT_RIGHT
+  - CAM_FRONT_LEFT
+  - CAM_BACK
+  - CAM_BACK_LEFT
+  - CAM_BACK_RIGHT
+
+ModelConfig: cfgs/sparse4d_v1_r101_h4.yaml
+EngineFile: model/sparse4d_v1_r101_h4_fp16.engine
+CamConfig: sample0/sample0000.yaml
+OutputLidarBox: c++_output/sparse4d_v1_h4/lidarbox.txt
+dataset_info: data/nuscenes_mini_val
+OutputDir: c++_output/sparse4d_v1_h4_mini_val
+
+sample:
+  CAM_FRONT: sample0/imgs/CAM_FRONT.jpg
+  CAM_FRONT_RIGHT: sample0/imgs/CAM_FRONT_RIGHT.jpg
+  CAM_FRONT_LEFT: sample0/imgs/CAM_FRONT_LEFT.jpg
+  CAM_BACK: sample0/imgs/CAM_BACK.jpg
+  CAM_BACK_LEFT: sample0/imgs/CAM_BACK_LEFT.jpg
+  CAM_BACK_RIGHT: sample0/imgs/CAM_BACK_RIGHT.jpg
