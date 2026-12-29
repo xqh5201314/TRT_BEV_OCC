@@ -290,18 +290,27 @@ class DepthReweightModuleV1(nn.Module):
             nn.Linear(embed_dims, len(depths)),
         )
 
-    def forward(self, features: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
-        # anchor: [B, Q, 11] -> reference depth of anchor center [B, Q, 1, 1]
+    def compute_depth_weights(self, anchor: torch.Tensor) -> torch.Tensor:
+        # anchor: [B, Q, 11] -> returns normalized depth weights [B, Q, 1, 12] (weights / scale)
         ref_d = torch.sqrt(
             anchor[..., 0:1] * anchor[..., 0:1] + anchor[..., 1:2] * anchor[..., 1:2] + 1e-12
         ).unsqueeze(-2)
         ref_d = torch.clamp(ref_d, min=self.min_depth + 1e-5, max=self.max_depth - 1e-5)
         weights = 1.0 - torch.abs(ref_d - self.depths) / self.depth_interval  # [B, Q, 1, 12]
         top2 = torch.topk(weights, 2, dim=-1).values  # [B, Q, 1, 2]
-        weights = torch.where(weights >= top2[..., 1:2], weights, torch.zeros_like(weights))
+        weights = (weights >= top2[..., 1:2]).to(weights.dtype) * weights
         scale = top2[..., 0:1] * top2[..., 0:1] + top2[..., 1:2] * top2[..., 1:2]
+        return weights / scale
+
+    def forward(
+        self,
+        features: torch.Tensor,
+        anchor: torch.Tensor,
+        prebaked_depth_w: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        dw = prebaked_depth_w if prebaked_depth_w is not None else self.compute_depth_weights(anchor)
         conf = torch.softmax(self.depth_fc(features), dim=-1)  # [B, Q, 13, 12]
-        conf = torch.sum(weights * conf, dim=-1, keepdim=True) / scale  # [B, Q, 13, 1]
+        conf = torch.sum(dw * conf, dim=-1, keepdim=True)      # [B, Q, 13, 1]
         return features * conf
 
 
@@ -380,8 +389,11 @@ class SparseBox3DKeyPointsGeneratorV1(nn.Module):
         shifted = key_points - vel.unsqueeze(-2) * dt.reshape(-1, 1, 1, 1)  # [1, Q, 13, 3]
         rot = T_cur2temp[:, :3, :3]  # [1, 3, 3]
         trans = T_cur2temp[:, :3, 3]  # [1, 3]
-        # [1, Q, 13, 3] @ [1, 3, 3]^T + [1, 1, 1, 3]
-        return torch.matmul(shifted, rot.transpose(-2, -1).unsqueeze(1)) + trans.reshape(-1, 1, 1, 3)
+        bs, q, num_pts, _ = shifted.shape
+        return (
+            torch.matmul(shifted.reshape(bs, q * num_pts, 3), rot.transpose(-2, -1)).reshape(bs, q, num_pts, 3)
+            + trans.reshape(bs, 1, 1, 3)
+        )
 
     @staticmethod
     def project_anchor_to_temp(
@@ -432,12 +444,22 @@ class DeformableFeatureAggregationV1(nn.Module):
         )
 
     @staticmethod
+    def project_points_qpc(key_points: torch.Tensor, lidar2img: torch.Tensor, image_wh: torch.Tensor) -> torch.Tensor:
+        """TRT 8.5 & TRT 10.9 safe 3D->2D projection via pure 3D MatMul + Add -> [B, Q, Pts, Cams, 2]."""
+        bs, q, num_pts, _ = key_points.shape
+        num_cams = lidar2img.shape[1]
+        p_rot = lidar2img[:, :, :3, :3].permute(0, 3, 1, 2).reshape(bs, 3, num_cams * 3)
+        p_trans = lidar2img[:, :, :3, 3].reshape(bs, 1, 1, num_cams, 3)
+        pts_2d = (
+            torch.matmul(key_points.reshape(bs, q * num_pts, 3), p_rot).reshape(bs, q, num_pts, num_cams, 3)
+            + p_trans
+        )
+        pts_uv = pts_2d[..., :2] / torch.clamp(pts_2d[..., 2:3], min=1e-5)
+        return pts_uv / image_wh.reshape(bs, 1, 1, num_cams, 2)
+
+    @staticmethod
     def project_points(key_points: torch.Tensor, lidar2img: torch.Tensor, image_wh: torch.Tensor) -> torch.Tensor:
-        pts_ext = torch.cat([key_points, torch.ones_like(key_points[..., :1])], dim=-1)
-        pts_2d = torch.matmul(lidar2img[:, :, None, None], pts_ext[:, None, ..., None])[..., 0]
-        pts_2d = pts_2d[..., :2] / torch.clamp(pts_2d[..., 2:3], min=1e-5)
-        pts_2d = pts_2d / image_wh[:, :, None, None]
-        return pts_2d  # [B, Cams, Q, Pts, 2]
+        return DeformableFeatureAggregationV1.project_points_qpc(key_points, lidar2img, image_wh).permute(0, 3, 1, 2, 4)
 
 
 class SparseBox3DRefinementModuleV1(nn.Module):
@@ -593,6 +615,27 @@ class UnifiedSparse4Dv1Onnx(nn.Module):
         self.register_buffer("init_instance_feature", self.head.instance_bank.instance_feature.detach().unsqueeze(0).clone())
         self.register_buffer("init_anchor", self.head.instance_bank.anchor.detach().unsqueeze(0).clone())
 
+        # Pre-bake Layer 0 all-constant computations (anchor_encoder, gnn_0, norm_0, kps_0, weights_0)
+        # in exact PyTorch FP32 so TensorRT 8.5's Myelin constant-folder never sees all-constant
+        # Transformer / rotation subgraphs (which it silently miscompiles) and both TRT 8.5 & 10.9
+        # skip redundant per-frame Layer-0 GNN/Norm/AnchorEncoder compute!
+        with torch.no_grad():
+            init_anchor_embed = self.head.anchor_encoder(self.init_anchor).detach().clone()
+            q0 = self.init_instance_feature + init_anchor_embed
+            feat_gnn0 = self._explicit_mha_fn(
+                self.head.layers[0], q0, q0, self.init_instance_feature, identity=self.init_instance_feature
+            )
+            init_feat_0 = self.head.layers[1](feat_gnn0).detach().clone()
+            layer2 = self.head.layers[2]
+            init_kps_0 = layer2.kps_generator.generate_cur(self.init_anchor, init_feat_0).detach().clone()
+            init_weights_0 = layer2.get_weights(init_feat_0, init_anchor_embed).detach().clone()
+            init_depth_w_0 = self.head.depth_module.compute_depth_weights(self.init_anchor).detach().clone()
+        self.register_buffer("init_anchor_embed", init_anchor_embed)
+        self.register_buffer("init_feat_0", init_feat_0)
+        self.register_buffer("init_kps_0", init_kps_0)
+        self.register_buffer("init_weights_0", init_weights_0)
+        self.register_buffer("init_depth_w_0", init_depth_w_0)
+
     def _sample_single_frame_dfa(
         self,
         dfa_layer: DeformableFeatureAggregationV1,
@@ -603,14 +646,16 @@ class UnifiedSparse4Dv1Onnx(nn.Module):
         instance_feature: torch.Tensor,
         lidar2img: torch.Tensor,
         image_wh: torch.Tensor,
+        prebaked_weights: Optional[torch.Tensor] = None,
+        prebaked_depth_w: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # key_points: [1, Q, 13, 3], mc_ms_feat: [1, num_feat, 256]
         bs, q_num, num_pts = key_points.shape[:3]
-        weights = dfa_layer.get_weights(instance_feature, anchor_embed)  # [1, Q, 6, 4, 13, 8]
-        pts_2d = dfa_layer.project_points(key_points, lidar2img, image_wh)  # [1, 6, Q, 13, 2]
+        weights = prebaked_weights if prebaked_weights is not None else dfa_layer.get_weights(instance_feature, anchor_embed)  # [1, Q, 6, 4, 13, 8]
+        pts_2d_qpc = dfa_layer.project_points_qpc(key_points, lidar2img, image_wh)  # [1, Q, 13, 6, 2]
 
         # Merge (Q, Pts) -> Q*Pts with num_pts_eff=1 so DeformableAttentionAggrPlugin returns [1, Q*13, 256]!
-        pts_2d_flat = pts_2d.permute(0, 2, 3, 1, 4).contiguous().reshape(bs, q_num * num_pts, 1, self.num_cams, 2)
+        pts_2d_flat = pts_2d_qpc.reshape(bs, q_num * num_pts, 1, self.num_cams, 2)
         weights_flat = (
             weights.permute(0, 1, 4, 2, 3, 5)
             .contiguous()
@@ -620,7 +665,7 @@ class UnifiedSparse4Dv1Onnx(nn.Module):
             mc_ms_feat, self.spatial_shapes, self.scale_start_index, pts_2d_flat, weights_flat
         )  # [1, Q*13, 256]
         sampled = sampled.reshape(bs, q_num, num_pts, self.embed_dims)
-        return self.head.depth_module(sampled, anchor)
+        return self.head.depth_module(sampled, anchor, prebaked_depth_w=prebaked_depth_w)
 
     def forward(
         self,
@@ -640,14 +685,16 @@ class UnifiedSparse4Dv1Onnx(nn.Module):
         col_feats = [f.reshape(1, self.num_cams, f.shape[1], -1) for f in feats]
         curr_mc_ms_feat = torch.cat(col_feats, dim=-1).permute(0, 1, 3, 2).flatten(1, 2).contiguous()  # [1, 127500, 256]
 
-        instance_feature = self.init_instance_feature
+        # Layer 0 gnn + norm + anchor_encoder are pre-baked in self.init_feat_0 / self.init_anchor_embed!
+        instance_feature = self.init_feat_0
         anchor = self.init_anchor
-        anchor_embed = self.head.anchor_encoder(anchor)
+        anchor_embed = self.init_anchor_embed
         zero_dt = torch.zeros_like(time_interval)
         use_hist = self.max_queue_len > 0 and hist_feats is not None
 
         cls_out = None
-        for i, op in enumerate(self.head.operation_order):
+        for i in range(2, len(self.head.operation_order)):
+            op = self.head.operation_order[i]
             layer = self.head.layers[i]
             if op == "gnn":
                 q_in = instance_feature + anchor_embed
@@ -655,7 +702,7 @@ class UnifiedSparse4Dv1Onnx(nn.Module):
             elif op == "norm" or op == "ffn":
                 instance_feature = layer(instance_feature)
             elif op == "deformable":
-                key_points = layer.kps_generator.generate_cur(anchor, instance_feature)  # [1, Q, 13, 3]
+                key_points = self.init_kps_0 if i == 2 else layer.kps_generator.generate_cur(anchor, instance_feature)  # [1, Q, 13, 3]
                 features = torch.zeros(
                     (1, self.num_anchor, layer.num_pts, self.embed_dims),
                     dtype=curr_mc_ms_feat.dtype,
@@ -663,13 +710,17 @@ class UnifiedSparse4Dv1Onnx(nn.Module):
                 )
 
                 if use_hist:
-                    has_any = torch.zeros((1,), dtype=torch.bool, device=curr_mc_ms_feat.device)
+                    has_any_f = torch.zeros((1, 1, 1, 1), dtype=curr_mc_ms_feat.dtype, device=curr_mc_ms_feat.device)
                     for s in range(self.max_queue_len):
                         dt_s = hist_time_intervals[s : s + 1]  # [1]
                         T_s = hist_T_cur2temp[s : s + 1]       # [1, 4, 4]
                         l2i_s = hist_lidar2img[s : s + 1]      # [1, 6, 4, 4]
                         feat_s = hist_feats[s : s + 1]         # [1, 127500, 256]
-                        valid_s = hist_valid_mask[s : s + 1] > 0  # [1] bool
+                        valid_f = (
+                            torch.clamp(hist_valid_mask[s : s + 1], min=0, max=1)
+                            .to(curr_mc_ms_feat.dtype)
+                            .reshape(1, 1, 1, 1)
+                        )
 
                         kps_s = layer.kps_generator.project_kps_to_temp(key_points, anchor, T_s, dt_s)
                         anc_s = layer.kps_generator.project_anchor_to_temp(anchor, T_s, dt_s)
@@ -678,13 +729,15 @@ class UnifiedSparse4Dv1Onnx(nn.Module):
                             layer, feat_s, kps_s, anc_s, anc_emb_s, instance_feature, l2i_s, image_wh
                         )
                         fused_s = layer.temp_module(features, f_s, dt_s)
-                        cand_s = torch.where(has_any.reshape(1, 1, 1, 1), fused_s, f_s)
-                        features = torch.where(valid_s.reshape(1, 1, 1, 1), cand_s, features)
-                        has_any = has_any | valid_s
+                        cand_s = has_any_f * fused_s + (1.0 - has_any_f) * f_s
+                        features = valid_f * cand_s + (1.0 - valid_f) * features
+                        has_any_f = torch.clamp(has_any_f + valid_f, max=1.0)
 
                 # Current frame (always passed through temp_module with dt=0; when no history, features==0!)
                 f_cur = self._sample_single_frame_dfa(
-                    layer, curr_mc_ms_feat, key_points, anchor, anchor_embed, instance_feature, lidar2img, image_wh
+                    layer, curr_mc_ms_feat, key_points, anchor, anchor_embed, instance_feature, lidar2img, image_wh,
+                    prebaked_weights=(self.init_weights_0 if i == 2 else None),
+                    prebaked_depth_w=(self.init_depth_w_0 if i == 2 else None),
                 )
                 features = layer.temp_module(features, f_cur, zero_dt)
                 agg = features.sum(dim=2)  # [1, Q, 256]

@@ -1058,7 +1058,9 @@ int main(int argc, char *argv[]) {
             // Sparse4D FP16 precision guard: pin only overflow-prone Div/Exp/Recip/Pow ops to FP32
             // (e.g. perspective z-clamp 1/1e-5 > FP16_MAX=65504 and exp(ln_dims)), letting LayerNorm/
             // Softmax/MatMul/Conv/DFA fuse natively in FP16 without excessive Reformat copies!
-            if (is_sparse4d_net) {
+            // Note: on TRT 8.5 Explicit Q/DQ, Myelin rejects manual setPrecision inside ForeignNodes.
+            const bool trt8_explicit_qdq = (NV_TENSORRT_MAJOR < 10) && use_int8 && HasExplicitQDQ(network.get());
+            if (is_sparse4d_net && !trt8_explicit_qdq) {
                 config->setFlag(BuilderFlag::kPREFER_PRECISION_CONSTRAINTS);
                 int guarded = 0;
                 for (int i = 0; i < network->getNbLayers(); ++i) {

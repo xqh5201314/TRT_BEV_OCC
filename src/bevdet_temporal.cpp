@@ -414,7 +414,10 @@ Status BEVDet::UpdateSceneCalibration(const camParams& param) {
         const int idx = buffer_map[name];
         const size_t bytes = vec.size() * sizeof(int);
         TRT_RETURN_IF_ERROR(trt_buffers_[idx].Reserve(bytes, false));
-        if (!trt_context->setInputShape(name.c_str(), nvinfer1::Dims{1, {static_cast<int64_t>(vec.size())}})) {
+        nvinfer1::Dims d1{};
+        d1.nbDims = 1;
+        d1.d[0] = static_cast<int32_t>(vec.size());
+        if (!trt_context->setInputShape(name.c_str(), d1)) {
             return Status::IncompatibleEngine("setInputShape failed during calibration update for '" + name + "'");
         }
         if (!trt_context->setTensorAddress(name.c_str(), trt_buffers_[idx].data())) {

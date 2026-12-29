@@ -583,8 +583,13 @@ Status BEVDet::InitEngine(const std::string& engine_file) {
         }
     }
 
-    if (!trt_context->allInputDimensionsSpecified()) {
-        return Status::IncompatibleEngine("Not all TensorRT input dimensions were specified");
+    for (int i = 0; i < nb_io; ++i) {
+        const char* tname = tensor_names_[i].c_str();
+        if (trt_engine->getTensorIOMode(tname) == nvinfer1::TensorIOMode::kINPUT &&
+            HasDynamicDim(trt_context->getTensorShape(tname))) {
+            return Status::IncompatibleEngine(
+                "Unresolved TensorRT input dimension for '" + tensor_names_[i] + "'");
+        }
     }
 
     for (int i = 0; i < nb_io; ++i) {

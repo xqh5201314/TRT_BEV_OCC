@@ -121,8 +121,8 @@ bool TestStatusAndManifest() {
     EXPECT_TRUE(!loaded.value().ValidateAgainstRuntime(0, "deadbeefcafebabe").ok(), "Config digest mismatch must fail");
 
     EngineManifest bad_trt = loaded.value();
-    bad_trt.trt_version = 8501;
-    EXPECT_TRUE(!bad_trt.ValidateAgainstRuntime(0).ok(), "TRT 8.5 manifest must fail on TRT 10.9");
+    bad_trt.trt_version = (NV_TENSORRT_MAJOR < 10) ? 100900 : 8501;
+    EXPECT_TRUE(!bad_trt.ValidateAgainstRuntime(0).ok(), "Mismatched TRT version manifest must fail");
 
     EngineManifest bad_abi = loaded.value();
     bad_abi.plugin_abi = 999;
@@ -509,8 +509,10 @@ bool TestBEVPoolV2PluginParity() {
     PluginTensorDesc in_desc[7]{}, out_desc[1]{};
     in_desc[0].dims = Dims4{N, D, H, W};
     in_desc[1].dims = Dims4{N, H, W, C};
-    in_desc[2].dims = in_desc[3].dims = in_desc[4].dims = Dims{1, {static_cast<int64_t>(ranks_bev.size())}};
-    in_desc[5].dims = in_desc[6].dims = Dims{1, {static_cast<int64_t>(interval_starts.size())}};
+    Dims d_valid{}; d_valid.nbDims = 1; d_valid.d[0] = static_cast<int32_t>(ranks_bev.size());
+    Dims d_uniq{};  d_uniq.nbDims = 1;  d_uniq.d[0] = static_cast<int32_t>(interval_starts.size());
+    in_desc[2].dims = in_desc[3].dims = in_desc[4].dims = d_valid;
+    in_desc[5].dims = in_desc[6].dims = d_uniq;
     out_desc[0].dims = Dims4{1, bev_h, bev_w, C};
     for (int i = 0; i < 7; ++i) in_desc[i].format = TensorFormat::kLINEAR;
     out_desc[0].format = TensorFormat::kLINEAR;
@@ -1148,7 +1150,11 @@ bool TestPureCppVisualizer() {
 // ============================================================================
 bool TestLivePerceptionEngineSdk() {
     using namespace trt_bev_occ;
+#if NV_TENSORRT_MAJOR < 10
+    const std::string engine_path = SrcPath("engine_trt8/bevdet_r50_fp16.engine");
+#else
     const std::string engine_path = SrcPath("engine/bevdet_r50_fp16.engine");
+#endif
     const std::string cfg_path = SrcPath("cfgs/bevdet-oh.yaml");
     if (!FileExists(engine_path) || !FileExists(cfg_path)) {
         std::printf("  [SKIP] %s not present\n", engine_path.c_str());
@@ -1618,7 +1624,11 @@ bool TestSparseInstanceBankAndTracking() {
 // ============================================================================
 bool TestLiveSparse4DTrackingEngineAndVis() {
     using namespace trt_bev_occ;
+#if NV_TENSORRT_MAJOR < 10
+    const std::string engine_path = SrcPath("engine_trt8/sparse4d_v3_r50_fp16.engine");
+#else
     const std::string engine_path = SrcPath("model/sparse4d_v3_r50_fp16.engine");
+#endif
     const std::string cfg_path = SrcPath("cfgs/sparse4d_v3_r50.yaml");
     if (!FileExists(engine_path) || !FileExists(cfg_path)) {
         std::printf("  [SKIP] %s not present\n", engine_path.c_str());

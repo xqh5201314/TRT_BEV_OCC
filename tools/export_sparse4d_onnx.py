@@ -493,6 +493,21 @@ class UnifiedSparse4DOnnx(nn.Module):
         self.register_buffer("scale_start_index", start_idx.to(torch.int32))
         self.register_buffer("init_instance_feature", ib.instance_feature.detach().unsqueeze(0).clone())
         self.register_buffer("init_anchor", ib.anchor.detach().unsqueeze(0).clone())
+        # Pre-bake Layer 0 constant anchor_embed & key_points in exact PyTorch FP32.
+        # Eliminates all-constant compute subgraphs that TensorRT 8.5's Myelin constant-folder
+        # silently miscompiles (while also saving Layer 0 runtime compute on TRT 8.5 & TRT 10.9).
+        with torch.no_grad():
+            init_anchor_embed = self.head.anchor_encoder(self.init_anchor).detach().clone()
+            init_kps_0 = None
+            if len(self.head.operation_order) > 0 and self.head.operation_order[0] == "deformable":
+                init_kps_0 = _kps_generate_scatterfree(
+                    self.head.layers[0].kps_generator, self.init_anchor, self.init_instance_feature
+                ).detach().clone()
+        self.register_buffer("init_anchor_embed", init_anchor_embed)
+        if init_kps_0 is not None:
+            self.register_buffer("init_kps_0", init_kps_0)
+        else:
+            self.init_kps_0 = None
         if self.num_temp > 0:
             pad_bias = torch.zeros((1, 1, 1, self.num_anchor), dtype=torch.float32)
             pad_bias[:, :, :, self.num_temp :] = -1.0e4
@@ -529,6 +544,27 @@ class UnifiedSparse4DOnnx(nn.Module):
             k_in = key + key_pos
             return _explicit_mha(layer, q_in, k_in, value, identity=query, key_padding_bias=key_padding_bias)
 
+    @staticmethod
+    def _project_points_3d_matmul(
+        key_points: torch.Tensor,  # [B, Q, Pts, 3]
+        lidar2img: torch.Tensor,   # [B, Cams, 4, 4]
+        image_wh: torch.Tensor,    # [B, Cams, 2]
+    ) -> torch.Tensor:
+        """TRT 8.5 & TRT 10.9 safe 3D->2D projection via pure 3D MatMul + Add.
+        Avoids ONNX ConstantOfShape(1.0) and 6D double-broadcasted MatMul (which drops
+        the translation column in TensorRT 8.5) and directly emits [B, Q, Pts, Cams, 2].
+        """
+        bs, q, num_pts, _ = key_points.shape
+        num_cams = lidar2img.shape[1]
+        p_rot = lidar2img[:, :, :3, :3].permute(0, 3, 1, 2).reshape(bs, 3, num_cams * 3)
+        p_trans = lidar2img[:, :, :3, 3].reshape(bs, 1, 1, num_cams, 3)
+        pts_2d = (
+            torch.matmul(key_points.reshape(bs, q * num_pts, 3), p_rot).reshape(bs, q, num_pts, num_cams, 3)
+            + p_trans
+        )
+        pts_uv = pts_2d[..., :2] / torch.clamp(pts_2d[..., 2:3], min=1e-5)
+        return pts_uv / image_wh.reshape(bs, 1, 1, num_cams, 2)
+
     def forward(
         self,
         img: torch.Tensor,              # [N_cams, 3, H, W]
@@ -556,7 +592,7 @@ class UnifiedSparse4DOnnx(nn.Module):
         bs = 1
         instance_feature = self.init_instance_feature
         anchor = self.init_anchor
-        anchor_embed = self.head.anchor_encoder(anchor)
+        anchor_embed = self.init_anchor_embed
 
         is_temporal = self.num_temp > 0 and temp_instance_feature is not None and temp_anchor is not None
         if is_temporal:
@@ -611,12 +647,14 @@ class UnifiedSparse4DOnnx(nn.Module):
             elif op == "norm" or op == "ffn":
                 instance_feature = layer(instance_feature)
             elif op == "deformable":
-                key_points = _kps_generate_scatterfree(layer.kps_generator, anchor, instance_feature)
+                key_points = (
+                    self.init_kps_0
+                    if (i == 0 and self.init_kps_0 is not None)
+                    else _kps_generate_scatterfree(layer.kps_generator, anchor, instance_feature)
+                )
                 weights = layer._get_weights(instance_feature, anchor_embed, metas)
-                points_2d = (
-                    layer.project_points(key_points, metas["lidar2img"], metas["image_wh"])
-                    .permute(0, 2, 3, 1, 4)
-                    .reshape(bs, self.num_anchor, layer.num_pts, layer.num_cams, 2)
+                points_2d = self._project_points_3d_matmul(
+                    key_points, metas["lidar2img"], metas["image_wh"]
                 )
                 weights = (
                     weights.permute(0, 1, 4, 2, 3, 5)
@@ -1038,6 +1076,97 @@ def verify_v1_h4_parity(wrapper, device: torch.device) -> None:
     print("[Parity-v1] PASSED: H=4 masked static graph is bit-exact across queue_len=0,1,2,3!\n")
 
 
+def _canonicalize_qdq_constants(onnx_path: Path) -> None:
+    """Canonicalize Q/DQ scale & zero_point inputs into shared per-pair Constant nodes.
+
+    PyTorch ONNX export deduplicates equal FP32 scales and INT8 zero-points across residual
+    branches using Identity chains, which triggers TRT 8.5 qdqGraphOptimizer / symbolicPattern
+    internal errors. Emitting direct shared (scale, zp) Constant nodes per Q->DQ pair (matching
+    NVIDIA ModelOpt) ensures 100% compatibility with BOTH TensorRT 8.5 and TensorRT 10.9.
+    """
+    import onnx
+    from onnx import helper, numpy_helper
+
+    model = onnx.load(str(onnx_path))
+    graph = model.graph
+    vals = {init.name: numpy_helper.to_array(init) for init in graph.initializer}
+    for node in graph.node:
+        if node.op_type == "Constant" and len(node.attribute) > 0:
+            vals[node.output[0]] = numpy_helper.to_array(node.attribute[0].t)
+
+    # Trace Identity chains so every deduplicated scale / zero_point resolves to its numpy array
+    qdq_refs = set()
+    for node in graph.node:
+        if node.op_type in ("QuantizeLinear", "DequantizeLinear"):
+            for inp in node.input[1:]:
+                qdq_refs.add(inp)
+
+    changed = True
+    identity_qdq_outs = set()
+    while changed:
+        changed = False
+        for node in graph.node:
+            if node.op_type == "Identity" and len(node.input) == 1 and node.input[0] in vals:
+                out_name = node.output[0]
+                if out_name not in vals:
+                    vals[out_name] = vals[node.input[0]]
+                    changed = True
+                if out_name in qdq_refs or any(inp == out_name for inp in qdq_refs):
+                    identity_qdq_outs.add(out_name)
+
+    # Mark all Identity nodes whose output is ONLY consumed by Q/DQ (or another such Identity)
+    consumer_ops = {}
+    for node in graph.node:
+        for inp in node.input:
+            consumer_ops.setdefault(inp, set()).add(node.op_type)
+
+    new_nodes = []
+    q_pair_consts = {}
+    const_idx = 0
+    for node in graph.node:
+        if node.op_type == "Identity" and len(node.input) == 1:
+            ops = consumer_ops.get(node.output[0], set())
+            if ops and ops.issubset({"QuantizeLinear", "DequantizeLinear", "Identity"}) and node.output[0] in vals:
+                continue
+        if node.op_type == "Constant" and (
+            node.name.startswith("/qdq_zp_const_") or node.name.startswith("/qdq_s_") or node.name.startswith("/qdq_z_")
+        ):
+            continue
+
+        if node.op_type == "QuantizeLinear" and len(node.input) >= 3 and node.input[1] in vals and node.input[2] in vals:
+            s_arr = np.asarray(vals[node.input[1]], dtype=np.float32)
+            z_arr = np.asarray(vals[node.input[2]], dtype=np.int8)
+            sn = f"/qdq_s_{const_idx}"
+            zn = f"/qdq_z_{const_idx}"
+            const_idx += 1
+            new_nodes.append(helper.make_node("Constant", [], [sn], name=sn, value=numpy_helper.from_array(s_arr)))
+            new_nodes.append(helper.make_node("Constant", [], [zn], name=zn, value=numpy_helper.from_array(z_arr)))
+            node.input[1] = sn
+            node.input[2] = zn
+            q_pair_consts[node.output[0]] = (sn, zn)
+            new_nodes.append(node)
+        elif node.op_type == "DequantizeLinear" and len(node.input) >= 3 and node.input[0] in q_pair_consts:
+            sn, zn = q_pair_consts[node.input[0]]
+            node.input[1] = sn
+            node.input[2] = zn
+            new_nodes.append(node)
+        else:
+            new_nodes.append(node)
+
+    used_inputs = set()
+    for node in new_nodes:
+        for inp in node.input:
+            used_inputs.add(inp)
+
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+    kept_inits = [init for init in graph.initializer if init.name in used_inputs]
+    del graph.initializer[:]
+    graph.initializer.extend(kept_inits)
+    onnx.save(model, str(onnx_path))
+    print(f"[ExportSparse4D] Canonicalized {const_idx} Q/DQ (scale, zp) Constant pairs (TRT 8.5 + TRT 10.9 compatible)")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Export unified single-engine Sparse4D v1/v2/v3 ONNX")
     parser.add_argument(
@@ -1162,6 +1291,8 @@ def main():
                 do_constant_folding=True,
                 verbose=False,
             )
+        if args.int8_qdq:
+            _canonicalize_qdq_constants(out_path)
 
         size_mb = out_path.stat().st_size / (1024.0 * 1024.0)
         print(f"[ExportSparse4D] Exported successfully: {out_path} ({size_mb:.2f} MB)")
@@ -1226,6 +1357,8 @@ def main():
             do_constant_folding=True,
             verbose=False,
         )
+    if args.int8_qdq:
+        _canonicalize_qdq_constants(out_path)
 
     size_mb = out_path.stat().st_size / (1024.0 * 1024.0)
     print(f"[ExportSparse4D] Exported successfully: {out_path} ({size_mb:.2f} MB)")

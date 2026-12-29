@@ -1,6 +1,6 @@
-# TRT_BEV_OCC (v2.2) — BEVDet · FlashOCC · Sparse4D (v1/v2/v3 + Tracking) 统一纯 C++17 / TensorRT 10.9 推理框架
+# TRT_BEV_OCC (v2.2) — BEVDet · FlashOCC · Sparse4D (v1/v2/v3 + Tracking) 统一纯 C++17 / TensorRT (8.5 & 10.9) 推理框架
 
-> 由 `TRT_FlashOcc` 全面演进的 **纯 C++17 / CUDA 12.8 / TensorRT 10.9** 统一自动驾驶视觉感知推理框架与共享库 SDK（`libtrt_bev_occ.so`）——单套运行时同时覆盖 **Dense BEV（BEVDet / BEVDet4D / FlashOCC M0–M3 / BEVDetOCC / Panoptic-FlashOCC / Joint Det3D+OCC）** 与 **Sparse Query（Sparse4D v1 H=4/H=1 · v2 · v3 + 端到端 3D 多目标跟踪 `track_id`）**，内置**零 Python 纯 C++17 可视化渲染器**（支持 3D 框 + 跟踪 ID 渲染，仅依赖 `zlib`）、**零外部依赖 CMake SDK 包导出**与 **16 项 CTest 算子数值对齐 / 实机并发集成测试套件**。
+> 由 `TRT_FlashOcc` 全面演进的 **纯 C++17 / 双版本 TensorRT（CUDA 12.8 + TRT 10.9.0.34 / CUDA 11.8 + TRT 8.5.1.7）** 统一自动驾驶视觉感知推理框架与共享库 SDK（`libtrt_bev_occ.so`）——单套源码零 warning 编译并覆盖 **全部 14 个 Dense BEV（BEVDet / BEVDet4D / FlashOCC M0–M3 / BEVDetOCC / Panoptic-FlashOCC / Joint Det3D+OCC）与 Sparse Query（Sparse4D v1 H=4/H=1 · v2 · v3 + 端到端 3D 多目标跟踪 `track_id`）模型**，内置**零 Python 纯 C++17 可视化渲染器**（支持 3D 框 + 跟踪 ID 渲染，仅依赖 `zlib`）、**零外部依赖 CMake SDK 包导出**与 **16 项双版本 CTest 算子数值对齐 / 实机并发集成测试套件**。
 
 ---
 
@@ -49,81 +49,103 @@
 
 ---
 
-## 实测性能与精度（CUDA 12.8 + TensorRT 10.9.0.34，RTX 3070 Laptop 8 GB）
+## 实测性能与精度（TensorRT 10.9.0.34 vs TensorRT 8.5.1.7，RTX 3070 Laptop 8 GB）
 
 ### 测试环境
 - **GPU**：NVIDIA GeForce RTX 3070 Laptop GPU（8 GB，GA104 `sm_86`，40 SMs）
-- **软件栈**：WSL2 Ubuntu、**CUDA 12.8.61**、**TensorRT 10.9.0.34**、`g++ 9.4.0`（C++17，**0 warning**）、`CMake 3.27.9`、`yaml-cpp`、`Eigen3`、`libjpeg-turbo`、`nvJPEG`、`zlib`
-- **内存与并发验证**：16/16 CTest、`BEVDet4D`、`FlashOCC-M2-4D-Stereo`、`Panoptic-FlashOCC-Tiny`、`Sparse4D-v3-R50`、`Sparse4D-v1-R101-H4` 全部通过 `compute-sanitizer --tool memcheck`（**0 errors**）；外部纯 C++17 消费工程 `find_package(TRT_BEV_OCC REQUIRED)` 零依赖编译运行通过。
+- **双版本软件栈（同一套源码零 warning 编译 + 16/16 CTest 全部通过）**：
+  - **TRT 10.9（主推）**：WSL2 Ubuntu、**CUDA 12.8.61**、**TensorRT 10.9.0.34**、`build/` + `engine/` + `model/`
+  - **TRT 8.5（全模型兼容）**：WSL2 Ubuntu、**CUDA 11.8.89**、**TensorRT 8.5.1.7**、`build_trt8/` + `engine_trt8/`
+  - **基础依赖**：`g++ 9.4.0`（C++17，**0 warning**）、`CMake 3.27.9`、`yaml-cpp`、`Eigen3`、`libjpeg-turbo`、`nvJPEG`、`zlib`
+- **双版本关键工程兼容与验证**：
+  - 全部 14 个模型在 **TRT 10.9** 与 **TRT 8.5** 上均已完成端到端实测与 81 帧 `nuScenes mini_val` 官方精度验证；16/16 CTest、`BEVDet4D`、`FlashOCC-M2-4D-Stereo`、`Panoptic-FlashOCC-Tiny`、`Sparse4D-v3-R50`、`Sparse4D-v1-R101-H4` 全部通过 `compute-sanitizer --tool memcheck`（**0 errors**）。
+  - **Sparse4D Layer 0 常量预烘焙**（[tools/export_sparse4d_onnx.py](tools/export_sparse4d_onnx.py) / [tools/sparse4d_v1_model.py](tools/sparse4d_v1_model.py)）：在 PyTorch 导出期预计算 `init_anchor_embed`、`init_kps_0`（以及 v1 的 `init_feat_0` / `init_weights_0` / `init_depth_w_0`），彻底规避 **TensorRT 8.5.1.7 Myelin 常量折叠误编译**（修复后 `v1 H4` 在 TRT 8.5 上从 `mAP 0.0944 → 0.4059` 与 TRT 10.9 达小数点后 4 位一致，同时提速 23%–42%）。
+  - **Sparse4D INT8 跨版本策略**：TRT 10.9 使用 **Explicit Q/DQ INT8**（60 层融合 Backbone/FPN）；TRT 8.5 因 Myelin 对 Transformer MHA + Explicit Q/DQ 存在内部限制，自动采用框架内置 **C++ Entropy2 INT8 PTQ**（225–284 层 Decoder/Head 锁 FP16，61 层 Backbone/FPN 走 INT8），81 帧精度与 TRT 10.9 基本持平（v2 `mAP 0.4286 vs 0.4265`、v3 `mAP 0.4493 vs 0.4564`）。
 
-### 1. 全模型家族 v2.2 实测总表（均启用 2×2 Bilinear GPU 预处理 + 零分配后处理）
+### 1. 全部 14 个模型双版本端到端速度对比（2×2 Bilinear GPU 预处理 + 零分配后处理）
 
-| 模型 / 精度 | 启动配置 | 输入分辨率 / 特性 | TRT10 引擎 | GPU `enqueueV3` | GPU `CUDA Graph` | 双缓冲端到端（含 6×1600×900 解码） |
-|---|---|---|---:|---:|---:|---:|
-| **Sparse4D-v3-R50 (FP16, 跟踪)** | [launch/sparse4d_v3_r50.yaml](launch/sparse4d_v3_r50.yaml) | `256×704` RGB, Q=900/K=600, `ScatterND`-free + `DFA` (Post `0.36 ms`) | 106.5 MB | 17.30 ms (57.6 FPS) | **15.20 ms (65.8 FPS, p95 15.37 ms)** | 24.11 ms (41.5 FPS)（含 6 路解码 + 300 跟踪框） |
-| **Sparse4D-v3-R50 (INT8 Q/DQ, 跟踪)** | [launch/sparse4d_v3_r50_int8.yaml](launch/sparse4d_v3_r50_int8.yaml) | `256×704` RGB, 60 层 Backbone/FPN INT8 + Decoder FP16 | **81.0 MB** | 16.06 ms (62.0 FPS) | **13.80 ms (72.5 FPS, p95 14.06 ms)** | **18.08 ms (55.3 FPS)**（CPU 双缓冲，1.16×） |
-| **Sparse4D-v2-R50 (FP16, 跟踪)** | [launch/sparse4d_v2_r50.yaml](launch/sparse4d_v2_r50.yaml) | `256×704` RGB, Q=900/K=600, 无 Quality 头 + 3D MOT | 90.2 MB | 15.70 ms (63.4 FPS) | **14.31 ms (69.9 FPS, p95 14.50 ms)** | **15.38 ms (65.0 FPS)**（CPU 双缓冲，92.2% 重叠） |
-| **Sparse4D-v2-R50 (INT8 Q/DQ, 跟踪)** | [launch/sparse4d_v2_r50_int8.yaml](launch/sparse4d_v2_r50_int8.yaml) | `256×704` RGB, 60 层 Backbone/FPN INT8 + Decoder FP16 | **64.7 MB** | 14.30 ms (69.6 FPS) | **12.81 ms (78.1 FPS, p95 12.97 ms)** | **13.88 ms (72.1 FPS)**（CPU 双缓冲，96.7% 重叠） |
-| **Sparse4D-v1-R101-H4 (FP16, 4f 时序)** | [launch/sparse4d_v1_r101_h4.yaml](launch/sparse4d_v1_r101_h4.yaml) | `640×1600` Caffe BGR, 26× DCNv2 + 3×62.3 MB FP16 队列 | 139.3 MB | **125.73 ms (8.0 FPS, min 123.96 ms)** | 132.26 ms (7.6 FPS) | **149.89 ms (6.7 FPS)**（CPU 双缓冲，含 6 路 1600×900 解码） |
-| **Sparse4D-v1-R101-H1 (FP16, 单帧)** | [launch/sparse4d_v1_r101_h1.yaml](launch/sparse4d_v1_r101_h1.yaml) | `640×1600` Caffe BGR, 26× DCNv2 + 单帧 DFA | 133.3 MB | 94.41 ms (10.6 FPS) | **93.40 ms (10.7 FPS, p95 94.01 ms)** | **95.23 ms (10.5 FPS)**（CPU 双缓冲，1.09× 加速） |
-| **BEVDet-R50 (1f, FP16)** | [launch/bevdet.yaml](launch/bevdet.yaml) | `256×704`, 1f, D=59, CUB NMS (0.78 ms) | 89 MB | 8.45 ms (118.3 FPS) | **8.21 ms (121.9 FPS)** | **9.17 ms (109.1 FPS)**（含 Det3D 解码，1.55×） |
-| **BEVDet4D-R50 (2f, FP16)** | [launch/bevdet_4d.yaml](launch/bevdet_4d.yaml) | `256×704`, 2f 时序 (`AlignBEV`+`GatherBEV`) | 105 MB | 9.43 ms (106.1 FPS) | **9.09 ms (110.0 FPS)** | **9.91 ms (100.9 FPS)**（含 Det3D 解码，92.3% 重叠） |
-| **M0: FlashOCC-R50-M0 (FP16)** | [launch/flashocc_m0.yaml](launch/flashocc_m0.yaml) | `256×704`, 1f, D=44, `TRT_FusedOccHead` | 81 MB | 8.80 ms (113.7 FPS) | **8.49 ms (117.8 FPS)** | **8.68 ms (115.2 FPS)**（1.59×，91.5% 重叠） |
-| **M0: FlashOCC-R50-M0 (INT8 Q/DQ)** | [launch/flashocc_m0_int8.yaml](launch/flashocc_m0_int8.yaml) | ModelOpt Explicit Q/DQ + ConvBN Fold | 49 MB | 7.64 ms (130.9 FPS) | **7.45 ms (134.3 FPS)** | **7.71 ms (129.8 FPS)**（1.65×，85.5% 重叠） |
-| **M1: FlashOCC-R50 (FP16)** | [launch/flashocc.yaml](launch/flashocc.yaml) | `256×704`, 1f, D=88, `TRT_FusedOccHead` | 90 MB | 12.63 ms (79.2 FPS) | **12.56 ms (79.6 FPS)** | **14.62 ms (68.4 FPS)**（1.25× 加速） |
-| **Panoptic-FlashOCC-Tiny (FP16)** | [launch/panoptic_flashocc_tiny.yaml](launch/panoptic_flashocc_tiny.yaml) | `256×704`, BEVDepth + 确定性全景 CUDA Graph | 94 MB | 10.37 ms (96.4 FPS) | **10.04 ms (99.6 FPS)** | **10.70 ms (93.5 FPS)**（1.50×，90.4% 重叠） |
-| **M2: FlashOCC-R50-4D-Stereo (FP16)** | [launch/flashocc_m2_4d_stereo.yaml](launch/flashocc_m2_4d_stereo.yaml) | `256×704`, 2f + 共享 Workspace `StereoCostVolume` | 117 MB | 19.26 ms (51.9 FPS) | **19.14 ms (52.2 FPS)** | **21.33 ms (46.9 FPS)**（81f 均值 **51.3 FPS**） |
-| **M3: FlashOCC-SwinB-4D-Stereo (FP16)** | [launch/flashocc_m3_4d_stereo.yaml](launch/flashocc_m3_4d_stereo.yaml) | `512×1408`, Swin-B 145M, 节省 ~276 MB 显存 | **319 MB** | 231.4 ms (min 176.4 ms) | — | 8 GB 显存单引擎 + 共享 TRT Workspace 稳定运行 |
+> 注：表中 `GPU 最佳` 为 `--bench` 实测 `CUDA Graph`（`M3` 与 `v1 H4` 为稳态 `enqueueV3`）耗时，双缓冲端到端包含 6 路 `1600×900` JPEG 解码；笔记本连续压测重模型时存在 TDP 温控降频（`v1 H4` 81 帧冷态稳态单帧约 `120–146 ms`）。
 
-### 2. 官方 nuScenes `v1.0-mini / mini_val`（81 帧未见真实运动序列）精度与 3D MOT 跟踪验证
+| 模型 / 精度 | 启动配置 | 分辨率 / 特性 | TRT 10.9 引擎 | **TRT 10.9 GPU 最佳** | **TRT 10.9 端到端流水线** | TRT 8.5 引擎 | **TRT 8.5 GPU 最佳** | **TRT 8.5 端到端流水线** |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| **M0: FlashOCC-R50-M0 (INT8 Q/DQ)** | [launch/flashocc_m0_int8.yaml](launch/flashocc_m0_int8.yaml) | `256×704`, 1f, Explicit Q/DQ | 49.0 MB | **7.22 ms (138.4 FPS)** | **7.42 ms (134.8 FPS)** | 46.0 MB | **7.53 ms (132.8 FPS)** | **7.75 ms (129.0 FPS)** |
+| **M0: FlashOCC-R50-M0 (FP16)** | [launch/flashocc_m0.yaml](launch/flashocc_m0.yaml) | `256×704`, 1f, D=44, `FusedOccHead` | 80.4 MB | **8.34 ms (119.9 FPS)** | **8.56 ms (116.8 FPS)** | 77.7 MB | **8.68 ms (115.2 FPS)** | **8.86 ms (112.9 FPS)** |
+| **BEVDet-R50 (1f, FP16)** | [launch/bevdet.yaml](launch/bevdet.yaml) | `256×704`, 1f, CUB 零分配 NMS | 88.6 MB | **8.22 ms (121.7 FPS)** | **9.02 ms (110.9 FPS)** | 86.1 MB | **8.62 ms (116.0 FPS)** | **9.48 ms (105.5 FPS)** |
+| **BEVDet4D-R50 (2f, FP16)** | [launch/bevdet_4d.yaml](launch/bevdet_4d.yaml) | `256×704`, 2f `AlignBEV`+`GatherBEV` | 104.4 MB | **9.12 ms (109.7 FPS)** | **9.97 ms (100.3 FPS)** | 101.6 MB | **9.64 ms (103.8 FPS)** | **10.55 ms (94.8 FPS)** |
+| **Panoptic-FlashOCC-Tiny (FP16)** | [launch/panoptic_flashocc_tiny.yaml](launch/panoptic_flashocc_tiny.yaml) | `256×704`, 确定性全景 CUDA Graph | 93.2 MB | **9.81 ms (101.9 FPS)** | **10.34 ms (96.7 FPS)** | 88.8 MB | **10.15 ms (98.6 FPS)** | **10.68 ms (93.6 FPS)** |
+| **M1: FlashOCC-R50 (FP16)** | [launch/flashocc.yaml](launch/flashocc.yaml) | `256×704`, 1f, D=88, `FusedOccHead` | 89.2 MB | **11.84 ms (84.5 FPS)** | **11.98 ms (83.5 FPS)** | 86.6 MB | **12.48 ms (80.1 FPS)** | **12.59 ms (79.4 FPS)** |
+| **Sparse4D-v2-R50 (INT8, 跟踪)** | [launch/sparse4d_v2_r50_int8.yaml](launch/sparse4d_v2_r50_int8.yaml) | `256×704`, Q/DQ (TRT10) / PTQ (TRT8) | 64.7 MB | **12.86 ms (77.8 FPS)** | **13.92 ms (71.8 FPS)** | 59.6 MB | **15.58 ms (64.2 FPS)** | **19.68 ms (50.8 FPS)** |
+| **Sparse4D-v2-R50 (FP16, 跟踪)** | [launch/sparse4d_v2_r50.yaml](launch/sparse4d_v2_r50.yaml) | `256×704`, Q=900/K=600 + 3D MOT | 90.2 MB | **14.43 ms (69.3 FPS)** | **15.30 ms (65.4 FPS)** | 84.2 MB | **18.62 ms (53.7 FPS)** | 32.94 ms (30.4 FPS) |
+| **Sparse4D-v3-R50 (INT8, 跟踪)** | [launch/sparse4d_v3_r50_int8.yaml](launch/sparse4d_v3_r50_int8.yaml) | `256×704`, Q/DQ (TRT10) / PTQ (TRT8) | 81.0 MB | **14.01 ms (71.4 FPS)** | **15.22 ms (65.7 FPS)** | 76.7 MB | **17.63 ms (56.7 FPS)** | 32.31 ms (30.9 FPS) |
+| **Sparse4D-v3-R50 (FP16, 跟踪)** | [launch/sparse4d_v3_r50.yaml](launch/sparse4d_v3_r50.yaml) | `256×704`, Q=900/K=600 + Quality + MOT | 106.5 MB | **15.85 ms (63.1 FPS)** | **17.78 ms (56.2 FPS)** | 99.7 MB | **19.24 ms (52.0 FPS)** | 33.98 ms (29.4 FPS) |
+| **M2: FlashOCC-R50-4D-Stereo (FP16)** | [launch/flashocc_m2_4d_stereo.yaml](launch/flashocc_m2_4d_stereo.yaml) | `256×704`, 2f + 共享 WS `StereoCostVol` | 116.8 MB | **18.68 ms (53.5 FPS)** | **17.47 ms (57.2 FPS)** | 114.7 MB | **19.69 ms (50.8 FPS)** | 28.94 ms (34.6 FPS) |
+| **Sparse4D-v1-R101-H1 (FP16, 单帧)** | [launch/sparse4d_v1_r101_h1.yaml](launch/sparse4d_v1_r101_h1.yaml) | `640×1600` BGR, 26× DCNv2 | 133.3 MB | **93.40 ms (10.7 FPS)** | **95.23 ms (10.5 FPS)** | 163.1 MB | **102.30 ms (9.8 FPS)** | **104.42 ms (9.6 FPS)** |
+| **Sparse4D-v1-R101-H4 (FP16, 4f 时序)** | [launch/sparse4d_v1_r101_h4.yaml](launch/sparse4d_v1_r101_h4.yaml) | `640×1600` BGR, 26× DCNv2 + 3f FP16 队列 | 139.3 MB | **125.73 ms (8.0 FPS)** | **149.89 ms (6.7 FPS)** | 136.0 MB | **181.68 ms (5.5 FPS)** | 254.86 ms (3.9 FPS) |
+| **M3: FlashOCC-SwinB-4D-Stereo (FP16)** | [launch/flashocc_m3_4d_stereo.yaml](launch/flashocc_m3_4d_stereo.yaml) | `512×1408`, Swin-B 145M, 省 276 MB 显存 | **319.0 MB** | **132.4 ms TRT** (218.2 ms 含解码) | 8 GB 显存单引擎稳定运行 | 448.2 MB | 382.0 ms TRT (471.3 ms 含解码) | 8 GB 显存单引擎稳定运行 |
+
+> **TRT 10.9 vs TRT 8.5 速度结论**：Dense CNN / BEV 模型（`FlashOCC M0–M2`、`BEVDet`、`Panoptic`）TRT 10.9 领先 **3%–6%**；Transformer / Attention / Swin 模型（`Sparse4D v2/v3`、`M3 Swin-B`）TRT 10.9 凭借新一代 Myelin MHA/Swin 融合领先 **1.2×–2.9×**，且引擎构建速度领先 **5×–10×**。
+
+### 2. 官方 nuScenes `v1.0-mini / mini_val`（81 帧未见真实运动序列）双版本精度对齐验证
 
 使用官方 `nuscenes-devkit`（`detection_cvpr_2019` & `tracking_nips_2019`）与物理 LiDAR + 2,320 个可见 GT 3D 框（`lidar_pts ≥ 5`）实测（注：`mini_val` 中 `trailer / construction_vehicle / barrier` 3 类 GT 数为 0，10 类平均 mAP 理论上限为 `0.7000`）：
 
-#### (a) 3D 目标检测（Official `NuScenesEval`）
-| 模型 / 精度 | 后端 / 预处理 | 官方 mAP ↑ | 官方 NDS ↑ | mATE ↓ | mAOE ↓ | mAVE ↓ | Car AP / AOE | Bus AP | Cone AP |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Sparse4D-v3-R50 (FP16)** | **TRT 10.9 单引擎 + Bilinear RGB** | **0.4583** | **0.4999** | **0.5835 m** | **0.5658** | 0.4060 | **0.724 / 0.067 (3.8°)** | 0.747 | 0.795 |
-| **Sparse4D-v3-R50 (INT8 Q/DQ)** | **TRT 10.9 Explicit Q/DQ + Bilinear** | **0.4564** | **0.4984** | 0.5843 m | 0.5701 | **0.4057** | **0.722 / 0.072 (4.1°)** | **0.754** | 0.799 |
-| **Sparse4D-v2-R50 (FP16)** | **TRT 10.9 单引擎 + Bilinear RGB** | **0.4291** | **0.4757** | 0.6209 m | 0.6156 | 0.4254 | 0.699 / 0.103 (5.9°) | 0.666 | **0.873** |
-| **Sparse4D-v2-R50 (INT8 Q/DQ)** | **TRT 10.9 Explicit Q/DQ + Bilinear** | **0.4265** | **0.4718** | 0.6198 m | 0.6402 | 0.4225 | 0.701 / 0.102 (5.8°) | 0.708 | 0.865 |
-| **Sparse4D-v1-R101-H4 (FP16)** | **TRT 10.9 DCNv2 + 4f GPU 队列 (640×1600)** | **0.4059** | **0.4501** | 0.7026 m | 0.6329 | 0.4380 | 0.700 / 0.092 (5.3°) | 0.519 | 0.854 |
-| **Sparse4D-v1-R101-H1 (FP16)** | **TRT 10.9 DCNv2 + 单帧 (640×1600)** | 0.3385 | 0.3689 | 0.7495 m | 0.7245 | 0.7517 | 0.592 / 0.123 (7.0°) | 0.493 | 0.640 |
-| **BEVDet-R50 (1f, FP16)** | **TRT 10.9 FP16 (CUB + Bilinear)** | 0.2992 | 0.3552 | 0.7308 m | 0.7326 | 0.7280 | 0.578 / — | — | 0.611 |
-| **BEVDet4D-R50 (2f, FP16)** | **TRT 10.9 FP16 (CUB + Bilinear)** | 0.2976 | 0.3764 | 0.7789 m | 0.6758 | 0.5095 | 0.597 / — | — | 0.633 |
+#### (a) 3D 目标检测（全部 8 个检测模型，Official `NuScenesEval`）
+| 模型 / 精度 | **TRT 10.9 mAP / NDS** | **TRT 8.5 mAP / NDS** | TRT 10.9 `mATE / mAVE` | TRT 8.5 `mATE / mAVE` | Car AP (TRT10 / TRT8) | Cone AP (TRT10 / TRT8) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Sparse4D-v3-R50 (FP16)** | **0.4583 / 0.4999** | **0.4552 / 0.4971** | 0.5835 m / 0.4060 | 0.5853 m / 0.4080 | 0.724 / **0.726** | 0.795 / 0.787 |
+| **Sparse4D-v3-R50 (INT8)** | **0.4564 / 0.4984** *(Q/DQ)* | **0.4493 / 0.4960** *(PTQ)* | 0.5843 m / 0.4057 | 0.5839 m / 0.4041 | 0.722 / **0.729** | 0.799 / 0.776 |
+| **Sparse4D-v2-R50 (FP16)** | **0.4291 / 0.4757** | **0.4303 / 0.4766** | 0.6209 m / 0.4254 | 0.6201 m / 0.4270 | 0.699 / **0.701** | 0.873 / **0.876** |
+| **Sparse4D-v2-R50 (INT8)** | **0.4265 / 0.4718** *(Q/DQ)* | **0.4286 / 0.4738** *(PTQ)* | 0.6198 m / 0.4225 | 0.6129 m / 0.4176 | 0.701 / 0.698 | 0.865 / **0.873** |
+| **Sparse4D-v1-R101-H4 (FP16)** | **0.4059 / 0.4501** | **0.4059 / 0.4500** | 0.7026 m / 0.4380 | 0.7030 m / 0.4377 | 0.700 / **0.701** | 0.854 / **0.859** |
+| **Sparse4D-v1-R101-H1 (FP16)** | **0.3385 / 0.3689** | **0.3387 / 0.3692** | 0.7495 m / 0.7517 | 0.7469 m / 0.7526 | 0.592 / 0.591 | 0.640 / **0.642** |
+| **BEVDet-R50 (1f, FP16)** | **0.2992 / 0.3552** | **0.2990 / 0.3556** | 0.7308 m / 0.7280 | 0.7300 m / 0.7253 | 0.578 / 0.578 | 0.611 / 0.612 |
+| **BEVDet4D-R50 (2f, FP16)** | **0.2976 / 0.3764** | **0.2977 / 0.3766** | 0.7789 m / 0.5095 | 0.7778 m / 0.5097 | 0.597 / 0.597 | 0.633 / 0.635 |
 
 #### (b) 端到端 3D 多目标跟踪（Official `TrackingEval`，`score ≥ 0.20`）
-| 模型 / 精度 | 官方 AMOTA ↑ | 官方 AMOTP ↓ | MOTA ↑ | RECALL ↑ | IDS ↓ | FRAG ↓ | TP / FP / FN |
-|---|---:|---:|---:|---:|---:|---:|---|
-| **Sparse4D-v3-R50 (FP16)** | **0.6679** | 0.9472 m | **0.6613** | 0.7067 | **21** | **21** | 2720 / 383 / 928 |
-| **Sparse4D-v3-R50 (INT8 Q/DQ)** | **0.6655** | **0.9310 m** | 0.6506 | **0.7130** | 22 | **21** | 2717 / 392 / 930 |
-| **Sparse4D-v2-R50 (FP16)** | **0.6097** | 0.9736 m | 0.6083 | **0.7271** | 65 | 29 | 2677 / 481 / 927 |
-| **Sparse4D-v2-R50 (INT8 Q/DQ)** | 0.5986 | 0.9797 m | 0.6022 | 0.7032 | **45** | 28 | 2630 / 410 / 994 |
+| 模型 / 精度 | **TRT 10.9 AMOTA / AMOTP** | **TRT 8.5 AMOTA / AMOTP** | TRT 10.9 MOTA / IDS | TRT 8.5 MOTA / IDS |
+|---|---:|---:|---:|---:|
+| **Sparse4D-v3-R50 (FP16)** | **0.6679 / 0.9472 m** | **0.6684 / 0.9440 m** | 0.6613 / 21 | 0.6604 / **20** |
+| **Sparse4D-v3-R50 (INT8)** | **0.6655 / 0.9310 m** *(Q/DQ)* | **0.6427 / 0.9886 m** *(PTQ)* | 0.6506 / 22 | 0.6301 / **20** |
+| **Sparse4D-v2-R50 (FP16)** | **0.6097 / 0.9736 m** | **0.6155 / 0.9564 m** | 0.6083 / 65 | **0.6151** / 74 |
+| **Sparse4D-v2-R50 (INT8)** | **0.5986 / 0.9797 m** *(Q/DQ)* | **0.5991 / 0.9708 m** *(PTQ)* | 0.6022 / **45** | 0.5964 / 51 |
 
-- **81 帧 FlashOCC 物理 LiDAR 与 GT 3D 框召回（v2.1 TRT 10.9 FP16）**：
-  - **FlashOCC-M0**：LiDAR 精确命中 **74.1%**（±1 体素 **83.9%**），GT 框几何命中 **98.6%** / 语义命中 **90.5%**（`8.30 ms / 120.5 FPS`）
-  - **FlashOCC-M2-4D-Stereo**（共享 TRT Workspace 版）：LiDAR 精确命中 **83.2%**（±1 体素 **92.9%**，地上目标 ±1 体素 **88.1%**），GT 框几何命中 **99.1%** / 语义命中 **89.9%**（`19.50 ms / 51.3 FPS`）
+#### (c) 81 帧 3D 语义占据 & 全景占据（全部 6 个 OCC 模型，LiDAR 物理点云 + 2,320 个可见 GT 3D 框召回）
+| 模型 / 精度 | **TRT 10.9 LiDAR 精确 / ±1 体素** | **TRT 8.5 LiDAR 精确 / ±1 体素** | **TRT 10.9 GT 几何 / 语义召回** | **TRT 8.5 GT 几何 / 语义召回** |
+|---|---:|---:|---:|---:|
+| **M0: FlashOCC-R50-M0 (FP16)** | **74.1% / 83.9%** | **74.1% / 83.9%** | **98.6% / 90.5%** | **98.6% / 90.5%** |
+| **M0: FlashOCC-R50-M0 (INT8 Q/DQ)** | **72.2% / 82.3%** | **72.2% / 82.3%** | **98.6% / 89.2%** | **98.6% / 89.1%** |
+| **M1: FlashOCC-R50 (FP16)** | **76.5% / 86.0%** | **76.5% / 86.0%** | **98.4% / 85.5%** | **98.4% / 85.5%** |
+| **Panoptic-FlashOCC-Tiny (FP16)** | **61.3% / 73.3%** | **61.2% / 73.3%** | **91.8% / 86.3%** | **91.8% / 86.4%** |
+| **M2: FlashOCC-R50-4D-Stereo (FP16)** | **83.2% / 92.9%** | **83.3% / 92.9%** | **99.1% / 89.9%** | **99.1% / 89.7%** |
+| **M3: FlashOCC-SwinB-4D-Stereo (FP16)** | **85.6% / 95.4%** | **85.4% / 95.3%** | **99.6% / 92.1%** | **99.4% / 90.6%** |
 
 ---
 
-## 编译、测试与快速上手（CUDA 12.8 + TensorRT 10.9）
+## 编译、测试与快速上手（TensorRT 10.9 & TensorRT 8.5 双版本）
 
 ### 1. 编译、测试与安装 SDK
 ```bash
+# 方式 A：CUDA 12.8 + TensorRT 10.9（主推，构建快 5-10x 且 Transformer 推理更快）
 source /home/xqh/linus/envs/cuda12.8_trt10.9.0.34.sh
 export LD_LIBRARY_PATH=/usr/lib/wsl/lib:$LD_LIBRARY_PATH
-
-# 配置并编译（默认同时构建 sm_86;sm_87；可按需指定 -DCMAKE_CUDA_ARCHITECTURES=86 或 -DTENSORRT_ROOT=...）
 cmake -B build -S . -DCMAKE_CUDA_ARCHITECTURES="86;87"
 cmake --build build -j4
+ctest --test-dir build --output-on-failure          # 16/16 CTest 全部通过
 
-# 运行 16 项 CTest（单元 + 7 插件数值对齐 + BEVDet & Sparse4D 实机 SDK 并发测试）
-ctest --test-dir build --output-on-failure
+# 方式 B：CUDA 11.8 + TensorRT 8.5（隔离目录 build_trt8/ + engine_trt8/，与 TRT 10 共存）
+source /home/xqh/linus/envs/cuda11.8_trt8.5.1.7.sh
+export LD_LIBRARY_PATH=/usr/lib/wsl/lib:$LD_LIBRARY_PATH
+cmake -B build_trt8 -S . -DCMAKE_CUDA_ARCHITECTURES="86;87"
+cmake --build build_trt8 -j4
+ctest --test-dir build_trt8 --output-on-failure     # 16/16 CTest 全部通过
 
 # 可选：安装纯 C++17 SDK（仅导出 3 个无 CUDA/TRT 依赖头文件 + 零依赖 CMake 包）
 cmake --install build --prefix /opt/trt_bev_occ
 ```
 
-### 2. 导出与构建 TensorRT 10.9 引擎（支持 `--timing-cache` 与 `--device`，自动写入 `.manifest.json`）
+### 2. 导出与构建引擎（支持 `--timing-cache` 与 `--device`，自动写入 `.manifest.json`）
+> **TRT 8.5 INT8 说明**：`FlashOCC-M0` 可直接复用同一个 Explicit Q/DQ ONNX；`Sparse4D v2/v3` 在 TRT 8.5 下请使用内置 C++ Entropy2 INT8 PTQ：
+> `./build_trt8/export model/sparse4d_v3_r50.onnx engine_trt8/sparse4d_v3_r50_int8.engine cfgs/sparse4d_v3_r50.yaml --int8 --calib-data data/nuscenes_mini_val --calib-samples 16 --force --timing-cache engine_trt8/s4d_trt8.timing`
 ```bash
 # Sparse4D v1 (R101-DCNv2, 640x1600) — 完整 H=4 时序队列版 & H=1 单帧版
 python3 tools/export_sparse4d_onnx.py --variant v1 --history 4 --ckpt checkpoints/sparse4dv1_r101_H4_release.pth --verify-pytorch --cpu --output model/sparse4d_v1_r101_h4.onnx
